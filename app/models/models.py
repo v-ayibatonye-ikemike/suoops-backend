@@ -215,6 +215,7 @@ class Invoice(Base):
     # Fee ledger: the SuoOps commission (kobo) actually locked in for THIS invoice
     # at creation — manual invoices at the manual rate (charged from the wallet),
     # storefront/online at the storefront rate (collected by Paystack on payment).
+    # Audited wallet refunds reduce this to the net fee; the original is retained in the audit log.
     # Persisted so commission reports read the fee that was really charged instead
     # of recomputing at the current rate (which would rewrite history when rates
     # change). NULL only for legacy rows created before this column / for expenses.
@@ -298,8 +299,8 @@ class User(Base):
     # Invoice balance: purchased invoices available to use (100 invoices = ₦2,500 pack)
     # Decremented when creating revenue invoices. Users buy packs to replenish.
     invoice_balance: Mapped[int] = mapped_column(Integer, default=2, server_default="2")
-    # Prepaid wallet balance in KOBO. Manual invoices deduct max(1% of amount,
-    # ₦100) at creation; this is the active billing field. New signups start with
+    # Prepaid wallet balance in KOBO. Manual invoices deduct 0.5%, minimum ₦100,
+    # with amount-based caps at creation; this is the active billing field. New signups start with
     # a ₦100 starter wallet (one free small invoice's worth of goodwill).
     # invoice_balance above is legacy (migrated into this wallet at ₦30/credit).
     wallet_balance_kobo: Mapped[int] = mapped_column(Integer, default=10000, server_default="10000")

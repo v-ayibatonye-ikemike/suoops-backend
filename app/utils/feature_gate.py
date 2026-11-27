@@ -29,7 +29,7 @@ PRO_FEATURES_PRICE = 1500  # ₦1,500/month (legacy recurring plan, not sold)
 # ── Commission billing model ──
 # The platform takes a percentage per invoice, but the rate/caps differ by
 # channel:
-#   • Manual invoices     → 0.5%, floor ₦100, ₦400 cap under ₦500,000, uncapped above.
+#   • Manual invoices     → 0.5%, floor ₦100, with amount-based caps.
 #     Charged from the business's prepaid wallet at creation (the business pays
 #     it), so the rate is kept low.
 #   • Storefront / online → 3%, floor ₦20, cap ₦2,000 per ₦500,000 band.
@@ -41,13 +41,15 @@ STOREFRONT_MIN_FEE_KOBO = 2000  # ₦20 floor per storefront order
 STOREFRONT_CAP_BASE_KOBO = 200000  # ₦2,000 cap per ₦500,000 band
 STOREFRONT_CAP_TIER_NAIRA = 500000  # storefront cap steps every ₦500,000
 
-# Manual-invoice commission (wallet fee): 0.5% with a ₦100 floor and a flat ₦400
-# ceiling for invoices UNDER ₦500,000. From ₦500,000 up the cap is removed, so
-# high-value invoices pay the full 0.5% (₦500,000 → ₦2,500, ₦1,000,000 → ₦5,000).
+# Manual caps start at the exact threshold; amounts below ₦500,000 keep the ₦400 cap.
 MANUAL_FEE_PERCENT = 0.5  # 0.5% of the invoice amount
 MANUAL_MIN_FEE_KOBO = 10000  # ₦100 floor per manual invoice
-MANUAL_MAX_FEE_KOBO = 40000  # ₦400 cap (applies only below the uncap threshold)
-MANUAL_UNCAP_THRESHOLD_NAIRA = 500000  # invoices ≥ this pay uncapped 0.5%
+MANUAL_MAX_FEE_KOBO = 40000  # ₦400 cap below the first threshold
+MANUAL_FEE_CAP_TIERS = (
+    (500_000, 50_000),
+    (5_000_000, 100_000),
+    (10_000_000, 200_000),
+)
 
 # Tiered fee cap (storefront). ``base_kobo`` for the first ₦500,000, then
 # +``base_kobo`` for every additional ₦500,000 band the amount crosses into.
@@ -90,8 +92,8 @@ def fee_cap_kobo(
 def platform_fee_kobo(amount, channel: str = "storefront") -> int:
     """Platform commission in kobo for ``amount`` Naira.
 
-    ``channel="manual"``     → 0.5%, floor ₦100, ₦400 cap below ₦500,000, then
-    uncapped 0.5% at/above ₦500,000 (₦500k → ₦2,500, ₦1M → ₦5,000).
+    ``channel="manual"``     → 0.5%, floor ₦100; caps of ₦400 below ₦500,000,
+    ₦500 from ₦500,000, ₦1,000 from ₦5,000,000 and ₦2,000 from ₦10,000,000.
     ``channel="storefront"`` → 3%, floor ₦20, cap ₦2,000 per ₦500,000 band
     (default, also used for any online/Paystack commission).
 
@@ -103,10 +105,11 @@ def platform_fee_kobo(amount, channel: str = "storefront") -> int:
 
     if channel == "manual":
         fee_kobo = int((amt * Decimal(str(MANUAL_FEE_PERCENT))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        # Flat ₦400 cap for invoices under ₦500,000; ≥ ₦500,000 pays uncapped 0.5%.
-        if amt < MANUAL_UNCAP_THRESHOLD_NAIRA:
-            fee_kobo = min(fee_kobo, MANUAL_MAX_FEE_KOBO)
-        return max(fee_kobo, MANUAL_MIN_FEE_KOBO)
+        cap_kobo = MANUAL_MAX_FEE_KOBO
+        for threshold_naira, tier_cap_kobo in MANUAL_FEE_CAP_TIERS:
+            if amt >= threshold_naira:
+                cap_kobo = tier_cap_kobo
+        return max(min(fee_kobo, cap_kobo), MANUAL_MIN_FEE_KOBO)
 
     # Storefront / online (default): 3% with a tiered ₦2,000-per-₦500,000 cap.
     fee_kobo = (amt * Decimal(str(STOREFRONT_FEE_PERCENT))).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
