@@ -1,8 +1,27 @@
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 from app.core.audit import hash_entry
 from app.models.models import AuditLog, Customer, Invoice, User
 from deploy.operations.refund_manual_fee import ACTION, refund_manual_fee
+
+
+def test_standalone_operation_registers_invoice_foreign_keys():
+    code = (
+        "from deploy.operations.refund_manual_fee import Invoice; "
+        "print([fk.column for fk in Invoice.__table__.foreign_keys])"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.fixture

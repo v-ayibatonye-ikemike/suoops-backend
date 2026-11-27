@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import hash_entry
 from app.db.session import SessionLocal
+from app.models import admin_models  # noqa: F401 - register the invoice reviewer foreign key
 from app.models.models import AuditLog, Invoice, User
 from app.utils.feature_gate import platform_fee_kobo
 
