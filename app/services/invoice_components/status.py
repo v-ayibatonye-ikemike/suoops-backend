@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app import metrics
@@ -16,8 +17,8 @@ from app.utils.invoice_delivery import invoice_has_contact, is_online_only
 logger = logging.getLogger(__name__)
 
 
-def _manual_confirm_needs_review(db: Session, invoice: models.Invoice) -> bool:
-    """True when a SELF 'mark as paid' on this large MANUAL invoice should be held
+def _manual_confirm_review_reason(db: Session, invoice: models.Invoice) -> str | None:
+    """Reason a SELF 'mark as paid' on this large MANUAL invoice needs review
     for review — i.e. the amount is over the review ceiling AND the confirming
     account looks low-trust (flagged, brand-new, dormant, or with no prior paid
     invoice). Gated by settings.MANUAL_CONFIRM_REVIEW_NAIRA (0 disables)."""
@@ -25,11 +26,11 @@ def _manual_confirm_needs_review(db: Session, invoice: models.Invoice) -> bool:
 
     ceiling = settings.MANUAL_CONFIRM_REVIEW_NAIRA or 0
     if ceiling <= 0 or float(invoice.amount or 0) <= ceiling:
-        return False
+        return None
 
     issuer = invoice.issuer or (db.query(models.User).filter(models.User.id == invoice.issuer_id).first())
     if issuer is None:
-        return True  # unknown issuer → hold to be safe
+        return "Business account could not be verified for this large manual payment."
 
     now = dt.datetime.now(dt.timezone.utc)
 
@@ -38,17 +39,17 @@ def _manual_confirm_needs_review(db: Session, invoice: models.Invoice) -> bool:
 
     # Flagged for review → always hold.
     if getattr(issuer, "flagged_for_review", False):
-        return True
+        return "Business account is flagged for review."
 
     # Brand-new account.
     created = _aware(getattr(issuer, "created_at", None))
     if created is not None and (now - created).days < settings.MANUAL_CONFIRM_MIN_ACCOUNT_AGE_DAYS:
-        return True
+        return f"Business account is less than {settings.MANUAL_CONFIRM_MIN_ACCOUNT_AGE_DAYS} days old."
 
     # Dormant (no recent login) — the ELECTRIFY pattern: big invoices then gone.
     last_login = _aware(getattr(issuer, "last_login", None))
     if last_login is None or (now - last_login).days > settings.MANUAL_CONFIRM_DORMANT_DAYS:
-        return True
+        return f"Business account has no login within {settings.MANUAL_CONFIRM_DORMANT_DAYS} days."
 
     # No prior PAID revenue invoice (this one excluded) → unproven payer.
     prior_paid = (
@@ -57,11 +58,19 @@ def _manual_confirm_needs_review(db: Session, invoice: models.Invoice) -> bool:
             models.Invoice.issuer_id == issuer.id,
             models.Invoice.invoice_type == "revenue",
             models.Invoice.status == "paid",
+            or_(
+                models.Invoice.payment_review_status.is_(None),
+                models.Invoice.payment_review_status == "approved",
+            ),
             models.Invoice.id != invoice.id,
         )
         .first()
     )
-    return prior_paid is None
+    return "Business has no prior paid invoice cleared for platform metrics." if prior_paid is None else None
+
+
+def _manual_confirm_needs_review(db: Session, invoice: models.Invoice) -> bool:
+    return _manual_confirm_review_reason(db, invoice) is not None
 
 
 class InvoiceStatusMixin:
@@ -114,11 +123,8 @@ class InvoiceStatusMixin:
         if status not in allowed:
             raise ValueError(f"Cannot change invoice from '{previous_status}' to '{status}'")
 
-        # ── Anti-GMV-bloat: hold a large SELF manual confirmation for review ──
-        # A low-trust account marking a big MANUAL invoice paid ITSELF (not an
-        # online payment) is the classic way junk/fake invoices bloat GMV. Block
-        # that confirmation (it stays unpaid, out of GMV) unless it's a real
-        # online payment (via_online) or a super-admin force-confirm.
+        # Merchant bookkeeping and platform review are independent. Reviewed
+        # confirmations remain paid, but cannot establish trust or inflate GMV.
         if (
             status == "paid"
             and previous_status != "paid"
@@ -126,12 +132,13 @@ class InvoiceStatusMixin:
             and not force
             and invoice.invoice_type == "revenue"
             and (invoice.channel is None or invoice.channel != "storefront")
-            and _manual_confirm_needs_review(self.db, invoice)
+            and (review_reason := _manual_confirm_review_reason(self.db, invoice))
         ):
-            raise ValueError(
-                "This invoice is too large to mark paid from a new or inactive "
-                "account. For your protection it's been held for review — please "
-                "contact SuoOps support to verify the payment."
+            invoice.payment_review_status = "pending"
+            invoice.payment_review_reason = review_reason
+            logger.info(
+                "Merchant payment queued for review | invoice=%s issuer=%s confirmer=%s",
+                invoice_id, issuer_id, updated_by_user_id,
             )
 
         # Offline settlement of an online-only invoice consumes a pack. The
@@ -217,6 +224,42 @@ class InvoiceStatusMixin:
             self.cache.invalidate_user_invoices(issuer_id)
 
         return self.get_invoice(issuer_id, invoice_id)
+
+    def review_payment(
+        self,
+        invoice_id: str,
+        decision: str,
+        note: str,
+        admin_user_id: int,
+    ) -> models.Invoice:
+        if decision not in {"approved", "rejected"}:
+            raise ValueError("Choose approved or rejected")
+        if not 3 <= len(note.strip()) <= 1000:
+            raise ValueError("A review note between 3 and 1000 characters is required")
+        invoice = (
+            self.db.query(models.Invoice)
+            .filter(models.Invoice.invoice_id == invoice_id)
+            .with_for_update()
+            .one_or_none()
+        )
+        if not invoice:
+            raise InvoiceNotFoundError(invoice_id)
+        if invoice.status != "paid":
+            raise ValueError("Only merchant-confirmed paid invoices can be reviewed")
+        if invoice.payment_review_status == decision:
+            self.db.rollback()
+            return self.get_invoice(invoice.issuer_id, invoice_id)
+        if invoice.payment_review_status != "pending":
+            raise ValueError("This invoice has no pending payment review")
+        invoice.payment_review_status = decision
+        invoice.payment_review_note = note.strip()
+        invoice.payment_reviewed_at = dt.datetime.now(dt.timezone.utc)
+        invoice.payment_reviewed_by_admin_id = admin_user_id
+        self.db.commit()
+        if self.cache:
+            self.cache.invalidate_invoice(invoice_id)
+            self.cache.invalidate_user_invoices(invoice.issuer_id)
+        return self.get_invoice(invoice.issuer_id, invoice_id)
 
     def confirm_transfer(self, invoice_id: str) -> models.Invoice:
         normalized_id = (invoice_id or "").strip().upper()

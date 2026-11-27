@@ -154,6 +154,7 @@ class Invoice(Base):
     __table_args__ = (
         Index("ix_invoice_issuer_wa_pending", "issuer_id", "whatsapp_delivery_pending"),
         Index("ix_invoice_customer_status", "customer_id", "status"),
+        Index("ix_invoice_payment_review_queue", "payment_review_status", "paid_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -166,6 +167,13 @@ class Invoice(Base):
     whatsapp_delivery_pending: Mapped[bool] = mapped_column(default=False, index=True)
     discount_amount: Mapped[Decimal | None] = mapped_column(Numeric(scale=2), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    payment_review_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    payment_review_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    payment_review_note: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    payment_reviewed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payment_reviewed_by_admin_id: Mapped[int | None] = mapped_column(
+        ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
     due_date: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True),

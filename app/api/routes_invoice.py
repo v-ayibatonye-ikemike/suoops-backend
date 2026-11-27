@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, TypeAlias
+from typing import Annotated, Literal, TypeAlias
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -179,6 +179,9 @@ async def create_invoice(
             created_by_user_id=current_user_id,  # Track actual creator for confirmation permissions
         )
 
+        delivery_status: dict[str, Literal["accepted", "failed", "not_requested", "awaiting_reply"]] = {
+            "email": "not_requested", "whatsapp": "not_requested",
+        }
         # Send notifications via available channels (Email, WhatsApp) - ONLY for revenue invoices
         # Note: WhatsApp uses centralized opt-in logic - new customers get template, opted-in get full invoice
         logger.info(
@@ -206,6 +209,13 @@ async def create_invoice(
                 customer_phone=data.customer_phone,
                 pdf_url=invoice.pdf_url,
             )
+            if data.customer_email:
+                delivery_status["email"] = "accepted" if results["email"] else "failed"
+            if data.customer_phone:
+                delivery_status["whatsapp"] = (
+                    "awaiting_reply" if results["whatsapp"] and invoice.whatsapp_delivery_pending
+                    else "accepted" if results["whatsapp"] else "failed"
+                )
 
             # Commit any changes made during notification (e.g., whatsapp_delivery_pending flag)
             db.commit()
@@ -231,7 +241,9 @@ async def create_invoice(
                 bool(data.customer_phone),
             )
 
-        return invoice
+        result = schemas.InvoiceOut.model_validate(invoice)
+        result.delivery_status = delivery_status
+        return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

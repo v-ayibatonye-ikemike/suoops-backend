@@ -86,6 +86,11 @@ class InvoiceOut(BaseModel):
     amount: Decimal
     currency: str = "NGN"
     status: str
+    payment_review_status: Literal["pending", "approved", "rejected"] | None = None
+    payment_review_reason: str | None = None
+    payment_review_note: str | None = None
+    payment_reviewed_at: dt.datetime | None = None
+    delivery_status: dict[str, Literal["accepted", "failed", "not_requested", "awaiting_reply"]] | None = None
     pdf_url: str | None
     receipt_pdf_url: str | None = None
     paid_at: dt.datetime | None = None

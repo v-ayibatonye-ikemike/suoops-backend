@@ -103,16 +103,21 @@ def test_flagged_user_excluded_from_gmv_summary():
 # ── Part B: low-trust large manual confirmation held for review ──────
 
 
-def test_low_trust_large_manual_confirm_blocked():
+def test_low_trust_large_manual_confirm_recorded_and_queued():
     db = SessionLocal()
     try:
         seller = _seller(db, created_days=1, login_days=1)  # brand-new → low trust
         inv = _invoice(db, seller, amount=600000, status="awaiting_confirmation")
         svc = build_invoice_service(db, user_id=seller.id)
-        with pytest.raises(ValueError, match="held for review"):
-            svc.update_status(seller.id, inv.invoice_id, "paid", updated_by_user_id=seller.id)
+        out = svc.update_status(seller.id, inv.invoice_id, "paid", updated_by_user_id=seller.id)
         db.refresh(inv)
-        assert inv.status == "awaiting_confirmation"  # stayed unpaid → not in GMV
+        assert out.status == "paid"
+        assert inv.payment_review_status == "pending"
+        assert inv.payment_review_reason
+        assert inv.status_updated_by_user_id == seller.id
+        assert inv.paid_at is not None
+        svc.update_status(seller.id, inv.invoice_id, "paid", updated_by_user_id=seller.id)
+        assert inv.payment_review_status == "pending"
     finally:
         db.close()
 
@@ -166,6 +171,85 @@ def test_admin_force_confirm_endpoint():
         r = client.post(f"/admin/invoices/{inv.invoice_id}/force-confirm")
         assert r.status_code == 200, r.text
         assert r.json()["status"] == "paid"
+    finally:
+        app.dependency_overrides.pop(get_current_admin, None)
+        db.close()
+
+
+@pytest.mark.parametrize("decision", ["approved", "rejected"])
+def test_review_is_separate_from_bookkeeping_and_platform_gmv(decision):
+    db = SessionLocal()
+    admin = _admin(db)
+    seller = _seller(db, created_days=1, login_days=1)
+    inv = _invoice(db, seller, amount=1140000, status="awaiting_confirmation")
+    svc = build_invoice_service(db, user_id=seller.id)
+    svc.update_status(seller.id, inv.invoice_id, "paid", updated_by_user_id=seller.id)
+    client = TestClient(app)
+    app.dependency_overrides[get_current_admin] = lambda: admin
+    try:
+        before = client.get("/admin/metrics/summary?period=all").json()["gmv"]
+        assert before == 0
+        overview = client.get("/admin/metrics").json()
+        assert overview["total_revenue_amount"] == 0
+        growth = client.get("/admin/metrics/growth").json()
+        assert sum(point["value"] for point in growth["gmv_growth"]) == 0
+        queue = client.get("/admin/payment-reviews?limit=1").json()
+        assert queue["total"] == 1
+        assert queue["items"][0]["invoice_id"] == inv.invoice_id
+        response = client.post(
+            f"/admin/invoices/{inv.invoice_id}/payment-review",
+            json={"decision": decision, "note": "Reviewed merchant payment records"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["status"] == "paid"
+        assert response.json()["payment_review_status"] == decision
+        db.refresh(inv)
+        assert inv.payment_reviewed_by_admin_id == admin.id
+        assert inv.payment_reviewed_at
+        assert client.get("/admin/payment-reviews").json()["total"] == 0
+        after = client.get("/admin/metrics/summary?period=all").json()["gmv"]
+        assert after == (1140000 if decision == "approved" else 0)
+        repeated = client.post(
+            f"/admin/invoices/{inv.invoice_id}/payment-review",
+            json={"decision": decision, "note": "Repeated review request"},
+        )
+        assert repeated.status_code == 200
+        assert repeated.json()["payment_review_note"] == "Reviewed merchant payment records"
+        if decision == "rejected":
+            assert client.post(f"/admin/invoices/{inv.invoice_id}/force-confirm").status_code == 400
+    finally:
+        app.dependency_overrides.pop(get_current_admin, None)
+        db.close()
+
+
+def test_unapproved_payment_does_not_establish_trusted_history():
+    db = SessionLocal()
+    try:
+        seller = _seller(db, created_days=120, login_days=1)
+        prior = _invoice(db, seller, amount=600000, status="paid")
+        prior.payment_review_status = "pending"
+        db.commit()
+        inv = _invoice(db, seller, amount=1140000, status="awaiting_confirmation")
+        svc = build_invoice_service(db, user_id=seller.id)
+        out = svc.update_status(seller.id, inv.invoice_id, "paid", updated_by_user_id=seller.id)
+        assert out.payment_review_status == "pending"
+    finally:
+        db.close()
+
+
+def test_payment_review_requires_super_admin():
+    db = SessionLocal()
+    admin = _admin(db)
+    admin.is_super_admin = False
+    db.commit()
+    client = TestClient(app)
+    app.dependency_overrides[get_current_admin] = lambda: admin
+    try:
+        assert client.get("/admin/payment-reviews").status_code == 403
+        assert client.post(
+            "/admin/invoices/INV-NONE/payment-review",
+            json={"decision": "approved", "note": "Reviewed records"},
+        ).status_code == 403
     finally:
         app.dependency_overrides.pop(get_current_admin, None)
         db.close()

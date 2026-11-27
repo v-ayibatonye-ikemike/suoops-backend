@@ -35,9 +35,8 @@ class WhatsAppChannel:
     ) -> bool:
         """Send invoice notification to customer via WhatsApp.
 
-        For RETURNING customers (already opted-in):
-        - Send full invoice as regular message with PDF immediately
-        - They're within 24-hour window since they've interacted before
+        For RETURNING customers, attempt a regular message and PDF, falling
+        back to an approved template if the messaging window has expired.
 
         For NEW customers (not opted-in):
         - Send template message (works outside 24-hour window)
@@ -75,12 +74,16 @@ class WhatsAppChannel:
                 logger.warning("[WHATSAPP] No customer object on invoice %s", invoice.invoice_id)
 
             if is_opted_in:
-                # Returning customer - send full invoice directly (they're in 24-hour window)
                 logger.info("[WHATSAPP] Customer %s is opted-in, sending full invoice directly", recipient_phone)
-                return await self._send_full_invoice(client, invoice, recipient_phone, pdf_url)
+                if await self._send_full_invoice(client, invoice, recipient_phone, pdf_url):
+                    return True
+                logger.warning(
+                    "[WHATSAPP] Direct invoice send rejected for %s; trying approved templates",
+                    invoice.invoice_id,
+                )
 
             # New customer - use template (works outside 24-hour window)
-            logger.info("[WHATSAPP] Customer %s is not opted-in, using template", recipient_phone)
+            logger.info("[WHATSAPP] Using an approved invoice template for %s", recipient_phone)
 
             # Preferred: the invoice_with_payment template carries the PDF in a
             # DOCUMENT header — a first-time customer gets it without replying,
@@ -93,6 +96,7 @@ class WhatsAppChannel:
                 and self._send_doc_template(client, invoice, recipient_phone, doc_pdf, payment_template)
             ):
                 logger.info("[WHATSAPP] invoice_with_payment (PDF attached) sent to %s", recipient_phone)
+                invoice.whatsapp_delivery_pending = False
                 return True
 
             template_sent = await self._send_template_only(client, invoice, recipient_phone)
@@ -148,16 +152,21 @@ class WhatsAppChannel:
         # Build payment message with bank details if available
         message = self._build_payment_message(invoice, business_name)
 
-        client.send_text(recipient_phone, message)
+        if not client.send_text(recipient_phone, message):
+            logger.warning("[WHATSAPP] Invoice text rejected for %s", invoice.invoice_id)
+            return False
 
         # Send PDF if available
         if pdf_url and pdf_url.startswith("http"):
-            client.send_document(
+            document_sent = client.send_document(
                 recipient_phone,
                 pdf_url,
                 f"Invoice_{invoice.invoice_id}.pdf",
                 f"Invoice {invoice.invoice_id} - ₦{invoice.amount:,.2f}",
             )
+            if not document_sent:
+                logger.warning("[WHATSAPP] Invoice document rejected for %s", invoice.invoice_id)
+                return False
 
         # Clear pending flag if it was set
         if getattr(invoice, "whatsapp_delivery_pending", False):

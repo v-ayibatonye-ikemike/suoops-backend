@@ -1,11 +1,12 @@
 import datetime as dt
 import logging
-from typing import Any
+from decimal import Decimal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, case, desc, func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.api.rate_limit import limiter
 from app.api.routes_admin_auth import get_current_admin
@@ -13,7 +14,7 @@ from app.api.routes_retention import admin_router as retention_admin_router
 from app.core.audit import log_audit_event
 from app.core.cache import cached
 from app.db.session import get_db
-from app.models import models
+from app.models import models, schemas
 from app.models.models import SubscriptionPlan
 from app.models.payment_models import PaymentStatus, PaymentTransaction
 from app.models.schemas.ai_governance import (
@@ -128,6 +129,13 @@ def _cap_amount(query, amount_col):
     if ceiling and ceiling > 0:
         return query.filter(amount_col <= ceiling)
     return query
+
+
+def _reviewed_payments(query):
+    return query.filter(or_(
+        models.Invoice.payment_review_status.is_(None),
+        models.Invoice.payment_review_status == "approved",
+    ))
 
 
 # ── Admin response schemas ────────────────────────────────────────────
@@ -1033,7 +1041,7 @@ def list_influencers(
                 # invoice can't inflate it (consistent with platform GMV).
                 gmv_referred = int(
                     _cap_amount(
-                        db.query(func.coalesce(func.sum(Invoice.amount), 0)).filter(
+                        _reviewed_payments(db.query(func.coalesce(func.sum(Invoice.amount), 0))).filter(
                             Invoice.issuer_id.in_(referred_ids),
                             Invoice.invoice_type == "revenue",
                             Invoice.status == "paid",
@@ -1634,7 +1642,7 @@ def get_platform_metrics(db: Session = Depends(get_db), admin_user=Depends(get_c
     revenue_sum = (
         _cap_amount(
             _exclude_users(
-                db.query(func.sum(Invoice.amount)).filter(
+                _reviewed_payments(db.query(func.sum(Invoice.amount))).filter(
                     Invoice.invoice_type == "revenue",
                     Invoice.status == "paid",
                 ),
@@ -1896,7 +1904,7 @@ def get_metrics_summary(
     # GMV = paid revenue volume in window (by paid_at), split by channel so
     # storefront goods sales and manual invoice revenue are never mixed together.
     def _gmv(storefront: bool):
-        q = db.query(func.coalesce(func.sum(Invoice.amount), 0)).filter(
+        q = _reviewed_payments(db.query(func.coalesce(func.sum(Invoice.amount), 0))).filter(
             Invoice.invoice_type == "revenue",
             Invoice.status == "paid",
         )
@@ -2180,7 +2188,7 @@ def get_growth_metrics(db: Session = Depends(get_db), admin_user=Depends(get_cur
 
     # Users who received at least 1 real customer payment (revenue + paid).
     users_with_payment = (
-        db.query(func.count(func.distinct(Invoice.issuer_id)))
+        _reviewed_payments(db.query(func.count(func.distinct(Invoice.issuer_id))))
         .filter(
             Invoice.invoice_type == "revenue",
             Invoice.status == "paid",
@@ -2217,14 +2225,16 @@ def get_growth_metrics(db: Session = Depends(get_db), admin_user=Depends(get_cur
         .count()
     )
     paid_revenue_invoices = (
-        db.query(Invoice).filter(Invoice.invoice_type == "revenue", Invoice.status == "paid").count()
+        _reviewed_payments(db.query(Invoice))
+        .filter(Invoice.invoice_type == "revenue", Invoice.status == "paid")
+        .count()
     )
     collection_rate = (paid_revenue_invoices / total_revenue_invoices * 100) if total_revenue_invoices > 0 else 0
 
     # Average days to payment (revenue only — expenses are auto-paid at creation
     # with paid_at≈created_at, i.e. ~0 days, which would drag the average down).
     avg_days_raw = (
-        db.query(func.avg(func.extract("epoch", Invoice.paid_at - Invoice.created_at) / 86400))
+        _reviewed_payments(db.query(func.avg(func.extract("epoch", Invoice.paid_at - Invoice.created_at) / 86400)))
         .filter(
             Invoice.invoice_type == "revenue",
             Invoice.status == "paid",
@@ -2271,7 +2281,7 @@ def get_growth_metrics(db: Session = Depends(get_db), admin_user=Depends(get_cur
         month_rev = (
             _cap_amount(
                 _exclude_users(
-                    db.query(func.sum(Invoice.amount)).filter(
+                    _reviewed_payments(db.query(func.sum(Invoice.amount))).filter(
                         Invoice.invoice_type == "revenue",
                         Invoice.status == "paid",
                         Invoice.paid_at >= m_start,
@@ -6329,9 +6339,8 @@ def force_confirm_invoice(
     db: Session = Depends(get_db),
     admin_user=Depends(get_current_admin),
 ) -> dict:
-    """Super-admin: confirm a large MANUAL invoice that the anti-GMV-bloat guard
-    held for review. Bypasses the low-trust confirmation block — use only after
-    verifying the payment actually landed."""
+    """Approve a pending payment review, or confirm a legacy unpaid invoice.
+    Use only after verifying the payment actually landed."""
     _require_super_admin(admin_user)
     from app.services.invoice_service import build_invoice_service
 
@@ -6341,7 +6350,12 @@ def force_confirm_invoice(
 
     svc = build_invoice_service(db, user_id=inv.issuer_id)
     try:
-        updated = svc.update_status(inv.issuer_id, invoice_id, "paid", updated_by_user_id=None, force=True)
+        if inv.status == "paid" and inv.payment_review_status == "pending":
+            updated = svc.review_payment(invoice_id, "approved", "Payment verified by super-admin", admin_user.id)
+        elif inv.payment_review_status == "rejected":
+            raise ValueError("This payment review was rejected; it cannot be force-confirmed")
+        else:
+            updated = svc.update_status(inv.issuer_id, invoice_id, "paid", updated_by_user_id=None, force=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -6352,3 +6366,88 @@ def force_confirm_invoice(
         amount=float(inv.amount or 0),
     )
     return {"ok": True, "invoice_id": invoice_id, "status": updated.status}
+
+
+class PaymentReviewOut(BaseModel):
+    invoice_id: str
+    issuer_id: int
+    business_name: str
+    amount: Decimal
+    currency: str
+    paid_at: dt.datetime | None
+    payment_review_status: str
+    payment_review_reason: str | None
+    payment_review_note: str | None
+    payment_reviewed_at: dt.datetime | None
+    payment_reviewed_by_admin_id: int | None
+    confirmed_by_user_id: int | None
+
+
+class PaymentReviewDecision(BaseModel):
+    decision: Literal["approved", "rejected"]
+    note: str = Field(min_length=3, max_length=1000)
+
+
+@router.get("/payment-reviews")
+def list_payment_reviews(
+    status: Literal["pending", "approved", "rejected"] = "pending",
+    skip: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=100),
+    db: Session = Depends(get_db),
+    admin_user=Depends(get_current_admin),
+):
+    _require_super_admin(admin_user)
+    query = db.query(models.Invoice).filter(models.Invoice.payment_review_status == status)
+    total = query.count()
+    invoices = (
+        query.options(joinedload(models.Invoice.issuer))
+        .order_by(models.Invoice.paid_at.asc(), models.Invoice.id.asc())
+        .offset(skip).limit(limit).all()
+    )
+    log_audit_event("admin.payment_reviews.list", user_id=admin_user.id, status=status)
+    return {
+        "total": total,
+        "items": [
+            PaymentReviewOut(
+                invoice_id=invoice.invoice_id,
+                issuer_id=invoice.issuer_id,
+                business_name=invoice.issuer.business_name or invoice.issuer.name,
+                amount=invoice.amount,
+                currency=invoice.currency,
+                paid_at=invoice.paid_at,
+                payment_review_status=invoice.payment_review_status,
+                payment_review_reason=invoice.payment_review_reason,
+                payment_review_note=invoice.payment_review_note,
+                payment_reviewed_at=invoice.payment_reviewed_at,
+                payment_reviewed_by_admin_id=invoice.payment_reviewed_by_admin_id,
+                confirmed_by_user_id=invoice.status_updated_by_user_id,
+            )
+            for invoice in invoices
+        ],
+    }
+
+
+@router.post("/invoices/{invoice_id}/payment-review", response_model=schemas.InvoiceOutDetailed)
+def decide_payment_review(
+    invoice_id: str,
+    payload: PaymentReviewDecision,
+    db: Session = Depends(get_db),
+    admin_user=Depends(get_current_admin),
+):
+    _require_super_admin(admin_user)
+    from app.services.invoice_service import build_invoice_service
+
+    svc = build_invoice_service(db)
+    try:
+        invoice = svc.review_payment(invoice_id, payload.decision, payload.note, admin_user.id)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    log_audit_event(
+        "admin.payment_reviews.decide",
+        user_id=admin_user.id,
+        invoice_id=invoice_id,
+        decision=payload.decision,
+        note=payload.note.strip(),
+    )
+    return invoice
