@@ -17,7 +17,9 @@ def api_transport(monkeypatch):
     monkeypatch.setattr(settings, "EMAIL_TRANSPORT", "brevo_api")
     monkeypatch.setattr(settings, "BREVO_API_KEY", "xkeysib-test-only")
     monkeypatch.setattr(settings, "FROM_EMAIL", "SuoOps <noreply@suoops.com>")
-    for field in ("SMTP_USER", "SMTP_PASSWORD", "SMTP_USER_ZEP", "SMTP_PASSWORD_ZEP", "BREVO_SMTP_LOGIN", "BREVO_SMTP_KEY"):
+    for field in (
+        "SMTP_USER", "SMTP_PASSWORD", "SMTP_USER_ZEP", "SMTP_PASSWORD_ZEP", "BREVO_SMTP_LOGIN", "BREVO_SMTP_KEY",
+    ):
         monkeypatch.setattr(settings, field, None)
     monkeypatch.setattr(smtp.smtplib, "SMTP", MagicMock(side_effect=AssertionError("SMTP must not be used")))
     monkeypatch.setattr("app.services.email_suppression.is_suppressed", lambda email: False)
@@ -75,7 +77,9 @@ def test_otp_api_only_bypasses_suppression(api_transport, monkeypatch):
     suppressed.assert_not_called()
 
 
-@pytest.mark.parametrize("status,result", [(401, {}), (429, {}), (200, {"messageId": "id"}), (201, {}), (201, {"messageId": ""})])
+@pytest.mark.parametrize(
+    "status,result", [(401, {}), (429, {}), (200, {"messageId": "id"}), (201, {}), (201, {"messageId": ""})],
+)
 def test_requires_confirmed_acceptance(api_transport, status, result, caplog):
     api_transport.post.return_value = httpx.Response(
         status, json=result, request=httpx.Request("POST", "https://api.brevo.com/v3/smtp/email"),
