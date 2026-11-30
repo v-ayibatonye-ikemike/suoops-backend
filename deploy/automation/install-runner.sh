@@ -6,7 +6,7 @@ umask 077
     { printf 'Usage: run as root with operator commit SHA and script SHA256.\n' >&2; exit 1; }
 commit="$1"
 operator_hash="$2"
-home=/opt/suoops/actions-runner
+home=/opt/suoops-runner
 state=/opt/suoops/deployment
 [[ ! -e "$home" && ! -e "$state" ]] ||
     { printf 'Runner or deployment state already exists; inspect before reinstalling.\n' >&2; exit 1; }
@@ -30,6 +30,7 @@ printf '%s  %s\n' baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c
     "$state/runner.tar.gz" | sha256sum --check
 tar -xzf "$state/runner.tar.gz" -C "$home"
 chown -R suoops-deploy:suoops-deploy "$home"
+chmod 700 "$home"
 sudo -u suoops-deploy "$home/bin/Runner.Listener" --version
 printf '%s\n' 'suoops-deploy ALL=(root) NOPASSWD: /usr/local/sbin/suoops-github-deploy ""' \
     >"$state/sudoers"

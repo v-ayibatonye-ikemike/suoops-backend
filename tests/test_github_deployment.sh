@@ -3,7 +3,7 @@ set -Eeuo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 source "$root/deploy/automation/github-deploy.sh"
 temporary="$(mktemp -d)"
-trap 'rm -f "$temporary/change.patch" "$temporary/unsafe.patch"; rm -rf "$temporary/repository" "$temporary/live" "$temporary/staged" "$temporary/conflict" "$temporary/rejected"; rmdir "$temporary"' EXIT
+trap 'rm -f "$temporary/change.patch" "$temporary/unsafe.patch"; rm -rf "$temporary/repository" "$temporary/live" "$temporary/staged" "$temporary/conflict" "$temporary/rejected" "$temporary/clean" "$temporary/unsafe-staged" "$temporary/infrastructure-staged"; rmdir "$temporary"' EXIT
 git init --quiet "$temporary/repository"
 git -C "$temporary/repository" config user.email tests@suoops.com
 git -C "$temporary/repository" config user.name Deployment-tests
@@ -36,8 +36,22 @@ printf 'not a real credential\n' >"$temporary/repository/backend.env"
 git -C "$temporary/repository" add backend.env
 git -C "$temporary/repository" commit --quiet -m unsafe-file
 unsafe="$(git -C "$temporary/repository" rev-parse HEAD)"
-if (stage_delta "$temporary/repository/.git" "$after" "$unsafe" "$temporary/live" \
-    "$temporary/rejected" "$temporary/unsafe.patch"); then
+mkdir "$temporary/clean"
+printf 'new\n' >"$temporary/clean/app.txt"
+if (stage_delta "$temporary/repository/.git" "$after" "$unsafe" "$temporary/clean" \
+    "$temporary/unsafe-staged" "$temporary/unsafe.patch"); then
     fail "Credential files must be rejected."
 fi
+[[ ! -e "$temporary/unsafe-staged" ]]
+git -C "$temporary/repository" rm --quiet backend.env
+mkdir -p "$temporary/repository/deploy/vps"
+printf 'infrastructure\n' >"$temporary/repository/deploy/vps/docker-compose.yml"
+git -C "$temporary/repository" add deploy/vps/docker-compose.yml
+git -C "$temporary/repository" commit --quiet -m infrastructure
+infrastructure="$(git -C "$temporary/repository" rev-parse HEAD)"
+if (stage_delta "$temporary/repository/.git" "$after" "$infrastructure" "$temporary/clean" \
+    "$temporary/infrastructure-staged" "$temporary/unsafe.patch"); then
+    fail "Unreviewed VPS infrastructure changes must be rejected."
+fi
+[[ ! -e "$temporary/infrastructure-staged" ]]
 printf 'Deployment staging, conflict and credential-file tests passed.\n'

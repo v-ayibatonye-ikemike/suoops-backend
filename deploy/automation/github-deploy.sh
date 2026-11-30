@@ -12,6 +12,9 @@ stage_delta() {
     if grep -Eq '(^|/)(\.env|[^/]*\.env|\.npmrc)$' <<<"$changed"; then
         fail "Production credential files must never be deployed from Git."
     fi
+    if grep -Eq '^deploy/vps/' <<<"$changed"; then
+        fail "VPS infrastructure changes require an operator-reviewed deployment and baseline reconciliation."
+    fi
     [[ ! -e "$destination" ]] || fail "The staging destination already exists."
     cp -a "$source" "$destination"
     git --git-dir="$repository" diff --binary "$before" "$after" >"$patch"
@@ -42,7 +45,7 @@ switch_link() {
 check_commit() {
     local repo="$1" sha="$2"
     curl --fail --silent --show-error --location --proto '=https' --max-time 30 \
-        "https://api.github.com/repos/v-ayibatonye-ikemike/$repo/commits/$sha/check-runs" |
+        "https://api.github.com/repos/v-ayibatonye-ikemike/$repo/commits/$sha/check-runs?check_name=production-release-checks&filter=latest&per_page=10" |
         python3 -c '
 import json, sys
 runs = [r for r in json.load(sys.stdin)["check_runs"] if r["name"] == "production-release-checks"]
