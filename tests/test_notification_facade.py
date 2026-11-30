@@ -11,6 +11,7 @@ without external dependencies.
 from __future__ import annotations
 
 from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
 
@@ -79,6 +80,48 @@ async def test_send_invoice_notification(monkeypatch, sample_invoice):
 
     assert result == {"email": True, "whatsapp": True}
     assert calls == {"email": 1, "whatsapp": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text_sent,document_sent", [(False, False), (True, False)])
+async def test_returning_customer_failure_is_not_reported_as_success(
+    monkeypatch, sample_invoice, text_sent, document_sent,
+):
+    from app.bot.whatsapp_client import WhatsAppClient
+    from app.core.config import settings
+
+    service = NotificationService()
+    service.whatsapp_key = "test-key"
+    service.whatsapp_phone_number_id = "test-phone-id"
+    sample_invoice.customer.whatsapp_opted_in = True
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_INVOICE_PAYMENT", "invoice_pdf")
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_INVOICE", "invoice_basic")
+    monkeypatch.setattr(WhatsAppClient, "send_text", Mock(return_value=text_sent))
+    monkeypatch.setattr(WhatsAppClient, "send_document", Mock(return_value=document_sent))
+    monkeypatch.setattr(WhatsAppClient, "send_template", Mock(return_value=False))
+    sent = await service.send_invoice_whatsapp(sample_invoice, sample_invoice.customer.phone, sample_invoice.pdf_url)
+    assert sent is False
+
+
+@pytest.mark.asyncio
+async def test_expired_returning_customer_window_uses_document_template(monkeypatch, sample_invoice):
+    from app.bot.whatsapp_client import WhatsAppClient
+    from app.core.config import settings
+
+    service = NotificationService()
+    service.whatsapp_key = "test-key"
+    service.whatsapp_phone_number_id = "test-phone-id"
+    sample_invoice.customer.whatsapp_opted_in = True
+    sample_invoice.whatsapp_delivery_pending = True
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_INVOICE_PAYMENT", "invoice_pdf")
+    monkeypatch.setattr(WhatsAppClient, "send_text", Mock(return_value=False))
+    template = Mock(return_value=True)
+    monkeypatch.setattr(WhatsAppClient, "send_template", template)
+    sent = await service.send_invoice_whatsapp(sample_invoice, sample_invoice.customer.phone, sample_invoice.pdf_url)
+    assert sent is True
+    assert sample_invoice.whatsapp_delivery_pending is False
+    assert template.call_args.kwargs["template_name"] == "invoice_pdf"
+    assert template.call_args.kwargs["components"][0]["type"] == "header"
 
 
 @pytest.mark.asyncio

@@ -383,11 +383,11 @@ class BaseAppSettings(BaseSettings):
     # still see outliers there to investigate them).
     METRICS_MAX_INVOICE_NAIRA: int = 50_000_000
 
-    # Anti-GMV-bloat: block a SELF "mark as paid" on a large MANUAL revenue
-    # invoice (Naira) from a LOW-TRUST account (flagged / <30d old / no prior
-    # paid invoice / dormant 30d+). Such a confirmation is held for review so
-    # junk/fake invoices can't be self-confirmed into GMV. Online-paid invoices
-    # (webhook) and super-admin force-confirm bypass this. Set 0 to disable.
+    # Review large MANUAL revenue confirmations from LOW-TRUST accounts
+    # (flagged / <30d old / no prior paid invoice / dormant 30d+).
+    # Merchant bookkeeping records paid immediately; platform payment metrics
+    # exclude pending/rejected reviews. Online payments bypass this review.
+    # Set 0 to disable.
     MANUAL_CONFIRM_REVIEW_NAIRA: int = 500_000
     # A confirming account is "new" below this age; "dormant" if no login within
     # the dormancy window. Reused from the escrow trust thresholds' spirit.

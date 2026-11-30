@@ -154,6 +154,7 @@ class Invoice(Base):
     __table_args__ = (
         Index("ix_invoice_issuer_wa_pending", "issuer_id", "whatsapp_delivery_pending"),
         Index("ix_invoice_customer_status", "customer_id", "status"),
+        Index("ix_invoice_payment_review_queue", "payment_review_status", "paid_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -166,6 +167,13 @@ class Invoice(Base):
     whatsapp_delivery_pending: Mapped[bool] = mapped_column(default=False, index=True)
     discount_amount: Mapped[Decimal | None] = mapped_column(Numeric(scale=2), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    payment_review_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    payment_review_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    payment_review_note: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    payment_reviewed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payment_reviewed_by_admin_id: Mapped[int | None] = mapped_column(
+        ForeignKey("admin_users.id", ondelete="SET NULL"), nullable=True
+    )
     due_date: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True),
@@ -207,6 +215,7 @@ class Invoice(Base):
     # Fee ledger: the SuoOps commission (kobo) actually locked in for THIS invoice
     # at creation — manual invoices at the manual rate (charged from the wallet),
     # storefront/online at the storefront rate (collected by Paystack on payment).
+    # Audited wallet refunds reduce this to the net fee; the original is retained in the audit log.
     # Persisted so commission reports read the fee that was really charged instead
     # of recomputing at the current rate (which would rewrite history when rates
     # change). NULL only for legacy rows created before this column / for expenses.
@@ -290,8 +299,8 @@ class User(Base):
     # Invoice balance: purchased invoices available to use (100 invoices = ₦2,500 pack)
     # Decremented when creating revenue invoices. Users buy packs to replenish.
     invoice_balance: Mapped[int] = mapped_column(Integer, default=2, server_default="2")
-    # Prepaid wallet balance in KOBO. Manual invoices deduct max(1% of amount,
-    # ₦100) at creation; this is the active billing field. New signups start with
+    # Prepaid wallet balance in KOBO. Manual invoices deduct 0.5%, minimum ₦100,
+    # with amount-based caps at creation; this is the active billing field. New signups start with
     # a ₦100 starter wallet (one free small invoice's worth of goodwill).
     # invoice_balance above is legacy (migrated into this wallet at ₦30/credit).
     wallet_balance_kobo: Mapped[int] = mapped_column(Integer, default=10000, server_default="10000")

@@ -72,6 +72,7 @@ def retention_metrics(db: Session, now: dt.datetime) -> dict:
             i
             for i in invoices
             if i.invoice_type == "revenue" and i.status == "paid" and i.paid_at and start <= utc(i.paid_at) < end
+            and i.payment_review_status in (None, "approved")
         ]
         charged = [
             i
