@@ -1,9 +1,11 @@
 # SSH-free GitHub deployment
 
 Application checks run on GitHub-hosted runners. The private `suoops-deploy`
-repository polls both application repositories' `main` branches every five
-minutes and invokes a root-owned operator through a dedicated unprivileged
-runner. GitHub schedules can be delayed; manual dispatch is also available.
+repository deploys the current application `main` commits only when an operator
+selects **Actions > Production deployment > Run workflow**. Scheduled polling
+is disabled to prevent repeated failure emails for an unchanged blocked release.
+Manual dispatch invokes a root-owned operator through a dedicated unprivileged
+runner.
 The server runner is registered **only** to the private deployment repository,
 never to either public application repository.
 
