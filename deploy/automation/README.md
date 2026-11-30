@@ -1,0 +1,41 @@
+# SSH-free GitHub deployment
+
+Application checks run on GitHub-hosted runners. The private `suoops-deploy`
+repository polls both application repositories' `main` branches every five
+minutes and invokes a root-owned operator through a dedicated unprivileged
+runner. GitHub schedules can be delayed; manual dispatch is also available.
+The server runner is registered **only** to the private deployment repository,
+never to either public application repository.
+
+Both exact main commits must pass `production-release-checks`. The backend
+check covers billing, refunds, payment review and invoice delivery; frontend
+checks cover pricing/payment UX and both TypeScript applications. Other
+existing CI workflows remain in place.
+
+Production currently uses source archives, including deployment configuration
+not yet tracked by the application repositories. Consequently the operator
+applies Git deltas from the recorded deployed commits to a copy of the active
+archive, rather than replacing it with a fresh checkout. Unrelated deployed
+files and production settings remain intact. Patch conflicts or a manually
+changed release stop deployment and require explicit baseline reconciliation.
+No production credential files may be introduced by Git.
+
+Builds are sequential. An encrypted backup precedes migrations and activation.
+API, worker, both frontends, public readiness and scheduler startup must pass
+before source links and deployment state are promoted. Every Compose operation
+uses an explicitly resolved physical release directory. Deployment never runs
+the financial refund operator.
+
+Application rollback does not automatically restore a database backup. Use
+expand/contract migrations so the preceding app release remains compatible.
+A failed commit pair is recorded to prevent repeated expensive automatic
+retries. Inspect the failed run and production health before removing only
+`/opt/suoops/deployment/failed-pair` to request a retry.
+
+The root-owned `/usr/local/sbin/suoops-github-deploy` cannot be updated by the
+runner, and its sudo permission accepts no arguments. Updating the operator or
+reconciling a manual deployment requires the Recovery Console. The installer
+verifies the operator checksum and official runner archive checksum, receives
+the short-lived registration token without terminal echo, and stores runner
+credentials outside application source directories. Do not commit or log
+registration tokens, production environment files or runner credentials.

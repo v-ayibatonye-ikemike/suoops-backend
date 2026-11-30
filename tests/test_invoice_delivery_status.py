@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +8,7 @@ from app.api.routes_auth import get_current_user_id
 from app.models.models import Invoice, User
 from app.services.notification.service import NotificationService
 from app.services.pdf_service import PDFService
+from app.workers.tasks import generate_invoice_pdf_async
 
 
 @pytest.mark.parametrize("sent,pending,include_phone", [
@@ -26,6 +27,7 @@ def test_web_invoice_reports_whatsapp_outcome_without_losing_saved_invoice(
     db_session.add(seller)
     db_session.commit()
     monkeypatch.setattr(PDFService, "generate_invoice_pdf", lambda *args, **kwargs: "https://example.com/invoice.pdf")
+    monkeypatch.setattr(generate_invoice_pdf_async, "delay", Mock())
     async def send(**kwargs):
         kwargs["invoice"].whatsapp_delivery_pending = pending
         return {"email": False, "whatsapp": sent}
