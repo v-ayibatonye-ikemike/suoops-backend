@@ -103,6 +103,47 @@ def test_retention_missing_message_id_is_unknown(api_transport):
         smtp.send_retention_email("owner@example.test", "Retention", "Body", "https://suoops.com/unsubscribe/test")
 
 
+def test_retention_links_are_labelled_and_one_click_unsubscribe_is_preserved(api_transport):
+    from html.parser import HTMLParser
+
+    unsubscribe_url = "https://api.suoops.com/ai/retention/unsubscribe?token=signed.test.token&source=email"
+    body = (
+        "Hi Owner,\n\nReview collections and stock before your next sale.\n\n"
+        "Review your business priorities: https://suoops.com/dashboard\n\n"
+        f"Stop these emails: {unsubscribe_url}"
+    )
+    assert smtp.send_retention_email("owner@example.test", "Business priorities", body, unsubscribe_url)
+
+    payload = api_transport.post.call_args.kwargs["json"]
+    assert payload["textContent"] == body
+    assert payload["headers"]["List-Unsubscribe"] == f"<{unsubscribe_url}>"
+    assert payload["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+    assert "htmlContent" in payload
+
+    class EmailParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.links = []
+            self.text = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "a":
+                self.links.append(dict(attrs)["href"])
+
+        def handle_data(self, data):
+            self.text.append(data)
+
+    parsed = EmailParser()
+    parsed.feed(payload["htmlContent"])
+    visible_text = " ".join(parsed.text)
+    assert unsubscribe_url in parsed.links
+    assert "https://suoops.com/dashboard" in parsed.links
+    assert "signed.test.token" not in visible_text
+    assert "https://" not in visible_text
+    assert "Review your business priorities" in visible_text
+    assert "Unsubscribe from business updates" in visible_text
+
+
 def test_batch_order_and_suppression(api_transport, monkeypatch):
     monkeypatch.setattr("app.services.email_suppression.is_suppressed", lambda email: email.startswith("skip"))
     emails = [
@@ -112,6 +153,8 @@ def test_batch_order_and_suppression(api_transport, monkeypatch):
     ]
     assert smtp.send_smtp_batch(emails) == [True, False, True]
     assert [call.kwargs["json"]["subject"] for call in api_transport.post.call_args_list] == ["First", "Last"]
+    assert "<html" in api_transport.post.call_args_list[0].kwargs["json"]["htmlContent"]
+    assert api_transport.post.call_args_list[1].kwargs["json"]["htmlContent"] == "<p>Body</p>"
 
 
 @pytest.mark.asyncio
@@ -141,9 +184,46 @@ async def test_async_notifications_use_api_and_preserve_pdf(api_transport, monke
         sent = await service.send_email("owner@example.test", "Subject", "Body")
     assert sent
     payload = api_transport.post.call_args.kwargs["json"]
+    assert "<html" in payload["htmlContent"]
     if kind != "simple":
         assert base64.b64decode(payload["attachment"][0]["content"]) == b"%PDF-live-test"
         assert payload["attachment"][0]["name"] == f"{kind.title()}_TEST.pdf"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["invoice", "receipt", "simple"])
+async def test_async_smtp_notifications_also_include_html(monkeypatch, kind):
+    from app.services.notification import email_helpers
+    from app.services.notification.service import NotificationService
+
+    monkeypatch.setattr(settings, "EMAIL_TRANSPORT", "smtp")
+    monkeypatch.setattr(settings, "FRONTEND_URL", "https://suoops.com")
+    send = AsyncMock()
+    monkeypatch.setattr(email_helpers.aiosmtplib, "send", send)
+    service = NotificationService()
+    monkeypatch.setattr(service, "_get_smtp_config", lambda: {
+        "host": "smtp.example.test", "port": 587, "user": "test", "password": "test",
+    })
+    invoice = SimpleNamespace(
+        invoice_id="TEST", amount=100, status="pending", customer=None, due_date=None,
+        issuer=None, receipt_pdf_url=None,
+    )
+    if kind == "invoice":
+        sent = await service.send_invoice_email(invoice, "owner@example.test")
+    elif kind == "receipt":
+        sent = await service.send_receipt_email(invoice, "owner@example.test")
+    else:
+        sent = await service.send_email(
+            "owner@example.test", "Invoice", "View invoice: https://suoops.com/pay/TEST"
+        )
+    assert sent
+    message = send.await_args.args[0]
+    parts = [part for part in message.walk() if not part.is_multipart()]
+    assert [part.get_content_type() for part in parts] == ["text/plain", "text/html"]
+    html = parts[1].get_payload(decode=True).decode()
+    assert "<html" in html
+    if kind != "receipt":
+        assert 'href="https://suoops.com/pay/TEST"' in html
 
 
 def test_admin_and_support_accept_api_only_configuration(api_transport, monkeypatch):

@@ -14,6 +14,7 @@ from email.utils import getaddresses, parseaddr
 import httpx
 
 from app.core.config import settings
+from app.utils.email_content import add_html_alternative
 
 logger = logging.getLogger(__name__)
 
@@ -124,6 +125,7 @@ def send_email_message(
     message: Message, *, smtp_config: Mapping[str, object] | None = None, timeout: int = 15,
 ) -> bool:
     """Deliver existing MIME content using the explicitly selected transport."""
+    add_html_alternative(message)
     if email_api_enabled():
         return _send_brevo_message(message, timeout)
     if smtp_config is None:
@@ -302,6 +304,7 @@ def send_email_with_fallback(
         msg.attach(MIMEText(plain_body, "plain"))
         if html_body:
             msg.attach(MIMEText(html_body, "html"))
+        add_html_alternative(msg)
         submitted = False
         try:
             with smtplib.SMTP(host, port, timeout=timeout) as server:
@@ -380,6 +383,7 @@ def send_smtp_batch(
                     msg.attach(MIMEText(plain_body, "plain"))
                     if html_body:
                         msg.attach(MIMEText(html_body, "html"))
+                    add_html_alternative(msg)
                     try:
                         server.send_message(msg)
                         results.append(True)

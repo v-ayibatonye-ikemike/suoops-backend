@@ -138,3 +138,24 @@ def test_retention_uses_brevo_only_and_never_retries_uncertain_submission(two_pr
         message = server.send_message.call_args.args[0]
         assert message["List-Unsubscribe"] == f"<{unsubscribe_url}>"
         assert message["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+        assert [part.get_content_type() for part in message.get_payload()] == ["text/plain", "text/html"]
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_plain_only_smtp_emails_get_readable_html(two_providers, monkeypatch, batch):
+    monkeypatch.setattr("app.services.email_suppression.is_suppressed", lambda email: False)
+    server = MagicMock()
+    connection = MagicMock()
+    connection.return_value.__enter__.return_value = server
+    monkeypatch.setattr(smtp_mod.smtplib, "SMTP", connection)
+    body = "View invoice: https://suoops.com/pay/INV-123"
+    if batch:
+        assert smtp_mod.send_smtp_batch([("owner@example.test", "Invoice", None, body)]) == [True]
+    else:
+        assert smtp_mod.send_email_with_fallback("owner@example.test", "Invoice", None, body)
+    message = server.send_message.call_args.args[0]
+    plain, html = message.get_payload()
+    assert plain.get_payload(decode=True).decode() == body
+    html_body = html.get_payload(decode=True).decode()
+    assert '>View invoice</a>' in html_body
+    assert 'href="https://suoops.com/pay/INV-123"' in html_body

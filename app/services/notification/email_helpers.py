@@ -12,6 +12,7 @@ import aiosmtplib
 import httpx
 
 from app.core.config import settings
+from app.utils.email_content import add_html_alternative
 from app.utils.smtp import email_api_enabled, send_email_message
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -78,6 +79,7 @@ Thank you for your business!
 Powered by SuoOps
 """
         msg.attach(MIMEText(body, "plain"))
+        add_html_alternative(msg)
 
         if pdf_url:
             try:
@@ -159,6 +161,7 @@ Thank you for your business!
 Powered by SuoOps
 """
         msg.attach(MIMEText(body, "plain"))
+        add_html_alternative(msg)
 
         effective_pdf_url = pdf_url or getattr(invoice, "receipt_pdf_url", None)
         if effective_pdf_url:
@@ -209,6 +212,7 @@ async def send_simple_email(service: NotificationService, to_email: str, subject
         msg["To"] = to_email
         msg["Subject"] = subject
         msg.attach(MIMEText(body, "plain"))
+        add_html_alternative(msg)
 
         if email_api_enabled():
             return await to_thread(send_email_message, msg)
