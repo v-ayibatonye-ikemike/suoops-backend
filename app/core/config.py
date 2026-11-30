@@ -2,16 +2,40 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from pathlib import Path
+from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class BaseAppSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=Path(".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
 
     APP_NAME: str = "SuoOps"
     ENV: str = "dev"
+
+    @field_validator("ENV")
+    @classmethod
+    def normalize_environment(cls, value: str) -> str:
+        environment = value.strip().lower()
+        environment = {
+            "development": "dev",
+            "testing": "test",
+            "production": "prod",
+        }.get(environment, environment)
+        if environment not in {"dev", "test", "prod"}:
+            raise ValueError("Unsupported application environment; use dev, test, or prod")
+        return environment
+
+    HIOBUY_ENABLED: bool = False
+    HIOBUY_API_KEY: SecretStr | None = None
+    HIOBUY_PILOT_USER_IDS: list[int] = []
     DATABASE_URL: str | None = None
     S3_ENDPOINT: str | None = None
     S3_ACCESS_KEY: str | None = None
@@ -22,6 +46,7 @@ class BaseAppSettings(BaseSettings):
 
     # Email Configuration - Using Brevo
     EMAIL_PROVIDER: str = "brevo"  # We use Brevo for email
+    EMAIL_TRANSPORT: Literal["smtp", "brevo_api"] = "smtp"
     FROM_EMAIL: str | None = None
 
     # SMTP Configuration (Generic - works with Brevo, SES, etc.)
@@ -507,9 +532,9 @@ _ENV_TO_SETTINGS: dict[str, type[BaseAppSettings]] = {
 @lru_cache
 def get_settings() -> BaseAppSettings:
     env_name = os.getenv("APP_ENV") or os.getenv("ENV") or "dev"
-    env = env_name.lower()
+    env = env_name.strip().lower()
     settings_cls = _ENV_TO_SETTINGS.get(env, DevSettings)
-    return settings_cls()
+    return settings_cls(ENV=env)
 
 
 settings = get_settings()

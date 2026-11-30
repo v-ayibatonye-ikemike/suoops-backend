@@ -12,9 +12,9 @@ from starlette.requests import Request
 from starlette.types import ASGIApp
 
 from app.api.rate_limit import increment_rate_limit_exceeded, limiter
-from app.api.routes_ai import router as ai_router
 from app.api.routes_admin import router as admin_router
 from app.api.routes_admin_auth import router as admin_auth_router
+from app.api.routes_ai import router as ai_router
 from app.api.routes_analytics import router as analytics_router
 from app.api.routes_auth import router as auth_router
 from app.api.routes_expense import router as expense_router
@@ -26,6 +26,7 @@ from app.api.routes_metrics import router as metrics_router
 from app.api.routes_oauth import router as oauth_router
 from app.api.routes_ocr import router as ocr_router
 from app.api.routes_referral import router as referral_router
+from app.api.routes_sourcing import router as sourcing_router
 from app.api.routes_storefront import public_router as storefront_public_router
 from app.api.routes_storefront import router as storefront_router
 from app.api.routes_subscription import router as subscription_router
@@ -249,6 +250,7 @@ def create_app() -> FastAPI:
     app.include_router(metrics_router, tags=["metrics"])
     app.include_router(telemetry_router, tags=["telemetry"])
     app.include_router(inventory_router, prefix="/inventory", tags=["inventory"])
+    app.include_router(sourcing_router)
     app.include_router(storefront_router, prefix="/inventory", tags=["storefront"])
     app.include_router(storefront_public_router, prefix="/public", tags=["storefront"])
     app.include_router(team_router, tags=["team"])

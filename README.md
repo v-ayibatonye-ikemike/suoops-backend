@@ -17,6 +17,43 @@ poetry run uvicorn app.api.main:app --reload
 
 > Deployments use `requirements.txt` + `.python-version`. The repository intentionally omits `poetry.lock` so the build environment doesn't detect multiple package managers—generate it locally if you need a lockfile, but leave it untracked.
 
+### VPS deployment and test isolation
+
+All production services run on DigitalOcean; Render and Vercel are retired.
+Legacy deployment reports are historical, not current operating instructions.
+The frontend repositories retain disabled Vercel Git deployment settings only
+to prevent accidental deployments through old integrations.
+
+See the [VPS deployment runbook](deploy/vps/README.md) for private PostgreSQL/Redis,
+Cloudflare ingress, encrypted backups, OAuth token re-encryption and recovery.
+On DigitalOcean, configure `EMAIL_TRANSPORT=brevo_api` and a REST `BREVO_API_KEY`
+to deliver OTPs, notifications and PDF attachments over HTTPS rather than blocked
+SMTP ports. The application default remains `smtp` for existing deployments.
+
+Run tests with `python -m pytest`. The test bootstrap selects `APP_ENV=test` and
+`ENV=test` and clears `SENTRY_DSN` before importing the application; test settings
+also prevent Sentry initialization. Development and production reporting remain
+enabled when configured. Tests default `REDIS_URL` to empty, overriding a local
+`.env` so invoice caching and OTP storage do not contact localhost Redis. An
+explicit process-level `REDIS_URL` remains available for Redis integration tests.
+
+### Production configuration and Redis TLS
+
+`APP_ENV` takes precedence over `ENV`. Supported names are `dev`/`development`,
+`test`/`testing`, and `prod`/`production`; settings normalize these to `dev`,
+`test`, and `prod` before applying security checks. Unknown environments fail
+startup instead of falling back to development. Production aliases enforce the
+same required-secret, webhook-authentication, and insecure-default checks.
+
+For `rediss://` connections, Redis clients, Celery, and the scheduler verify the
+server certificate and hostname. `REDIS_SSL_CERT_REQS` defaults to `required`;
+production does not allow `none` or `optional`. Set `REDIS_SSL_CA_CERTS` to a
+trusted CA bundle for private/self-signed providers rather than disabling
+verification. Plain private-network `redis://` connections are unchanged.
+Before deploying, validate both API and worker settings and the provider's CA
+chain: previously skipped production checks or invalid TLS configuration now
+prevent startup. This change does not rotate existing credentials.
+
 ### Frontend
 ```bash
 cd frontend
@@ -44,6 +81,39 @@ app/
 templates/        # HTML templates for PDF generation
 tests/            # pytest suite
 ```
+
+## Read-only sourcing pilot
+
+The dashboard sourcing screen uses authenticated `/sourcing/status`,
+`/sourcing/products/search` and `/sourcing/products/detail` endpoints. There are
+no procurement, payment, shipping or inventory-import operations.
+
+To enable live trial discovery:
+
+1. Authorize an eligible marketplace account in HioBuy's developer portal.
+   For the free trial, confirm self fulfillment only if you intend to use your
+   own marketplace account. This feature does not procure or ship anything.
+2. Create a production (`hio_live_`) key with only product search/detail permissions.
+3. Set `HIOBUY_API_KEY` in the backend's secret environment,
+   `HIOBUY_ENABLED=true`, and `HIOBUY_PILOT_USER_IDS=[123]` using the actual SuoOps
+   user ID from `/users/me`. The allowlist applies to individual signed-in users,
+   not every member of their workspace. An empty allowlist grants nobody access.
+4. Set `NEXT_PUBLIC_HIOBUY_ENABLED=true` in the frontend and rebuild to show the
+   entry link on Inventory, or visit `/dashboard/sourcing` directly.
+
+Sandbox keys are deliberately rejected; live failures never fall back to mock
+data. All HioBuy requests are made server-side against a fixed provider origin.
+Search is explicit (not search-as-you-type); page size is capped at 20 and calls
+are rate-limited. The trial currently provides 100 shared billable units/day;
+search typically uses two units and detail one. No automatic retries or
+background refreshes are performed. Check the portal for current entitlements.
+
+Prices are CNY product prices, not Nigerian landed costs. Missing prices or stock
+remain unknown, not zero. Product descriptions are not rendered as HTML. No
+catalog mirror or persistent product-data cache is created. Use trial discovery
+for genuine sourcing evaluation, subject to HioBuy's commerce-use terms.
+
+Run focused tests with `python -m pytest tests/test_sourcing.py`.
 
 ## High-Level Flow
 
