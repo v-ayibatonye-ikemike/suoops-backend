@@ -11,6 +11,10 @@ Both exact main commits must pass `production-release-checks`. The backend
 check covers billing, refunds, payment review and invoice delivery; frontend
 checks cover pricing/payment UX and both TypeScript applications. Other
 existing CI workflows remain in place.
+The backend's existing `pip-audit` check must also succeed for the exact main
+commit. A failed, pending or missing dependency audit blocks deployment before
+source staging, builds, migrations or any production restart. There is no
+baseline-vulnerability exception.
 
 Production currently uses source archives, including deployment configuration
 not yet tracked by the application repositories. Consequently the operator

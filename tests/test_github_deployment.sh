@@ -54,4 +54,16 @@ if (stage_delta "$temporary/repository/.git" "$after" "$infrastructure" "$tempor
     fail "Unreviewed VPS infrastructure changes must be rejected."
 fi
 [[ ! -e "$temporary/infrastructure-staged" ]]
+curl() { printf '%s\n' "$check_payload"; }
+check_payload='{"check_runs":[{"id":1,"name":"production-release-checks","status":"completed","conclusion":"success","html_url":"test-release"},{"id":2,"name":"pip-audit","status":"completed","conclusion":"failure","html_url":"test-audit"}]}'
+if check_commit suoops-backend test-commit; then
+    fail "A failed dependency audit must block deployment even when release tests pass."
+fi
+check_payload='{"check_runs":[{"id":1,"name":"production-release-checks","status":"completed","conclusion":"success","html_url":"test-release"},{"id":2,"name":"pip-audit","status":"completed","conclusion":"success","html_url":"test-audit"}]}'
+check_commit suoops-backend test-commit
+check_payload='{"check_runs":[{"id":1,"name":"production-release-checks","status":"completed","conclusion":"success","html_url":"test-release"}]}'
+if check_commit suoops-backend test-commit; then
+    fail "A missing dependency audit must block deployment."
+fi
+check_commit suoops-frontend test-commit
 printf 'Deployment staging, conflict and credential-file tests passed.\n'

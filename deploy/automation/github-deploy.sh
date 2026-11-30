@@ -43,18 +43,21 @@ switch_link() {
 }
 
 check_commit() {
-    local repo="$1" sha="$2"
+    local repo="$1" sha="$2" required=production-release-checks
+    if [[ "$repo" == suoops-backend ]]; then required=production-release-checks,pip-audit; fi
     curl --fail --silent --show-error --location --proto '=https' --max-time 30 \
-        "https://api.github.com/repos/v-ayibatonye-ikemike/$repo/commits/$sha/check-runs?check_name=production-release-checks&filter=latest&per_page=10" |
+        "https://api.github.com/repos/v-ayibatonye-ikemike/$repo/commits/$sha/check-runs?filter=latest&per_page=100" |
         python3 -c '
 import json, sys
-runs = [r for r in json.load(sys.stdin)["check_runs"] if r["name"] == "production-release-checks"]
-if not runs:
-    raise SystemExit("Required production-release-checks has not run.")
-run = max(runs, key=lambda r: r["id"])
-if run["status"] != "completed" or run["conclusion"] != "success":
-    raise SystemExit("Required release check is not successful: " + run["html_url"])
-'
+all_runs = json.load(sys.stdin)["check_runs"]
+for name in sys.argv[1].split(","):
+    runs = [r for r in all_runs if r["name"] == name]
+    if not runs:
+        raise SystemExit("Required " + name + " has not run.")
+    run = max(runs, key=lambda r: r["id"])
+    if run["status"] != "completed" or run["conclusion"] != "success":
+        raise SystemExit("Required " + name + " is not successful: " + run["html_url"])
+' "$required"
 }
 
 main() {
