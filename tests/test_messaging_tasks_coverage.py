@@ -120,9 +120,11 @@ def wa(monkeypatch):
 @pytest.fixture
 def smtp_ok(monkeypatch):
     """Configure SMTP creds and patch smtplib.SMTP so email helpers succeed."""
+    monkeypatch.setattr(settings, "EMAIL_TRANSPORT", "smtp")
     monkeypatch.setattr(settings, "SMTP_USER", "smtp-user", raising=False)
     monkeypatch.setattr(settings, "SMTP_PASSWORD", "smtp-pass", raising=False)
     fake_smtp = MagicMock()
+    fake_smtp.return_value.__enter__.return_value.send_message.return_value = {}
     monkeypatch.setattr(smtplib, "SMTP", fake_smtp)
     return fake_smtp
 

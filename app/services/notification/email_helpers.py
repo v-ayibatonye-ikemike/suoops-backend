@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from asyncio import to_thread
 from datetime import datetime, timezone
 from email.mime.application import MIMEApplication
 from email.mime.multipart import MIMEMultipart
@@ -11,6 +12,8 @@ import aiosmtplib
 import httpx
 
 from app.core.config import settings
+from app.utils.email_content import add_html_alternative
+from app.utils.smtp import email_api_enabled, send_email_message
 
 if TYPE_CHECKING:  # pragma: no cover
     from app.models import models
@@ -76,6 +79,7 @@ Thank you for your business!
 Powered by SuoOps
 """
         msg.attach(MIMEText(body, "plain"))
+        add_html_alternative(msg)
 
         if pdf_url:
             try:
@@ -90,6 +94,8 @@ Powered by SuoOps
             except Exception as e:  # pragma: no cover
                 logger.error("Failed to download PDF for email attachment: %s", e)
 
+        if email_api_enabled():
+            return await to_thread(send_email_message, msg)
         await aiosmtplib.send(
             msg,
             hostname=smtp_host,
@@ -155,6 +161,7 @@ Thank you for your business!
 Powered by SuoOps
 """
         msg.attach(MIMEText(body, "plain"))
+        add_html_alternative(msg)
 
         effective_pdf_url = pdf_url or getattr(invoice, "receipt_pdf_url", None)
         if effective_pdf_url:
@@ -170,6 +177,8 @@ Powered by SuoOps
             except Exception as e:  # pragma: no cover
                 logger.error("Failed to download PDF for receipt: %s", e)
 
+        if email_api_enabled():
+            return await to_thread(send_email_message, msg)
         await aiosmtplib.send(
             msg,
             hostname=smtp_host,
@@ -203,7 +212,10 @@ async def send_simple_email(service: NotificationService, to_email: str, subject
         msg["To"] = to_email
         msg["Subject"] = subject
         msg.attach(MIMEText(body, "plain"))
+        add_html_alternative(msg)
 
+        if email_api_enabled():
+            return await to_thread(send_email_message, msg)
         await aiosmtplib.send(
             msg,
             hostname=smtp_host,

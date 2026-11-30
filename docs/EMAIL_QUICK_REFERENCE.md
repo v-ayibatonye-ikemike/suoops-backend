@@ -1,5 +1,27 @@
 # Quick Reference: Email System
 
+## Customer-facing links
+
+Shared email delivery adds a mobile-friendly HTML alternative when a sender
+provides only plain text. URLs become labelled links or action buttons; signed
+unsubscribe and invitation tokens are kept in link destinations, not displayed
+as paragraphs of text. Existing custom HTML templates are preserved.
+
+Use `send_email_with_fallback`, `send_smtp_batch`, or `send_email_message` for
+delivery. Async notification helpers apply the same formatting before their
+SMTP/API paths. Keep the original plain-text alternative for text-only clients,
+including complete URLs; never shorten or truncate signed destinations.
+Retention `List-Unsubscribe` headers, consent checks and delivery rules are
+unchanged. This formatting does not apply to WhatsApp messages.
+
+## Delivery transport
+
+`EMAIL_TRANSPORT=smtp` retains SMTP delivery and the configured provider order.
+`EMAIL_TRANSPORT=brevo_api` selects Brevo HTTPS delivery using `BREVO_API_KEY`
+(a REST API key, not an SMTP key). API mode requires confirmed provider acceptance;
+an uncertain retention submission must not be retried through another channel.
+Both modes preserve MIME body alternatives, attachments and unsubscribe headers.
+
 ## Current Setup (October 22, 2025)
 
 ✅ **Active Provider:** Gmail SMTP  
