@@ -152,7 +152,7 @@ prepare)
             remote sudo -n tar -C "$target_mount" -xf -
     done
     target_phase prepare-ingress
-    [[ "$(curl --silent --show-error --retry 3 --retry-connrefused --retry-delay 1 --max-time 20 --output "$work/ingress-maintenance.txt" \
+    [[ "$(curl --silent --show-error --retry 3 --retry-all-errors --retry-delay 1 --max-time 20 --output "$work/ingress-maintenance.txt" \
         --write-out '%{http_code}' --resolve api.suoops.com:443:10.106.0.2 https://api.suoops.com/healthz)" == 503 ]] ||
         fail "Private HTTPS maintenance probe failed."
     systemctl start "$runner"
@@ -223,7 +223,7 @@ prepare-ingress)
     require_phase prepared
     cmp "$work/Caddyfile.maintenance" "$vps/Caddyfile"
     dc up -d --no-build caddy </dev/null
-    [[ "$(curl --silent --show-error --retry 3 --retry-connrefused --retry-delay 1 --max-time 20 --output "$work/ingress-maintenance.txt" \
+    [[ "$(curl --silent --show-error --retry 3 --retry-all-errors --retry-delay 1 --max-time 20 --output "$work/ingress-maintenance.txt" \
         --write-out '%{http_code}' --resolve api.suoops.com:443:127.0.0.1 https://api.suoops.com/healthz)" == 503 ]] ||
         fail "Candidate HTTPS maintenance is not ready."
     phase ingress-ready
