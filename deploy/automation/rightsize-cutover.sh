@@ -105,7 +105,7 @@ fi
 host="$(curl --fail --silent --show-error --max-time 10 http://169.254.169.254/metadata/v1/id)"
 case "$mode" in
     prepare|freeze|rollback-source|commit) [[ "$host" == 617087453 ]] || fail "Wrong source Droplet." ;;
-    setup-target|load-target|verify-target|activate-target|fence-target)
+    setup-target|prepare-ingress|load-target|verify-target|activate-target|fence-target)
         [[ "$host" == 625326682 ]] || fail "Wrong candidate Droplet." ;;
     *) fail "Unknown cutover phase: $mode" ;;
 esac
@@ -151,6 +151,10 @@ prepare)
         tar -C "$(volume_path "suoops-vps_$volume")" -cf - . |
             remote sudo -n tar -C "$target_mount" -xf -
     done
+    target_phase prepare-ingress
+    [[ "$(curl --silent --show-error --retry 3 --retry-connrefused --retry-delay 1 --max-time 20 --output "$work/ingress-maintenance.txt" \
+        --write-out '%{http_code}' --resolve api.suoops.com:443:10.106.0.2 https://api.suoops.com/healthz)" == 503 ]] ||
+        fail "Private HTTPS maintenance probe failed."
     systemctl start "$runner"
     phase prepared
     printf 'PREPARATION_PASS: source production unchanged; candidate management and certificates staged.\n'
@@ -215,6 +219,16 @@ setup-target)
     phase prepared
     printf 'CANDIDATE_PREPARATION_PASS\n'
     ;;
+prepare-ingress)
+    require_phase prepared
+    cmp "$work/Caddyfile.maintenance" "$vps/Caddyfile"
+    dc up -d --no-build caddy </dev/null
+    [[ "$(curl --silent --show-error --retry 3 --retry-connrefused --retry-delay 1 --max-time 20 --output "$work/ingress-maintenance.txt" \
+        --write-out '%{http_code}' --resolve api.suoops.com:443:127.0.0.1 https://api.suoops.com/healthz)" == 503 ]] ||
+        fail "Candidate HTTPS maintenance is not ready."
+    phase ingress-ready
+    printf 'CANDIDATE_HTTPS_MAINTENANCE_PASS\n'
+    ;;
 freeze)
     require_phase prepared
     [[ "${2:-}" == perimeter-and-dns-baseline-verified ]] || fail "Verify provider perimeter and unchanged DNS first."
@@ -259,10 +273,12 @@ freeze)
     printf 'READY_FOR_DNS: both origins show persistent maintenance; no target worker or scheduler is running.\n'
     ;;
 load-target)
-    require_phase prepared
+    require_phase ingress-ready
     bundle="$work/final"
-    [[ -z "$(docker ps -aq --filter label=com.docker.compose.project=suoops-vps)" ]] ||
-        fail "Refusing to restore over an existing production project."
+    [[ "$(docker ps -a --filter label=com.docker.compose.project=suoops-vps \
+        --format '{{.Label "com.docker.compose.service"}}')" == caddy ]] ||
+        fail "Only the preverified maintenance proxy may exist before restore."
+    cmp "$work/Caddyfile.maintenance" "$vps/Caddyfile"
     (cd "$bundle"; sha256sum -c SHA256SUMS)
     cp -p "$bundle"/{.env,backend.env,caddy.env,monitor.env,docker-compose.override.yml} "$vps/"
     dc config --quiet
