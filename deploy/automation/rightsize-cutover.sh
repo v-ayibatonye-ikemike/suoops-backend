@@ -39,8 +39,17 @@ maintenance_file() {
 CADDY
 }
 caddy_mode() {
+    local attempt
     cat "$work/Caddyfile.$1" >"$vps/Caddyfile"
-    dc exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile </dev/null
+    dc up -d --no-deps --no-build caddy </dev/null
+    for attempt in {1..10}; do
+        if dc exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile </dev/null; then
+            return 0
+        fi
+        printf 'Caddy admin listener reload %s failed; retrying in one second.\n' "$attempt" >&2
+        sleep 1
+    done
+    fail "Caddy did not reload the requested configuration."
 }
 ingress_probe() {
     local address="$1" status attempt
@@ -93,7 +102,7 @@ canonical_dump() {
 
 if [[ "$mode" == self-test ]]; then
     test_dir="$(mktemp -d "${TMPDIR:-/tmp}/suoops-cutover-test.XXXXXXXX")"
-    trap 'rm -f -- "$test_dir"/{expected,actual,changed}.{counts,rows.sha256,sequences.sha256}; rmdir "$test_dir"' EXIT
+    trap 'rm -f -- "$test_dir"/{expected,actual,changed}.{counts,rows.sha256,sequences.sha256} "$test_dir/probe.calls"; rmdir "$test_dir"' EXIT
     fixture() {
         printf '%s\n' 'COPY public.example (id, value) FROM stdin;' \
             $'2\tbeta' $'1\talpha' '\.' 'COPY public.empty (id) FROM stdin;' '\.' \
@@ -111,7 +120,18 @@ if [[ "$mode" == self-test ]]; then
     cmp "$test_dir/expected.counts" "$test_dir/changed.counts"
     if cmp -s "$test_dir/expected.rows.sha256" "$test_dir/changed.rows.sha256"; then fail "Missed a row change."; fi
     if cmp -s "$test_dir/expected.sequences.sha256" "$test_dir/changed.sequences.sha256"; then fail "Missed a sequence change."; fi
-    printf 'SELF_TEST_PASS: ordering, empty tables, changed contents and changed sequence values.\n'
+    curl() {
+        local argument
+        for argument in "$@"; do
+            [[ "$argument" != --retry* ]] || fail "An expected 503 must not honor Retry-After automatically."
+        done
+        printf 'x' >>"$test_dir/probe.calls"
+        printf '503'
+    }
+    work="$test_dir"
+    ingress_probe 127.0.0.1
+    [[ "$(wc -c <"$test_dir/probe.calls" | tr -d ' ')" == 1 ]] || fail "Expected maintenance was retried."
+    printf 'SELF_TEST_PASS: ordering, empty tables, changed rows/sequences and a single expected-503 probe.\n'
     exit 0
 fi
 

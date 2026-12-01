@@ -106,3 +106,13 @@ The original server remains intact but fenced for rollback. Stopping it does
 not end its billing; deletion requires separate approval after observation.
 Runtime/restore tests and swap do not guarantee that every future image build
 fits in 4 GiB; prefer reviewed off-host builds for sustained growth.
+
+The original Caddy container predated release-directory symlinks. Its bind
+mount still referenced the preceding release even after a successful reload.
+The maintenance transition must reconcile the Caddy-only Compose service
+before reloading; do not assume editing the current release file changes an
+older container's mounted inode. The cutover required this Caddy-only rebind
+while the API was stopped. The new origin then passed private HTTPS probes.
+Expected HTTP 503 probes must not use curl's automatic HTTP retries: its
+`Retry-After` header deliberately requests a customer delay, not an operator
+startup-probe delay.
