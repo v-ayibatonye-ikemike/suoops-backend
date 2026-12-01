@@ -42,6 +42,20 @@ caddy_mode() {
     cat "$work/Caddyfile.$1" >"$vps/Caddyfile"
     dc exec -T caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile </dev/null
 }
+ingress_probe() {
+    local address="$1" status attempt
+    for attempt in {1..10}; do
+        if status="$(curl --silent --show-error --connect-timeout 2 --max-time 5 \
+            --output "$work/ingress-maintenance.txt" --write-out '%{http_code}' \
+            --resolve "api.suoops.com:443:$address" https://api.suoops.com/healthz)"; then
+            [[ "$status" == 503 ]] || fail "Expected HTTPS maintenance, received HTTP $status."
+            return 0
+        fi
+        printf 'TLS listener startup probe %s failed; retrying in one second.\n' "$attempt" >&2
+        sleep 1
+    done
+    fail "HTTPS maintenance listener did not become ready."
+}
 healthy() {
     local service="$1" status attempt
     for attempt in {1..80}; do
@@ -152,9 +166,7 @@ prepare)
             remote sudo -n tar -C "$target_mount" -xf -
     done
     target_phase prepare-ingress
-    [[ "$(curl --silent --show-error --retry 3 --retry-all-errors --retry-delay 1 --max-time 20 --output "$work/ingress-maintenance.txt" \
-        --write-out '%{http_code}' --resolve api.suoops.com:443:10.106.0.2 https://api.suoops.com/healthz)" == 503 ]] ||
-        fail "Private HTTPS maintenance probe failed."
+    ingress_probe 10.106.0.2
     systemctl start "$runner"
     phase prepared
     printf 'PREPARATION_PASS: source production unchanged; candidate management and certificates staged.\n'
@@ -223,9 +235,7 @@ prepare-ingress)
     require_phase prepared
     cmp "$work/Caddyfile.maintenance" "$vps/Caddyfile"
     dc up -d --no-build caddy </dev/null
-    [[ "$(curl --silent --show-error --retry 3 --retry-all-errors --retry-delay 1 --max-time 20 --output "$work/ingress-maintenance.txt" \
-        --write-out '%{http_code}' --resolve api.suoops.com:443:127.0.0.1 https://api.suoops.com/healthz)" == 503 ]] ||
-        fail "Candidate HTTPS maintenance is not ready."
+    ingress_probe 127.0.0.1
     phase ingress-ready
     printf 'CANDIDATE_HTTPS_MAINTENANCE_PASS\n'
     ;;
