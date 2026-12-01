@@ -147,8 +147,9 @@ prepare)
         remote sudo -n tar -C /etc/sudoers.d -xf -
     target_phase setup-target
     for volume in caddy-data caddy-config; do
+        target_mount="$(remote sudo -n docker volume inspect --format '{{.Mountpoint}}' "suoops-vps_$volume" </dev/null)"
         tar -C "$(volume_path "suoops-vps_$volume")" -cf - . |
-            remote sudo -n tar -C "$(remote sudo -n docker volume inspect --format '{{.Mountpoint}}' "suoops-vps_$volume")" -xf -
+            remote sudo -n tar -C "$target_mount" -xf -
     done
     systemctl start "$runner"
     phase prepared
