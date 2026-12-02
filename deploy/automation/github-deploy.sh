@@ -119,7 +119,9 @@ main() {
         grep -Fx '.env*' "$release/$name/.dockerignore" >/dev/null ||
             fail "Build context does not exclude environment files: $name"
     done
-    docker run --rm --user 1000:1001 --volume "$vps:/deployment" --entrypoint python \
+    local deployment_owner
+    deployment_owner="$(stat -c '%u:%g' "$vps/.env")"
+    docker run --rm --user "$deployment_owner" --volume "$vps:/deployment" --entrypoint python \
         "$old_image" -m dotenv --file /deployment/.env --quote never set RELEASE_TAG "$tag"
     export RELEASE_TAG="$tag"
     cd -P "$vps"

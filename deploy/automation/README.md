@@ -29,6 +29,10 @@ Changes under `deploy/vps/` require an operator-reviewed infrastructure release
 and baseline reconciliation rather than an automatic application-only switch.
 
 Builds are sequential. An encrypted backup precedes migrations and activation.
+The staged release-tag updater runs as the existing numeric owner and group of
+the deployment `.env`, rather than assuming a host-specific UID/GID. This also
+supports root-owned mode-600 configuration after a server migration without
+changing its permissions or printing its contents.
 API, worker, both frontends, public readiness and scheduler startup must pass
 before source links and deployment state are promoted. Every Compose operation
 uses an explicitly resolved physical release directory. Deployment never runs
