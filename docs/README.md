@@ -52,35 +52,7 @@ git push origin gh-pages
 - API Docs: `https://yourusername.github.io/suopay.io/index.html`
 - SLA: `https://yourusername.github.io/suopay.io/sla.html`
 
-### Option 2: Vercel (with Custom Domain)
-
-```bash
-# 1. Create vercel.json in docs/
-cat > docs/vercel.json << 'EOF'
-{
-  "cleanUrls": true,
-  "trailingSlash": false,
-  "routes": [
-    { "src": "/api", "dest": "/api-documentation.html" },
-    { "src": "/sla", "dest": "/service-level-agreement.html" }
-  ]
-}
-EOF
-
-# 2. Deploy docs directory
-cd docs
-vercel --prod
-
-# 3. Custom domain (optional)
-# Vercel Dashboard → Project → Settings → Domains → Add "docs.suoops.com"
-```
-
-**Public URLs will be:**
-- API Docs: `https://your-project.vercel.app/api`
-- SLA: `https://your-project.vercel.app/sla`
-- Or with custom domain: `https://docs.suoops.com/api` and `https://docs.suoops.com/sla`
-
-### Option 3: AWS S3 + CloudFront (Enterprise)
+### Option 2: AWS S3 + CloudFront (Enterprise)
 
 ```bash
 # 1. Create S3 bucket

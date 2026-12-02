@@ -1,5 +1,9 @@
 # Vercel DNS Setup for Amazon SES - Step by Step
 
+> Archived historical setup record. Do not follow these deployment or DNS
+> instructions. See [current deployment](./DEPLOYMENT.md) and
+> [DNS configuration](./DNS_CONFIGURATION.md).
+
 ## 🎯 Goal
 Add 6 DNS records to your `suoops.com` domain in Vercel for Amazon SES email verification.
 

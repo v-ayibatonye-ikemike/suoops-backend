@@ -28,6 +28,7 @@ jobs:
           tests/test_gmv_bloat_guard.py
           tests/test_invoice_delivery_status.py
           tests/test_notification_facade.py
+          tests/test_production_cors.py
       - name: Validate deployment scripts
         run: |
           bash -n deploy/automation/github-deploy.sh deploy/automation/install-runner.sh
