@@ -1,195 +1,81 @@
-# SuoPay Deployment Guide
+# SuoOps production deployment
 
-This guide will help you deploy your SuoPay application to production using Render (backend) and Vercel (frontend). The backend now sends signup/login OTP codes over WhatsApp, so make sure the WhatsApp Cloud API configuration is complete before going live.
+The main frontend, API and background workers run on the production
+DigitalOcean VPS. The support/admin site runs on Cloudflare Workers, with its
+VPS container retained as a warm rollback service. DNS is managed in Cloudflare.
+AWS supplies object storage and email services.
 
-## Prerequisites
+## Application releases
 
-Before deploying, make sure you have:
+1. Prepare narrowly scoped pull requests against the application repositories'
+   `main` branches. Do not include production environment files.
+2. Run the relevant tests, type checks and production builds.
+3. Merge only after the release checks pass. Both exact application `main`
+   commits must pass `production-release-checks`; the backend must also pass
+   `pip-audit`.
+4. In the private `suoops-deploy` repository, select **Actions > Production
+   deployment > Run workflow** on `main`. Publishing application code does not
+   automatically dispatch the VPS release.
+5. Wait for the deployment job to finish, then verify the public landing page,
+   shop discovery, API readiness and support site.
 
-1. **Render Dashboard** installed: https://render.com/docs
-2. **Vercel CLI** installed: `npm i -g vercel`
-3. **Git** repository set up
-4. Domain `suoops.com` configured
-5. `.python-version` present in the repo root (currently `3.12`) so Render picks the latest secure Python patch automatically.
+The operator stages checked Git deltas against the recorded production source,
+builds application images, takes an encrypted backup, runs migrations and checks
+container and public health before promoting deployment state. It preserves
+production settings. Failed activation triggers application rollback, not an
+automatic database restore.
 
-## Quick Deployment
+See the [deployment operator guide](../deploy/automation/README.md) for locking,
+required checks, failure handling and recovery restrictions. Infrastructure
+changes require a separate operator-reviewed release.
 
-Run the automated deployment script:
+## Support-site releases
 
-```bash
-./deploy.sh
-```
+The frontend repository's `support-suoops/README.md` documents the Cloudflare
+Workers build, approved domains, token permissions and rollback process. Its
+builds use the support application's own manifest and lockfile. Do not remove
+the fallback VPS service during the observation period.
 
-This script will guide you through deploying both the backend and frontend.
+## Configuration and secrets
 
-## Manual Deployment
+- Keep backend secrets in protected, operator-managed VPS environment files.
+- Set public frontend API URLs to `https://api.suoops.com` at build time.
+- Keep support build configuration and restricted deployment credentials in
+  Cloudflare's approved settings.
+- Allow only approved production browser origins in backend CORS.
+- Never copy credentials into source control, build logs or `NEXT_PUBLIC_*`
+  variables.
 
-### Backend to Render
+## Verification and troubleshooting
 
-1. **Login to Render:**
-   ```bash
-   Render auth:login
-   ```
+- Check GitHub Actions for the exact failed check or deployment step.
+- Inspect service logs on the production VPS through the approved operator
+  access path; inspect support builds in Cloudflare.
+- Use [DNS configuration](./DNS_CONFIGURATION.md) for hostname ownership.
+- Confirm HTTPS, authentication, invoices, payment callbacks and storefront
+  discovery after changes to their corresponding surfaces.
+- Investigate failed releases before explicitly retrying; do not bypass audit
+  gates, overwrite deployment state or disable rollback protections.
 
-2. **Create a new Render app:**
-   ```bash
-   Render create suoops-backend --region us
-   ```
+Older migration reports are historical records, not current deployment
+instructions.
 
-3. **Add required addons:**
-   ```bash
-   Render addons:create Render Postgres (managed) -a suoops-backend
-   Render addons:create Render Key Value / Redis (managed) -a suoops-backend
-   ```
+## Dependency maintenance
 
-4. **Set environment variables:**
-   ```bash
-   render env set ENV=prod -a suoops-backend
-   render env set APP_NAME=SuoPay -a suoops-backend
-   render env set WHATSAPP_PHONE_NUMBER_ID=your_phone_number_id -a suoops-backend
-   render env set WHATSAPP_API_KEY=your_whatsapp_token -a suoops-backend
-   render env set PAYSTACK_SECRET=your_paystack_secret -a suoops-backend
-   render env set S3_ACCESS_KEY=your_s3_access_key -a suoops-backend
-   render env set S3_SECRET_KEY=your_s3_secret_key -a suoops-backend
-   render env set S3_BUCKET=suoops-storage -a suoops-backend
-   ```
+The frontend and support app use separate lockfiles. Install with `npm ci`,
+check both dependency trees, run the frontend release tests and build both the
+main app and the Cloudflare support bundle after dependency changes.
+The scoped build-tool overrides keep the existing Node 22 deployment runtime;
+they must be revalidated when their owning packages change.
 
-5. **Deploy:**
-   ```bash
-   git push origin main  # Render auto-deploys from GitHub
-   ```
+The 2026-12-02 cleanup upgrades affected runtime dependencies and available
+build/test dependencies. It also removes the unused direct Zod dependency and
+upgrades backend pytest together with its asyncio plugin.
 
-   > Render now reads the Python version from `.python-version`. Keep that file at the repo root and avoid reintroducing `runtime.txt` or additional lockfiles (for example `poetry.lock`) so the buildpack only sees `requirements.txt`.
-
-6. **Run database migrations:**
-   ```bash
-   Render run alembic upgrade head -a suoops-backend
-   ```
-
-   The latest migration removes password fields from the `users` table and enables WhatsApp OTP login, so this step is required after every deploy that changes the data model.
-
-### Frontend to Vercel
-
-1. **Navigate to frontend directory:**
-   ```bash
-   cd frontend
-   ```
-
-2. **Install dependencies:**
-   ```bash
-   npm install
-   ```
-
-3. **Deploy to Vercel:**
-   ```bash
-   vercel --prod
-   ```
-
-4. **Set environment variables in Vercel dashboard:**
-   - `NEXT_PUBLIC_API_BASE_URL`: Your Render backend URL
-
-## Domain Configuration
-
-### Setting up suoops.com
-
-1. **For the frontend (Vercel):**
-   - Go to your Vercel dashboard
-   - Navigate to your project settings
-   - Add custom domain: `suoops.com` and `www.suoops.com`
-   - Follow Vercel's DNS configuration instructions
-
-2. **For the backend (Render):**
-   - Add a subdomain like `api.suoops.com`
-   - In Render dashboard, go to Settings > Domains
-   - Add custom domain: `api.suoops.com`
-   - Configure DNS records as instructed
-
-### DNS Configuration
-
-Add these records to your Namecheap DNS:
-
-```
-Type    Host    Value                           TTL
-CNAME   www     cname.vercel-dns.com           300
-CNAME   @       cname.vercel-dns.com           300
-CNAME   api     your-app.Renderapp.com         300
-```
-
-## Post-Deployment Configuration
-
-1. **Update CORS settings** in your backend config to include your production domains
-2. **Configure payment provider webhooks** to point to your production API
-3. **Set up monitoring** and logging for production
-4. **Test all functionality** in the production environment
-
-## Environment Variables Reference
-
-### Backend (Render)
-- `ENV`: `prod`
-- `DATABASE_URL`: Automatically set by Render PostgreSQL addon
-- `REDIS_URL`: Automatically set by Render Redis addon
-- `WHATSAPP_API_KEY`: Your WhatsApp Business API token
-- `WHATSAPP_PHONE_NUMBER_ID`: The phone number ID from your WhatsApp Cloud API app
-- `PAYSTACK_SECRET`: Your Paystack secret key
-- `JWT_SECRET`: Automatically generated by Render
-- `S3_ACCESS_KEY`: AWS S3 access key
-- `S3_SECRET_KEY`: AWS S3 secret key
-- `S3_BUCKET`: Your S3 bucket name
-
-### Frontend (Vercel)
-- `NEXT_PUBLIC_API_BASE_URL`: Your backend URL (e.g., `https://api.suoops.com`)
-
-## Troubleshooting
-
-### Common Issues
-
-1. **Database connection errors**: Ensure PostgreSQL addon is properly attached
-2. **CORS errors**: Update CORS_ALLOW_ORIGINS in backend config
-3. **Build failures**: Check that all dependencies are properly listed in requirements.txt
-4. **Environment variable issues**: Verify all required variables are set
-5. **OTP codes not delivered**: Confirm `WHATSAPP_API_KEY`/`WHATSAPP_PHONE_NUMBER_ID` are set and that the WhatsApp template used for OTP messages is approved
-
-### Logs
-
-- **Render logs**: `# Stream logs from Render Dashboard`
-- **Vercel logs**: Check Vercel dashboard or use `vercel logs`
-
-## Scaling
-
-### Render
-- Upgrade dyno types in Render dashboard
-- Scale worker processes: `Render ps:scale worker=2 -a suoops-backend`
-
-### Vercel
-- Vercel automatically scales based on usage
-- Monitor usage in Vercel dashboard
-
-## Security Checklist
-
-- [ ] All sensitive environment variables are set
-- [ ] CORS is properly configured
-- [ ] HTTPS is enforced on both frontend and backend
-- [ ] Database credentials are secure
-- [ ] API keys are production-ready (not test keys)
-- [ ] File upload size limits are configured
-- [ ] Rate limiting is enabled
-
-## Monitoring
-
-Set up monitoring for:
-- Application performance
-- Error tracking
-- Database performance
-- API response times
-- User activity
-
-Consider using services like:
-- Sentry for error tracking
-- LogDNA for log management
-- New Relic for application performance monitoring
-
-## WhatsApp OTP Checklist
-
-- Verify the WhatsApp Cloud API app has a live (non-sandbox) phone number and template approval for transactional OTP messages.
-- Ensure `WHATSAPP_API_KEY` and `WHATSAPP_PHONE_NUMBER_ID` are configured in Render.
-- If OTP delivery fails, check Render logs for `[WHATSAPP]` messages and confirm Redis connectivity (fallback to in-memory storage is only suitable for development).
+One upstream fix remains unavailable: `cross-spawn` advisory
+[GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m)
+advertises version `7.1.0`, but both checked registries return 404 for that
+release. It is pulled in by ESLint, concerns Windows batch-file execution, and
+is not a production application dependency. Keep the alert open; do not
+downgrade ESLint to an incompatible major, suppress the advisory or add an
+uninstallable override. Update and retest once the fixed release is available.

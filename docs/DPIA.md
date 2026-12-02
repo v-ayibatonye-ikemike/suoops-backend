@@ -35,8 +35,9 @@ genetic, ethnic, religious, political, sexual).
 ## 3. Data flows & recipients (processors)
 - **Payments:** Paystack, Flutterwave (Nigeria).
 - **Delivery:** Shipbubble / GIG Logistics (Nigeria) — buyer name, phone, address.
-- **Infrastructure (cross‑border, USA):** Render (hosting), AWS S3 (files),
-  Vercel (frontend), Sentry (error monitoring).
+- **Infrastructure (cross-border):** DigitalOcean (application hosting and
+  database), AWS S3 (files), Cloudflare (DNS, content delivery and support-site
+  hosting), Sentry (error monitoring).
 - **Messaging:** Meta/WhatsApp, Brevo, Amazon SES (email/SMS).
 - **Geocoding/maps:** Mapbox (address/state derivation).
 - **AI processing:** OpenAI (USA) for opted-in voice transcription, receipt

@@ -1,5 +1,9 @@
 # Vercel DNS Quick Copy-Paste Reference for SES
 
+ARCHIVED: Historical setup record only. Do not follow these deployment or DNS
+instructions. Current operations are documented in DEPLOYMENT.md and
+DNS_CONFIGURATION.md.
+
 ## Login
 https://vercel.com/login
 https://vercel.com/dashboard/domains/suoops.com

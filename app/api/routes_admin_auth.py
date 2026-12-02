@@ -733,8 +733,8 @@ def admin_ip_allowed(request: Request, db: Session = Depends(get_db)):
     The admin frontend middleware calls this SERVER-SIDE and forwards the real
     visitor IP in ``X-Client-IP`` (a header intermediary proxies don't rewrite,
     unlike X-Forwarded-For). We honor it when present so the verdict matches what
-    the visitor's own browser would get — otherwise the extra Vercel→Cloudflare
-    →Render hop makes us read a proxy IP and wrongly block the visitor. This
+    the visitor's own browser would get — otherwise the extra proxy hops
+    make us read a proxy IP and wrongly block the visitor. This
     endpoint only returns a verdict; the admin routes + API enforce the allowlist
     authoritatively via the real client IP.
     """

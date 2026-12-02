@@ -485,14 +485,11 @@ class ProdSettings(BaseAppSettings):
         "https://suoops.com",
         "https://www.suoops.com",
         "https://support.suoops.com",
-        "https://suoops-frontend.vercel.app",
-        "https://suoops-support.vercel.app",
         # NOTE: localhost removed from production — use DevSettings for local dev
     ]
     CORS_ALLOW_CREDENTIALS: bool = True
     CSRF_COOKIE_DOMAIN: str | None = ".suoops.com"  # Share CSRF cookie between suoops.com and api.suoops.com
-    # Allow Vercel preview deployments (e.g. suoops-frontend-abc123-ikemike.vercel.app)
-    CORS_ALLOW_ORIGIN_REGEX: str | None = r"https://suoops-(frontend|support)(-[a-z0-9]+)?(-ikemike)?\.vercel\.app"
+    CORS_ALLOW_ORIGIN_REGEX: str | None = None
     LOG_FORMAT: str = "json"
 
 
