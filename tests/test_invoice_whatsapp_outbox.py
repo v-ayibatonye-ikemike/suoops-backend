@@ -1,0 +1,289 @@
+import asyncio
+import datetime as dt
+from unittest.mock import Mock
+
+import pytest
+from fastapi import BackgroundTasks
+from fastapi.testclient import TestClient
+
+from app.api.main import app
+from app.api.routes_auth import get_current_user_id
+from app.bot import message_delivery as delivery
+from app.core.config import settings
+from app.models.models import Invoice, User
+from app.models.whatsapp_models import WhatsAppInbound, WhatsAppOutbound
+from app.services.invoice_whatsapp import invoice_delivery_evidence
+from app.services.notification.service import NotificationService
+from app.services.pdf_service import PDFService
+
+
+@pytest.fixture
+def web_delivery(db_session, monkeypatch):
+    seller = User(
+        name="Durable seller",
+        phone="+2348111000001",
+        bank_name="Bank",
+        account_number="0123456789",
+        wallet_balance_kobo=100000,
+    )
+    db_session.add(seller)
+    db_session.commit()
+    monkeypatch.setattr(PDFService, "generate_invoice_pdf", lambda *args, **kwargs: "https://example.com/invoice.pdf")
+    monkeypatch.setattr(settings, "WHATSAPP_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "WHATSAPP_PHONE_NUMBER_ID", "test-number")
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_INVOICE_PAYMENT", "invoice_pdf")
+    background = Mock()
+    monkeypatch.setattr(BackgroundTasks, "add_task", background)
+    monkeypatch.setattr("app.workers.tasks.generate_invoice_pdf_async.delay", Mock())
+    monkeypatch.setattr("app.workers.tasks.welcome_tasks.send_daily_professionalism_score.delay", Mock())
+    app.dependency_overrides[get_current_user_id] = lambda: seller.id
+    with TestClient(app) as client:
+        yield seller, client, background
+    app.dependency_overrides.pop(get_current_user_id, None)
+
+
+def create_invoice(client, **changes):
+    return client.post(
+        "/invoices/",
+        json={
+            "customer_name": "Buyer",
+            "customer_phone": "0811 100 0002",
+            "amount": 10000,
+            "lines": [{"description": "Cake", "quantity": 1, "unit_price": 10000}],
+            **changes,
+        },
+    )
+
+
+def test_web_save_commits_dispatch_and_retries_do_not_charge_or_send_twice(db_session, web_delivery):
+    seller, client, background = web_delivery
+    first = create_invoice(client)
+    assert first.status_code == 200, first.text
+    db_session.refresh(seller)
+    balance = seller.wallet_balance_kobo
+    second = create_invoice(client)
+    assert second.status_code == 200, second.text
+    assert second.json()["invoice_id"] == first.json()["invoice_id"]
+    db_session.refresh(seller)
+    assert seller.wallet_balance_kobo == balance
+    assert db_session.query(Invoice).count() == 1
+    job = db_session.query(WhatsAppOutbound).one()
+    assert job.inbound_key is None
+    assert job.payload["to"] == "2348111000002"
+    assert first.json()["delivery_status"]["whatsapp"] == "queued"
+    assert background.call_count == 2
+    delivery.flush_replies(invoice_id=job.invoice_id)
+    db_session.expire_all()
+    messages = db_session.query(WhatsAppOutbound).filter(WhatsAppOutbound.purpose == "invoice.customer").all()
+    assert len(messages) == 1
+    assert messages[0].payload["type"] == "template"
+    assert messages[0].payload["template"]["components"][0]["type"] == "header"
+    assert messages[0].state == "test"
+    delivery.flush_replies(invoice_id=job.invoice_id)
+    assert db_session.query(WhatsAppOutbound).count() == 2
+    assert db_session.query(WhatsAppInbound).count() == 0
+
+
+def test_dispatch_failure_rolls_back_invoice_and_wallet_together(db_session, web_delivery, monkeypatch):
+    seller, client, _ = web_delivery
+    starting_balance = seller.wallet_balance_kobo
+
+    def reject(*args):
+        raise ValueError("Delivery could not be saved")
+
+    monkeypatch.setattr("app.services.invoice_whatsapp.queue_invoice_delivery", reject)
+    response = create_invoice(client)
+    assert response.status_code == 400
+    db_session.rollback()
+    db_session.refresh(seller)
+    assert seller.wallet_balance_kobo == starting_balance
+    assert db_session.query(Invoice).count() == 0
+    assert db_session.query(WhatsAppOutbound).count() == 0
+
+
+def test_insufficient_wallet_never_commits_dispatch(db_session, web_delivery):
+    seller, client, _ = web_delivery
+    seller.wallet_balance_kobo = 0
+    db_session.commit()
+    response = create_invoice(client)
+    assert response.status_code in {402, 403}
+    assert db_session.query(Invoice).count() == 0
+    assert db_session.query(WhatsAppOutbound).count() == 0
+
+
+@pytest.mark.parametrize("phone", ["000", "not a phone", "00000000000000000000"])
+def test_invalid_phone_does_not_save_or_charge(db_session, web_delivery, phone):
+    _, client, _ = web_delivery
+    response = create_invoice(client, customer_phone=phone)
+    assert response.status_code == 422
+    assert db_session.query(Invoice).count() == 0
+    assert db_session.query(WhatsAppOutbound).count() == 0
+
+
+def test_delayed_pdf_and_interrupted_preparation_recover_without_new_invoice(db_session, web_delivery):
+    _, client, _ = web_delivery
+    response = create_invoice(client)
+    invoice = db_session.query(Invoice).one()
+    job = db_session.query(WhatsAppOutbound).one()
+    invoice.pdf_url = None
+    job.state = "sending"
+    job.available_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)
+    db_session.commit()
+    delivery.flush_replies(invoice_id=invoice.id)
+    db_session.refresh(job)
+    assert job.state == "pending"
+    assert job.error == "waiting_for_invoice_pdf"
+    assert db_session.query(WhatsAppOutbound).count() == 1
+    invoice.pdf_url = "https://example.com/recovered.pdf"
+    job.available_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)
+    db_session.commit()
+    delivery.flush_replies(invoice_id=invoice.id)
+    assert db_session.query(WhatsAppOutbound).count() == 2
+    assert client.get(f"/invoices/{response.json()['invoice_id']}/whatsapp-delivery").json()["status"] == "test"
+
+
+def test_crash_after_preparation_reuses_existing_customer_message(db_session, web_delivery):
+    _, client, _ = web_delivery
+    create_invoice(client)
+    job = db_session.query(WhatsAppOutbound).one()
+    delivery.flush_replies(invoice_id=job.invoice_id)
+    db_session.refresh(job)
+    job.state = "sending"
+    job.available_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)
+    db_session.commit()
+    delivery.flush_replies(invoice_id=job.invoice_id)
+    assert db_session.query(WhatsAppOutbound).count() == 2
+
+
+def test_bot_context_keeps_original_identity_and_links_invoice(db_session, web_delivery):
+    _, client, _ = web_delivery
+    create_invoice(client, customer_phone=None)
+    invoice = db_session.query(Invoice).one()
+    invoice.pdf_url = "https://example.com/invoice.pdf"
+    db_session.add(WhatsAppInbound(key="original", payload={}, sender="2348111000001", business_id="test"))
+    db_session.commit()
+    service = NotificationService()
+    with delivery.message_context("original"):
+        assert asyncio.run(service.send_invoice_whatsapp(invoice, "+2348111000002", invoice.pdf_url))
+        assert delivery.current_message_key() == "original"
+    message = db_session.query(WhatsAppOutbound).one()
+    assert message.invoice_id == invoice.id
+    assert message.inbound_key == "original"
+    assert message.purpose == "invoice.customer"
+
+
+@pytest.mark.parametrize(
+    "state,expected",
+    [
+        ("pending", "queued"),
+        ("sending", "sending"),
+        ("sent", "sent"),
+        ("delivered", "delivered"),
+        ("read", "read"),
+        ("failed", "failed"),
+        ("uncertain", "uncertain"),
+        ("test", "test"),
+    ],
+)
+def test_verified_status_is_separate_from_payment(db_session, web_delivery, state, expected):
+    _, client, _ = web_delivery
+    response = create_invoice(client)
+    invoice = db_session.query(Invoice).one()
+    job = db_session.query(WhatsAppOutbound).one()
+    job.state = "prepared"
+    db_session.add(
+        WhatsAppOutbound(
+            key="customer",
+            invoice_id=invoice.id,
+            purpose="invoice.customer",
+            payload={"to": "2348111000002"},
+            state=state,
+            status_at=dt.datetime.now(dt.timezone.utc),
+        )
+    )
+    db_session.commit()
+    result = client.get(f"/invoices/{response.json()['invoice_id']}/whatsapp-delivery")
+    assert result.status_code == 200
+    assert result.json()["status"] == expected
+    assert bool(result.json()["confirmed_at"]) == (expected in {"delivered", "read"})
+    db_session.refresh(invoice)
+    assert invoice.status == "pending"
+
+
+def test_receipts_confirm_delivery_but_never_confirm_payment(db_session, web_delivery):
+    _, client, _ = web_delivery
+    create_invoice(client)
+    invoice = db_session.query(Invoice).one()
+    delivery.flush_replies(invoice_id=invoice.id)
+    message = db_session.query(WhatsAppOutbound).filter(WhatsAppOutbound.purpose == "invoice.customer").one()
+    for state in ["sent", "delivered", "read", "sent", "failed"]:
+        delivery.reconcile_receipt({"biz_opaque_callback_data": message.key, "id": "wamid.receipt", "status": state})
+    db_session.expire_all()
+    assert invoice_delivery_evidence(db_session, invoice)["status"] == "read"
+    assert invoice.status == "pending"
+
+
+def test_untracked_historical_invoice_is_not_resent(db_session, web_delivery):
+    _, client, _ = web_delivery
+    response = create_invoice(client)
+    db_session.query(WhatsAppOutbound).delete()
+    db_session.commit()
+    assert create_invoice(client).json()["delivery_status"]["whatsapp"] == "not_confirmed"
+    assert db_session.query(WhatsAppOutbound).count() == 0
+    assert (
+        client.get(f"/invoices/{response.json()['invoice_id']}/whatsapp-delivery").json()["status"] == "not_confirmed"
+    )
+
+
+def test_delivery_endpoint_requires_owner_or_team_scope(db_session, web_delivery):
+    _, client, _ = web_delivery
+    response = create_invoice(client)
+    path = f"/invoices/{response.json()['invoice_id']}/whatsapp-delivery"
+    stranger = User(name="Other seller", phone="+2348111000099")
+    db_session.add(stranger)
+    db_session.commit()
+    app.dependency_overrides[get_current_user_id] = lambda: stranger.id
+    assert client.get(path).status_code == 404
+    app.dependency_overrides.pop(get_current_user_id)
+    assert client.get(path).status_code == 401
+
+
+@pytest.mark.parametrize("provider_status,expected", [(200, "sent"), (400, "failed"), (500, "uncertain")])
+def test_real_transport_keeps_provider_evidence_and_never_resends_ambiguous_result(
+    db_session,
+    web_delivery,
+    monkeypatch,
+    provider_status,
+    expected,
+):
+    from app.bot.whatsapp_client import WhatsAppClient
+
+    _, client, _ = web_delivery
+    create_invoice(client)
+    invoice = db_session.query(Invoice).one()
+    monkeypatch.setattr(WhatsAppClient, "_is_test_mode", staticmethod(lambda: False))
+    post = Mock(return_value=Mock(status_code=provider_status, json=lambda: {"messages": [{"id": "wamid.provider"}]}))
+    monkeypatch.setattr(delivery.requests, "post", post)
+    delivery.flush_replies(invoice_id=invoice.id)
+    message = db_session.query(WhatsAppOutbound).filter(WhatsAppOutbound.purpose == "invoice.customer").one()
+    assert message.state == expected
+    assert post.call_count == 1
+    assert post.call_args.kwargs["json"]["type"] == "template"
+    assert post.call_args.kwargs["json"]["biz_opaque_callback_data"] == message.key
+    assert message.provider_id == ("wamid.provider" if provider_status == 200 else None)
+    delivery.flush_replies(invoice_id=invoice.id)
+    assert post.call_count == 1
+
+
+def test_basic_template_receipt_never_claims_the_pdf_was_delivered(db_session, web_delivery, monkeypatch):
+    _, client, _ = web_delivery
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_INVOICE_PAYMENT", None)
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_INVOICE", "invoice_basic")
+    response = create_invoice(client)
+    invoice = db_session.query(Invoice).one()
+    delivery.flush_replies(invoice_id=invoice.id)
+    message = db_session.query(WhatsAppOutbound).filter(WhatsAppOutbound.purpose == "invoice.customer").one()
+    delivery.reconcile_receipt({"biz_opaque_callback_data": message.key, "id": "wamid.basic", "status": "delivered"})
+    result = client.get(f"/invoices/{response.json()['invoice_id']}/whatsapp-delivery").json()
+    assert result["status"] == "delivered"
+    assert result["pdf_awaiting_reply"] is True

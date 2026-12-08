@@ -30,6 +30,8 @@ class MessageContext:
     failed: bool = False
     invoice_key: str | None = None
     reply_keys: set[str] = field(default_factory=set)
+    invoice_id: int | None = None
+    standalone_invoice: bool = False
 
 
 _context: ContextVar[MessageContext | None] = ContextVar("whatsapp_message_context", default=None)
@@ -101,6 +103,27 @@ def reply_purpose(purpose: str) -> Iterator[None]:
         _purpose.reset(token)
 
 
+@contextmanager
+def invoice_delivery_context(invoice_id: int) -> Iterator[MessageContext]:
+    existing = _context.get()
+    token = None
+    if existing is None:
+        existing = MessageContext(
+            key=hashlib.sha256(f"invoice:{invoice_id}".encode()).hexdigest(),
+            standalone_invoice=True,
+        )
+        token = _context.set(existing)
+    previous_invoice = existing.invoice_id
+    existing.invoice_id = invoice_id
+    try:
+        with reply_purpose("invoice.customer"):
+            yield existing
+    finally:
+        existing.invoice_id = previous_invoice
+        if token is not None:
+            _context.reset(token)
+
+
 def queue_reply(payload: dict[str, Any]) -> bool:
     """Return False outside an inbound operation, otherwise durably accept a reply."""
     context = _context.get()
@@ -117,7 +140,8 @@ def queue_reply(payload: dict[str, Any]) -> bool:
             db.add(
                 WhatsAppOutbound(
                     key=key,
-                    inbound_key=inbound_key,
+                    inbound_key=None if context.standalone_invoice else inbound_key,
+                    invoice_id=context.invoice_id,
                     purpose=purpose,
                     payload=payload,
                     created_at=dt.datetime.now(dt.timezone.utc),
@@ -147,6 +171,7 @@ def reconcile_receipt(receipt: dict[str, Any]) -> None:
             row = query.filter(WhatsAppOutbound.provider_id == receipt.get("id")).one_or_none()
         if row is None:
             return
+        previous_state = row.state
         if receipt.get("id"):
             row.provider_id = receipt["id"]
         if status == "failed":
@@ -156,6 +181,8 @@ def reconcile_receipt(receipt: dict[str, Any]) -> None:
         elif row.state != "read" and not (row.state == "delivered" and status == "sent"):
             row.state = status
             row.error = None
+        if row.state == status and (row.status_at is None or previous_state != status):
+            row.status_at = dt.datetime.now(dt.timezone.utc)
         db.commit()
 
 
@@ -165,16 +192,16 @@ def deliver_reply(key: str) -> None:
         row = db.get(WhatsAppOutbound, key)
         if row is None:
             return
-        earlier = (
-            db.query(WhatsAppOutbound.key)
-            .filter(
-                WhatsAppOutbound.inbound_key == row.inbound_key,
-                WhatsAppOutbound.payload["to"].as_string() == row.payload["to"],
-                WhatsAppOutbound.created_at < row.created_at,
-                WhatsAppOutbound.state.in_(["pending", "sending"]),
-            )
-            .first()
+        earlier_query = db.query(WhatsAppOutbound.key).filter(
+            WhatsAppOutbound.key != row.key,
+            WhatsAppOutbound.inbound_key == row.inbound_key,
+            WhatsAppOutbound.payload["to"].as_string() == row.payload["to"],
+            WhatsAppOutbound.created_at < row.created_at,
+            WhatsAppOutbound.state.in_(["pending", "sending"]),
         )
+        if row.inbound_key is None:
+            earlier_query = earlier_query.filter(WhatsAppOutbound.invoice_id == row.invoice_id)
+        earlier = earlier_query.first()
         if earlier:
             return
         claimed = (
@@ -200,6 +227,15 @@ def deliver_reply(key: str) -> None:
         payload = dict(row.payload)
         payload["biz_opaque_callback_data"] = row.key
         attempts = row.attempts
+        purpose = row.purpose
+        invoice_id = row.invoice_id
+
+    if purpose == "invoice.dispatch":
+        from app.services.invoice_whatsapp import prepare_invoice_delivery
+
+        if prepare_invoice_delivery(key) and invoice_id is not None:
+            flush_replies(invoice_id=invoice_id)
+        return
 
     state = "uncertain"
     error: str | None = "delivery_outcome_unknown"
@@ -256,6 +292,7 @@ def deliver_reply(key: str) -> None:
                 WhatsAppOutbound.error: error,
                 WhatsAppOutbound.provider_id: provider_id,
                 WhatsAppOutbound.available_at: now + dt.timedelta(seconds=min(300, 2**attempts)),
+                WhatsAppOutbound.status_at: dt.datetime.now(dt.timezone.utc),
             },
             synchronize_session=False,
         )
@@ -264,10 +301,18 @@ def deliver_reply(key: str) -> None:
         logger.warning("WhatsApp outbox %s: %s (%s)", key, state, error)
 
 
-def flush_replies(inbound_key: str | None = None, limit: int = 10) -> None:
+def flush_replies(inbound_key: str | None = None, limit: int = 10, *, invoice_id: int | None = None) -> None:
     with SessionLocal() as db:
         now = dt.datetime.now(dt.timezone.utc)
         # A crashed sender may already have reached Meta. Reconcile, never blindly resend.
+        db.query(WhatsAppOutbound).filter(
+            WhatsAppOutbound.purpose == "invoice.dispatch",
+            WhatsAppOutbound.state == "sending",
+            WhatsAppOutbound.available_at < now,
+        ).update(
+            {WhatsAppOutbound.state: "pending", WhatsAppOutbound.error: "preparation_interrupted"},
+            synchronize_session=False,
+        )
         db.query(WhatsAppOutbound).filter(
             WhatsAppOutbound.state == "sending",
             WhatsAppOutbound.available_at < now,
@@ -285,6 +330,8 @@ def flush_replies(inbound_key: str | None = None, limit: int = 10) -> None:
         )
         if inbound_key:
             query = query.filter(WhatsAppOutbound.inbound_key == inbound_key)
+        if invoice_id is not None:
+            query = query.filter(WhatsAppOutbound.invoice_id == invoice_id)
         keys = [row[0] for row in query.order_by(WhatsAppOutbound.created_at, WhatsAppOutbound.key).limit(limit)]
     for key in keys:
         deliver_reply(key)

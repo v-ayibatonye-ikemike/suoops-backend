@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -14,6 +14,7 @@ from app.api.routes_auth import get_current_user_id
 from app.db.session import get_db
 from app.models import models, schemas
 from app.services.invoice_service import InvoiceService, build_invoice_service
+from app.services.invoice_whatsapp import DeliveryState, invoice_delivery_evidence
 from app.storage.s3_client import S3Client
 from app.utils.feature_gate import FeatureGate, check_invoice_limit
 
@@ -34,6 +35,12 @@ class OnlinePaymentsUpdateOut(BaseModel):
     enabled: bool
     message: str
     subaccount_code: str | None = None
+
+
+class InvoiceWhatsAppDeliveryOut(BaseModel):
+    status: DeliveryState
+    pdf_awaiting_reply: bool
+    confirmed_at: str | None
 
 
 @router.get("/online-payments-status", response_model=OnlinePaymentsStatusOut)
@@ -109,6 +116,7 @@ def get_invoice_service_for_user(data_owner_id: DataOwnerDep, db: DbDep) -> Invo
 async def create_invoice(
     data: schemas.InvoiceCreate,
     request: Request,
+    background_tasks: BackgroundTasks,
     current_user_id: CurrentUserDep,
     data_owner_id: DataOwnerDep,
     db: DbDep,
@@ -174,17 +182,18 @@ async def create_invoice(
     try:
         invoice = svc.create_invoice(
             issuer_id=data_owner_id,
-            data=data.model_dump(),
+            data={**data.model_dump(), "queue_whatsapp_delivery": bool(data.customer_phone)},
             async_pdf=effective_async,
             created_by_user_id=current_user_id,  # Track actual creator for confirmation permissions
         )
 
-        delivery_status: dict[str, Literal["accepted", "failed", "not_requested", "awaiting_reply"]] = {
+        delivery_status: dict[
+            str, Literal["accepted", "failed", "not_requested", "awaiting_reply", "queued", "not_confirmed"]
+        ] = {
             "email": "not_requested",
             "whatsapp": "not_requested",
         }
         # Send notifications via available channels (Email, WhatsApp) - ONLY for revenue invoices
-        # Note: WhatsApp uses centralized opt-in logic - new customers get template, opted-in get full invoice
         logger.info(
             "[INVOICE CREATE] invoice_type=%s, customer_email=%s, customer_phone=%s, invoice_id=%s",
             invoice.invoice_type,
@@ -207,19 +216,26 @@ async def create_invoice(
             results = await notification_service.send_invoice_notification(
                 invoice=invoice,
                 customer_email=data.customer_email,
-                customer_phone=data.customer_phone,
+                customer_phone=None,
                 pdf_url=invoice.pdf_url,
             )
             if data.customer_email:
                 delivery_status["email"] = "accepted" if results["email"] else "failed"
             if data.customer_phone:
-                delivery_status["whatsapp"] = (
-                    "awaiting_reply"
-                    if results["whatsapp"] and invoice.whatsapp_delivery_pending
-                    else "accepted"
-                    if results["whatsapp"]
-                    else "failed"
+                from app.bot.message_delivery import flush_replies
+                from app.models.whatsapp_models import WhatsAppOutbound
+
+                requested = (
+                    db.query(WhatsAppOutbound.key)
+                    .filter(
+                        WhatsAppOutbound.invoice_id == invoice.id,
+                        WhatsAppOutbound.purpose == "invoice.dispatch",
+                    )
+                    .first()
                 )
+                delivery_status["whatsapp"] = "queued" if requested else "not_confirmed"
+                if requested:
+                    background_tasks.add_task(flush_replies, invoice_id=invoice.id)
 
             # Commit any changes made during notification (e.g., whatsapp_delivery_pending flag)
             db.commit()
@@ -250,6 +266,20 @@ async def create_invoice(
         return result
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/{invoice_id}/whatsapp-delivery", response_model=InvoiceWhatsAppDeliveryOut)
+def get_invoice_whatsapp_delivery(
+    invoice_id: str, data_owner_id: DataOwnerDep, db: DbDep
+) -> InvoiceWhatsAppDeliveryOut:
+    invoice = (
+        db.query(models.Invoice)
+        .filter(models.Invoice.invoice_id == invoice_id, models.Invoice.issuer_id == data_owner_id)
+        .one_or_none()
+    )
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    return InvoiceWhatsAppDeliveryOut(**invoice_delivery_evidence(db, invoice))
 
 
 @router.post("/quick-sale", response_model=schemas.InvoiceOut)

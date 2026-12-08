@@ -6,7 +6,7 @@ import datetime as dt
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, field_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 from .utils import format_amount
 
@@ -42,6 +42,18 @@ class InvoiceCreate(BaseModel):
     merchant: str | None = None
     description: str | None = None
     notes: str | None = None
+
+    @field_validator("customer_phone")
+    @classmethod
+    def _normalize_customer_phone(cls, phone: str | None) -> str | None:
+        if phone is None or not phone.strip():
+            return None
+        from app.bot.whatsapp_client import WhatsAppClient
+
+        normalized = WhatsAppClient._clean_recipient(phone)
+        if normalized is None:
+            raise ValueError("Enter a valid WhatsApp phone number, including its country code.")
+        return f"+{normalized}"
 
     @model_validator(mode="after")
     def _validate_amounts(self) -> InvoiceCreate:
@@ -90,7 +102,9 @@ class InvoiceOut(BaseModel):
     payment_review_reason: str | None = None
     payment_review_note: str | None = None
     payment_reviewed_at: dt.datetime | None = None
-    delivery_status: dict[str, Literal["accepted", "failed", "not_requested", "awaiting_reply"]] | None = None
+    delivery_status: (
+        dict[str, Literal["accepted", "failed", "not_requested", "awaiting_reply", "queued", "not_confirmed"]] | None
+    ) = None
     pdf_url: str | None
     receipt_pdf_url: str | None = None
     paid_at: dt.datetime | None = None

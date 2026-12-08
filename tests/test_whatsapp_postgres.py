@@ -208,3 +208,89 @@ def test_postgres_migration_preserves_existing_invoice_and_reverses(postgres):
     with sessions() as db:
         assert db.query(Invoice).one().id == invoice_id
         assert db.query(Invoice).one().source_message_key is None
+
+
+def test_postgres_web_invoice_dispatch_is_atomic_under_concurrent_replay(postgres):
+    sessions, _ = postgres
+    merchant_id = merchant(sessions, platform_fee_kobo(6000, channel="manual"))
+
+    def create_web_invoice(_):
+        with sessions() as db:
+            return (
+                InvoiceService(db, Mock())
+                .create_invoice(
+                    merchant_id,
+                    {
+                        "customer_name": "Web buyer",
+                        "customer_phone": "+2348111000002",
+                        "amount": 6000,
+                        "source_message_key": "web-retry",
+                        "queue_whatsapp_delivery": True,
+                        "lines": [{"description": "Shirts", "quantity": 1, "unit_price": 6000}],
+                    },
+                )
+                .id
+            )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ids = list(pool.map(create_web_invoice, range(8)))
+    assert len(set(ids)) == 1
+    with sessions() as db:
+        assert db.query(Invoice).count() == 1
+        job = db.query(WhatsAppOutbound).one()
+        assert job.invoice_id == ids[0]
+        assert job.inbound_key is None
+        assert job.purpose == "invoice.dispatch"
+        assert db.get(User, merchant_id).wallet_balance_kobo == 0
+
+
+def test_postgres_delivery_migration_preserves_legacy_rows_and_guards_downgrade(postgres):
+    sessions, engine = postgres
+    merchant_id = merchant(sessions, 1_000_000)
+    invoice_id = create_invoice(sessions, merchant_id, "legacy-invoice")
+    with sessions() as db:
+        db.add(WhatsAppInbound(key="legacy", sender="2348111000001", business_id="test", payload={}))
+        db.flush()
+        db.add(
+            WhatsAppOutbound(
+                key="legacy-reply",
+                inbound_key="legacy",
+                purpose="reply",
+                payload={"to": "2348111000001"},
+                state="sent",
+            )
+        )
+        db.commit()
+    path = Path(__file__).parents[1] / "alembic" / "versions" / "20261208_invoice_delivery.py"
+    spec = importlib.util.spec_from_file_location("invoice_delivery_migration", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE whatsapp_outbound DROP COLUMN invoice_id"))
+        conn.execute(text("ALTER TABLE whatsapp_outbound DROP COLUMN status_at"))
+        conn.execute(text("ALTER TABLE whatsapp_outbound ALTER COLUMN inbound_key SET NOT NULL"))
+        with Operations.context(MigrationContext.configure(conn)):
+            module.upgrade()
+            columns = {column["name"]: column for column in inspect(conn).get_columns("whatsapp_outbound")}
+            assert columns["inbound_key"]["nullable"] is True
+            assert "invoice_id" in columns and "status_at" in columns
+            conn.execute(
+                WhatsAppOutbound.__table__.insert().values(
+                    key="web-dispatch",
+                    invoice_id=invoice_id,
+                    inbound_key=None,
+                    purpose="invoice.dispatch",
+                    payload={"to": "2348111000002"},
+                )
+            )
+            with pytest.raises(RuntimeError, match="Archive standalone"):
+                module.downgrade()
+            assert conn.execute(text("SELECT count(*) FROM whatsapp_outbound")).scalar() == 2
+            conn.execute(text("DELETE FROM whatsapp_outbound WHERE key = 'web-dispatch'"))
+            module.downgrade()
+            assert "invoice_id" not in {column["name"] for column in inspect(conn).get_columns("whatsapp_outbound")}
+            assert conn.execute(text("SELECT key FROM whatsapp_outbound")).scalar() == "legacy-reply"
+            module.upgrade()
+    with sessions() as db:
+        assert db.query(Invoice).one().id == invoice_id
+        assert db.query(WhatsAppOutbound).one().inbound_key == "legacy"

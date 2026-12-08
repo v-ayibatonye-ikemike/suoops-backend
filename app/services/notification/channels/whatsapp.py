@@ -35,14 +35,10 @@ class WhatsAppChannel:
     ) -> bool:
         """Send invoice notification to customer via WhatsApp.
 
-        For RETURNING customers, attempt a regular message and PDF, falling
-        back to an approved template if the messaging window has expired.
-
-        For NEW customers (not opted-in):
-        - Send template message (works outside 24-hour window)
-        - Mark invoice as pending, PDF sent when they reply "OK"
-
-        Returns True if message was sent successfully.
+        Prefer the approved PDF template for every customer. A previous reply
+        does not prove that the customer's 24-hour messaging window is open.
+        Without a PDF template, send the approved invitation and await a reply.
+        True means durably queued, not provider-confirmed delivery.
         """
         logger.info(
             "[WHATSAPP CHANNEL] send_invoice called for %s to phone=%s, pdf_url=%s",
@@ -58,29 +54,6 @@ class WhatsAppChannel:
             from app.bot.whatsapp_client import WhatsAppClient
 
             client = WhatsAppClient(self._service.whatsapp_key)
-
-            # Check if customer is already opted-in (returning customer)
-            customer = getattr(invoice, "customer", None)
-            is_opted_in = False
-            if customer:
-                is_opted_in = getattr(customer, "whatsapp_opted_in", False)
-                logger.info(
-                    "[WHATSAPP] Customer check: id=%s, phone=%s, whatsapp_opted_in=%s",
-                    getattr(customer, "id", "?"),
-                    getattr(customer, "phone", "?"),
-                    is_opted_in,
-                )
-            else:
-                logger.warning("[WHATSAPP] No customer object on invoice %s", invoice.invoice_id)
-
-            if is_opted_in:
-                logger.info("[WHATSAPP] Customer %s is opted-in, sending full invoice directly", recipient_phone)
-                if await self._send_full_invoice(client, invoice, recipient_phone, pdf_url):
-                    return True
-                logger.warning(
-                    "[WHATSAPP] Direct invoice send rejected for %s; trying approved templates",
-                    invoice.invoice_id,
-                )
 
             # New customer - use template (works outside 24-hour window)
             logger.info("[WHATSAPP] Using an approved invoice template for %s", recipient_phone)

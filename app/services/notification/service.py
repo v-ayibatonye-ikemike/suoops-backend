@@ -80,7 +80,10 @@ class NotificationService:
         recipient_phone: str,
         pdf_url: str | None = None,
     ) -> bool:
-        return await self.whatsapp.send_invoice(invoice, recipient_phone, pdf_url)
+        from app.bot.message_delivery import invoice_delivery_context
+
+        with invoice_delivery_context(invoice.id):
+            return await self.whatsapp.send_invoice(invoice, recipient_phone, pdf_url)
 
     async def send_receipt_whatsapp(
         self,

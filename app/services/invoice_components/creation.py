@@ -278,6 +278,11 @@ class InvoiceCreationMixin:
         try:
             if invoice_type == "revenue" and consume_balance:
                 self.deduct_invoice_balance(issuer_id, amount=invoice.amount, commit=False)
+            if invoice_type == "revenue" and data.get("queue_whatsapp_delivery") and customer.phone:
+                from app.services.invoice_whatsapp import queue_invoice_delivery
+
+                self.db.flush()
+                queue_invoice_delivery(self.db, invoice, customer.phone)
             self.db.commit()
         except IntegrityError:
             self.db.rollback()
