@@ -25,6 +25,8 @@ from typing import Any
 from pydantic import TypeAdapter
 from sqlalchemy.orm import Session
 
+from app.bot.draft_store import DraftStorageError
+from app.bot.message_delivery import current_message_key
 from app.bot.whatsapp_client import WhatsAppClient
 from app.db.redis_client import get_redis_client
 from app.models.inventory_models import Product
@@ -61,6 +63,7 @@ class CartSession:
     step: str = "awaiting_items"
     product_ids: list[int] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    last_message_key: str | None = None
 
     @property
     def is_expired(self) -> bool:
@@ -97,7 +100,10 @@ def save_cart(phone: str, session: CartSession) -> None:
     if remaining <= 0:
         clear_cart(phone)
         return
-    get_redis_client().setex(_cart_key(phone), remaining, _cart_adapter.dump_json(session))
+    session.last_message_key = current_message_key() or session.last_message_key
+    result = get_redis_client().setex(_cart_key(phone), remaining, _cart_adapter.dump_json(session))
+    if not result:
+        raise DraftStorageError("Cart was not saved. Please retry.")
 
 
 def get_cart(phone: str) -> CartSession | None:
@@ -105,7 +111,10 @@ def get_cart(phone: str) -> CartSession | None:
     raw = get_redis_client().get(_cart_key(phone))
     if raw is None:
         return None
-    session = _cart_adapter.validate_json(raw)
+    try:
+        session = _cart_adapter.validate_json(raw)
+    except Exception as exc:
+        raise DraftStorageError("Cart is invalid. Please cancel it and start again.") from exc
     if session.is_expired:
         clear_cart(phone)
         return None
@@ -119,10 +128,14 @@ def clear_cart(phone: str) -> None:
 
 def consume_cart(phone: str, session: CartSession) -> bool:
     """Only one worker can submit the exact draft that was reviewed."""
-    return bool(get_redis_client().eval(
-        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
-        1, _cart_key(phone), _cart_adapter.dump_json(session),
-    ))
+    return bool(
+        get_redis_client().eval(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end",
+            1,
+            _cart_key(phone),
+            _cart_adapter.dump_json(session),
+        )
+    )
 
 
 def _fuzzy_match_product(
@@ -182,6 +195,8 @@ def _parse_item_entries(text: str) -> list[tuple[int, str]]:
         "wig"                        → [(1, "wig")]
     """
     entries: list[tuple[int, str]] = []
+    if re.search(r"(?:^|[\s,])[-+]\d|\d+\.\d+", text):
+        return entries
 
     # Split by comma first
     parts = [p.strip() for p in text.split(",") if p.strip()]
@@ -190,6 +205,8 @@ def _parse_item_entries(text: str) -> list[tuple[int, str]]:
         # Pattern: number followed by words until next number
         pattern = re.compile(r"(\d+)\s+([a-zA-Z][a-zA-Z\s]*?)(?=\s+\d+\s+[a-zA-Z]|$)")
         matches = pattern.findall(text.strip())
+        if matches and not pattern.fullmatch(text.strip()) and len(matches) == 1:
+            return entries
         if matches:
             for qty_str, desc in matches:
                 qty = int(qty_str)
@@ -361,7 +378,8 @@ class ProductInvoiceFlow:
         entries = _parse_item_entries(text)
         if not entries:
             self.client.send_text(
-                phone, "Please include a product name and quantity, e.g. *2 wig*.\n"
+                phone,
+                "Please include a product name and quantity, e.g. *2 wig*.\n"
                 "Type *products* to browse or *cancel draft* to stop.",
             )
             return False
@@ -464,6 +482,51 @@ class ProductInvoiceFlow:
 
         text_lower = text.strip().lower()
 
+        correction = re.fullmatch(r"make it (\d+)(?:\s+(.+))?", text_lower)
+        if correction:
+            quantity = int(correction[1])
+            query = (correction[2] or "").strip().rstrip("s")
+            matches = [item for item in session.items if not query or item.product_name.lower().rstrip("s") == query]
+            if not 1 <= quantity <= 100 or len(matches) != 1:
+                self.client.send_text(phone, "Specify one item and quantity from 1 to 100, e.g. *make it 5 shirts*.")
+                return None
+            item = matches[0]
+            product = (
+                self.db.query(Product)
+                .filter(
+                    Product.user_id == session.user_id,
+                    Product.id == item.product_id,
+                    Product.is_active.is_(True),
+                )
+                .populate_existing()
+                .first()
+            )
+            if not product or (product.track_stock and quantity > product.quantity_in_stock):
+                self.client.send_text(phone, "That quantity is unavailable. Try a lower quantity.")
+                return None
+            item.quantity = quantity
+            save_cart(phone, session)
+            currency = get_user_currency(self.db, session.user_id)
+            self.client.send_text(
+                phone,
+                f"{session.cart_summary_fmt(currency)}\n\n"
+                "Review this total. Send the customer name and phone to create, or *cancel*.",
+            )
+            return None
+        if text_lower in {"edit", "onb_edit"}:
+            self.client.send_text(
+                phone,
+                "To change quantity: *make it 5 shirts*. To add items: *more*.\n"
+                "Then send the customer name and phone to create, or *cancel*.",
+            )
+            return None
+        if re.match(r"^(?:change|use phone|tomorrow|onb_send|confirm|send$)", text_lower):
+            self.client.send_text(
+                phone,
+                "Nothing created. Send the customer name and phone together, e.g. *Ada 08012345678*, or *cancel*.",
+            )
+            return None
+
         # Check for "more" / "add more" — go back to browsing
         if text_lower in ("more", "add more", "add"):
             self.start_browsing(phone, session.user_id)
@@ -476,11 +539,15 @@ class ProductInvoiceFlow:
             return None
 
         products = {
-            p.id: p for p in self.db.query(Product).filter(
+            p.id: p
+            for p in self.db.query(Product)
+            .filter(
                 Product.user_id == session.user_id,
                 Product.id.in_([item.product_id for item in session.items]),
                 Product.is_active.is_(True),
-            ).populate_existing().all()
+            )
+            .populate_existing()
+            .all()
         }
         changed_price = False
         for item in session.items:
@@ -528,7 +595,8 @@ class ProductInvoiceFlow:
                 break
         if customer_name is None or (tokens[0].isdigit() and not customer_phone):
             self.client.send_text(
-                phone, "Please include the customer's name, for example *Joy 08012345678*. Your draft is still saved.",
+                phone,
+                "Please include the customer's name, for example *Joy 08012345678*. Your draft is still saved.",
             )
             return None
 
@@ -555,7 +623,7 @@ class ProductInvoiceFlow:
             # invoice won't trigger overdue reminders.
         }
 
-        if not consume_cart(phone, session):
+        if get_cart(phone) != session:
             self.client.send_text(
                 phone,
                 "This draft changed or is already being processed. Check your invoices before trying again.",

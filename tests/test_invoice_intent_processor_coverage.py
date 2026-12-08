@@ -15,6 +15,8 @@ from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
+import pytest
+
 import app.bot.invoice_intent_processor as iip
 from app.bot.invoice_intent_processor import InvoiceIntentProcessor
 from app.core.exceptions import (
@@ -128,12 +130,12 @@ def test_enforce_quota_text_fallback():
     assert "wallet is empty" in _last_text(client)
 
 
-def test_enforce_quota_swallows_check_error():
+def test_enforce_quota_does_not_fail_open():
     proc, _ = _make_processor()
     service = Mock()
     service.check_invoice_quota = Mock(side_effect=RuntimeError("db down"))
-    # On error it defaults to allowing creation.
-    assert proc._enforce_quota(service, 1, "234801") is True
+    with pytest.raises(RuntimeError, match="db down"):
+        proc._enforce_quota(service, 1, "234801")
 
 
 # ── _create_invoice guard branches ───────────────────────────────
@@ -173,12 +175,13 @@ async def test_create_invoice_min_amount_usd():
 async def test_create_invoice_missing_customer_name():
     proc, client = _make_processor()
     service = Mock()
-    await proc._create_invoice(service, 1, "234801", {"customer_name": "Customer", "amount": 5000}, {})
-    assert "couldn't find a customer name" in _last_text(client)
+    with patch("app.bot.onboarding_flow.start_guided_invoice") as guided:
+        await proc._create_invoice(service, 1, "234801", {"customer_name": "Customer", "amount": 5000}, {})
+    assert guided.called
     service.create_invoice.assert_not_called()
 
 
-async def test_create_invoice_suspicious_large_amount_still_creates():
+async def test_create_invoice_suspicious_large_amount_requires_confirmation():
     proc, client = _make_processor()
     service = Mock()
     service.check_invoice_quota = Mock(return_value=_quota(True))
@@ -194,10 +197,8 @@ async def test_create_invoice_suspicious_large_amount_still_creates():
         },
         {},
     )
-    # a heads-up warning is sent, but the invoice is still created
-    assert service.create_invoice.called
-    texts = " ".join(c.args[1] for c in client.send_text.call_args_list)
-    assert "Heads up" in texts
+    service.create_invoice.assert_not_called()
+    assert "Please confirm the total" in client.send_interactive_buttons.call_args.args[1]
 
 
 async def test_create_invoice_suspicious_small_multi_item():
@@ -219,8 +220,8 @@ async def test_create_invoice_suspicious_small_multi_item():
         },
         {},
     )
-    texts = " ".join(c.args[1] for c in client.send_text.call_args_list)
-    assert "Heads up" in texts
+    service.create_invoice.assert_not_called()
+    assert "Please confirm the total" in client.send_interactive_buttons.call_args.args[1]
 
 
 # ── _create_invoice error mapping ────────────────────────────────
@@ -242,44 +243,24 @@ async def test_create_invoice_missing_bank_details_error():
     assert "bank details" in _last_text(client)
 
 
-async def test_create_invoice_generic_amount_error():
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("Amount must be positive"),
+        ValueError("customer name required"),
+        RuntimeError("NOT-NULL constraint failed"),
+        RuntimeError("connection timeout"),
+        RuntimeError("weird failure xyz"),
+    ],
+)
+async def test_create_invoice_internal_failure_rolls_back_without_format_lecture(error):
     proc, client = _make_processor()
     service = Mock()
-    service.create_invoice = Mock(side_effect=ValueError("Amount must be positive"))
-    await proc._create_invoice(service, 1, "234801", {"customer_name": "Joy", "amount": 5000}, {})
-    assert "valid amount" in _last_text(client)
-
-
-async def test_create_invoice_generic_name_error():
-    proc, client = _make_processor()
-    service = Mock()
-    service.create_invoice = Mock(side_effect=ValueError("customer name required"))
-    await proc._create_invoice(service, 1, "234801", {"customer_name": "Joy", "amount": 5000}, {})
-    assert "customer name" in _last_text(client).lower()
-
-
-async def test_create_invoice_constraint_error():
-    proc, client = _make_processor()
-    service = Mock()
-    service.create_invoice = Mock(side_effect=Exception("NOT-NULL constraint failed"))
-    await proc._create_invoice(service, 1, "234801", {"customer_name": "Joy", "amount": 5000}, {})
-    assert "Something was missing" in _last_text(client)
-
-
-async def test_create_invoice_connection_error():
-    proc, client = _make_processor()
-    service = Mock()
-    service.create_invoice = Mock(side_effect=Exception("connection timeout"))
-    await proc._create_invoice(service, 1, "234801", {"customer_name": "Joy", "amount": 5000}, {})
-    assert "Network issue" in _last_text(client)
-
-
-async def test_create_invoice_generic_fallback_error():
-    proc, client = _make_processor()
-    service = Mock()
-    service.create_invoice = Mock(side_effect=Exception("weird failure xyz"))
-    await proc._create_invoice(service, 1, "234801", {"customer_name": "Joy", "amount": 5000}, {})
-    assert "couldn't create that invoice" in _last_text(client)
+    service.create_invoice = Mock(side_effect=error)
+    with pytest.raises(type(error), match=str(error)):
+        await proc._create_invoice(service, 1, "234801", {"customer_name": "Joy", "amount": 5000}, {})
+    proc.db.rollback.assert_called_once()
+    client.send_text.assert_not_called()
 
 
 # ── Success + notification paths ─────────────────────────────────
@@ -297,10 +278,10 @@ async def test_create_invoice_success_with_pdf_and_wallet_low():
         {"customer_name": "Joy", "amount": 5000, "lines": [{"description": "wig", "quantity": 1, "unit_price": 5000}]},
         {},
     )
-    # PDF document sent + low-wallet nudge present
-    assert client.send_document.called
+    client.send_document.assert_not_called()
     body = _last_text(client)
     assert "Wallet low" in body
+    assert "/dashboard/invoices/" in body
 
 
 async def test_create_invoice_success_with_email(db_session):
@@ -374,7 +355,7 @@ async def test_resolve_prices_no_products_starts_pending_session():
             data={"customer_name": "Joy"},
         )
     assert result is None
-    assert "234801" in iip._pending_prices
+    assert iip.get_pending_price_session("234801") is not None
     iip.clear_pending_price_session("234801")
 
 
@@ -561,14 +542,13 @@ def test_notify_customer_basic_template(db_session):
 
 def test_start_pending_price_session_prompts():
     proc, client = _make_processor()
-    iip._pending_prices.clear()
     proc._start_pending_price_session(
         "234801",
         1,
         [{"description": "wig", "quantity": 5}, {"description": "shoe", "quantity": 2}],
         {"customer_name": "Tonye", "customer_phone": "08012345678"},
     )
-    session = iip._pending_prices.get("234801")
+    session = iip.get_pending_price_session("234801")
     assert session is not None
     assert len(session.lines) == 2
     assert "Tonye" in _last_text(client)
@@ -577,38 +557,43 @@ def test_start_pending_price_session_prompts():
 
 async def test_handle_price_reply_creates_invoice():
     proc, client = _make_processor()
-    iip._pending_prices["234801"] = iip.PendingPriceSession(
-        user_id=42,
-        lines=[{"description": "wig", "quantity": 5}, {"description": "shoe", "quantity": 10}],
-        data={"customer_name": "Tonye", "customer_phone": "08012345678"},
+    iip.save_pending_price_session(
+        "234801",
+        iip.PendingPriceSession(
+            user_id=42,
+            lines=[{"description": "wig", "quantity": 5}, {"description": "shoe", "quantity": 10}],
+            data={"customer_name": "Tonye", "customer_phone": "08012345678"},
+        ),
     )
     with patch.object(proc, "_enforce_quota", return_value=True), patch.object(
         proc, "_create_invoice", new_callable=AsyncMock
     ) as mock_create, patch.object(iip, "build_invoice_service"):
         handled = await proc.handle_price_reply("234801", "5000, 3000")
     assert handled is True
-    assert "234801" not in iip._pending_prices
+    assert iip.get_pending_price_session("234801") is None
     data = mock_create.call_args[0][3]
     assert data["amount"] == Decimal("55000")
 
 
 async def test_handle_price_reply_bad_input_reprompts():
     proc, client = _make_processor()
-    iip._pending_prices["234801"] = iip.PendingPriceSession(
-        user_id=42,
-        lines=[{"description": "wig", "quantity": 5}],
-        data={"customer_name": "Tonye"},
+    iip.save_pending_price_session(
+        "234801",
+        iip.PendingPriceSession(
+            user_id=42,
+            lines=[{"description": "wig", "quantity": 5}],
+            data={"customer_name": "Tonye"},
+        ),
     )
     handled = await proc.handle_price_reply("234801", "hello world")
     assert handled is True
-    assert "234801" in iip._pending_prices  # kept for retry
+    assert iip.get_pending_price_session("234801") is not None
     assert "couldn't read" in _last_text(client).lower()
     iip.clear_pending_price_session("234801")
 
 
 async def test_handle_price_reply_no_session():
     proc, _ = _make_processor()
-    iip._pending_prices.clear()
     assert await proc.handle_price_reply("999", "5000") is False
 
 

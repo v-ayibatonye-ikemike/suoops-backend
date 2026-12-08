@@ -15,7 +15,6 @@ from app.models.models import User
 
 @pytest.fixture
 def bot(db_session, monkeypatch):
-    monkeypatch.setattr(onboarding, "_redis", lambda: None)
     onboarding._sessions.clear()
     user = User(name="Ada", phone="+2348012345678", phone_verified=True)
     db_session.add(user)
@@ -173,8 +172,13 @@ async def test_full_guide_and_copilot_still_work_during_a_draft(bot, monkeypatch
 async def test_review_confirmation_emoji_keeps_existing_behavior(bot, monkeypatch):
     handler, user = bot
     onboarding.start_guided_invoice(
-        handler.client, user.phone, user.id, customer_name="Joy", customer_phone="08012345678",
-        amount=5000, description="wig",
+        handler.client,
+        user.phone,
+        user.id,
+        customer_name="Joy",
+        customer_phone="08012345678",
+        amount=5000,
+        description="wig",
     )
     finalize = AsyncMock()
     monkeypatch.setattr(handler, "_finalize_onboarded_invoice", finalize)
@@ -251,7 +255,10 @@ async def test_draft_from_another_account_is_not_resumed_or_advanced(bot):
 async def test_resume_pending_prices_reuses_prompt_without_parsing_or_saving(bot):
     handler, user = bot
     handler.invoice_processor._start_pending_price_session(
-        user.phone, user.id, [{"description": "wig", "quantity": 2}], {"customer_name": "Joy"},
+        user.phone,
+        user.id,
+        [{"description": "wig", "quantity": 2}],
+        {"customer_name": "Joy"},
     )
     handler.client.reset_mock()
     await handler._handle_text_message(user.phone, {"text": "resume"})
@@ -271,6 +278,7 @@ async def test_resume_preserves_every_guided_step(bot, step):
     draft.customer_name = "Joy"
     draft.amount = 5000
     draft.step = step
+    onboarding._save_session(user.phone, draft)
     await handler._handle_text_message(user.phone, {"text": "continue"})
     assert onboarding.get_onboarding_session(user.phone).step == step
     assert onboarding.get_onboarding_session(user.phone).customer_name == "Joy"
@@ -284,10 +292,14 @@ async def test_resume_preserves_every_guided_step(bot, step):
 @pytest.mark.asyncio
 async def test_resume_cart_displays_total_and_next_step_without_consuming(bot):
     handler, user = bot
-    save_cart(user.phone, CartSession(
-        user_id=user.id, step="awaiting_customer",
-        items=[CartItem(product_id=1, product_name="Wig", quantity=2, unit_price=Decimal("5000"))],
-    ))
+    save_cart(
+        user.phone,
+        CartSession(
+            user_id=user.id,
+            step="awaiting_customer",
+            items=[CartItem(product_id=1, product_name="Wig", quantity=2, unit_price=Decimal("5000"))],
+        ),
+    )
     await handler._handle_text_message(user.phone, {"text": "continue"})
     message = handler.client.send_text.call_args.args[1]
     assert "10,000" in message

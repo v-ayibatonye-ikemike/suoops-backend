@@ -5,17 +5,21 @@ import logging
 import re
 from typing import Any
 
+from redis.exceptions import RedisError
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_data_owner_id
 from app.bot.conversation_commands import command_text, match_command
 from app.bot.conversation_window import mark_conversation_active
+from app.bot.draft_store import DraftStorageError, delete_draft, get_draft_message_key, load_draft
 from app.bot.expense_intent_processor import ExpenseIntentProcessor
 from app.bot.invoice_intent_processor import (
     InvoiceIntentProcessor,
     clear_pending_price_session,
     get_pending_price_session,
 )
+from app.bot.message_delivery import current_message_key, customer_delivery_status, mark_processing_failed
 from app.bot.message_extractor import extract_message
 from app.bot.nlp_service import NLPService
 from app.bot.onboarding_flow import (
@@ -50,8 +54,19 @@ logger = logging.getLogger(__name__)
 __all__ = ["WhatsAppClient", "WhatsAppHandler"]
 
 _GREETINGS = {
-    "hi", "hello", "hey", "good morning", "good afternoon", "good evening",
-    "start", "yo", "sup", "what's up", "whats up", "howdy", "hiya",
+    "hi",
+    "hello",
+    "hey",
+    "good morning",
+    "good afternoon",
+    "good evening",
+    "start",
+    "yo",
+    "sup",
+    "what's up",
+    "whats up",
+    "howdy",
+    "hiya",
 }
 
 
@@ -73,6 +88,7 @@ class WhatsAppHandler:
             nlp=nlp,
             invoice_processor=self.invoice_processor,
             speech_service_factory=self._get_speech_service,
+            text_handler=self._handle_text_message,
         )
 
     def _handle_read_command(self, sender: str, text: str) -> bool:
@@ -117,6 +133,7 @@ class WhatsAppHandler:
                 "This draft belongs to a different business account. Type *cancel draft* before starting again.",
             )
             return True
+
         if onboarding:
             send_current_prompt(self.client, sender, onboarding)
         elif cart:
@@ -128,11 +145,45 @@ class WhatsAppHandler:
                 "Type *more* to add items."
             )
             self.client.send_text(
-                sender, f"*Your product invoice draft*\n{summary}\n\n{next_step}\n*cancel draft* discards this draft.",
+                sender,
+                f"*Your product invoice draft*\n{summary}\n\n{next_step}\n*cancel draft* discards this draft.",
             )
         elif pending:
             self.invoice_processor.send_price_prompt(sender, pending)
         return True
+
+    def _resume_applied_draft(self, sender: str, message_key: str) -> bool:
+        onboarding = get_onboarding_session(sender)
+        cart = get_cart(sender)
+        if onboarding and onboarding.last_message_key == message_key:
+            clarification = load_draft("clarification", sender)
+            if clarification and clarification["user_id"] == onboarding.user_id:
+                delete_draft("clarification", sender)
+            return self._send_draft_guidance(sender)
+        if cart and cart.last_message_key == message_key:
+            return self._send_draft_guidance(sender)
+        if get_draft_message_key("prices", sender) == message_key:
+            return self._send_draft_guidance(sender)
+        if get_draft_message_key("clarification", sender) == message_key:
+            draft = load_draft("clarification", sender)
+            if draft and draft["user_id"] == self.invoice_processor._resolve_issuer_id(sender):
+                self.invoice_processor.send_clarification(sender, draft["data"])
+                return True
+        return False
+
+    def _clear_completed_drafts(self, sender: str, issuer_id: int) -> None:
+        onboarding = get_onboarding_session(sender)
+        cart = get_cart(sender)
+        prices = get_pending_price_session(sender)
+        if onboarding and onboarding.user_id == issuer_id:
+            clear_onboarding(sender)
+        if cart and cart.user_id == issuer_id:
+            clear_cart(sender)
+        if prices and prices.user_id == issuer_id:
+            clear_pending_price_session(sender)
+        clarification = load_draft("clarification", sender)
+        if clarification and clarification["user_id"] == issuer_id:
+            delete_draft("clarification", sender)
 
     def _send_order_status(self, sender: str, issuer_id: int) -> None:
         from urllib.parse import quote
@@ -158,12 +209,14 @@ class WhatsAppHandler:
         frontend = settings.FRONTEND_URL.rstrip("/")
         lines = ["*Your active storefront orders* (up to 10)", ""]
         for escrow, invoice_id in rows:
-            lines.extend([
-                f"*{invoice_id}*",
-                order_next_step(escrow),
-                f"{frontend}/dashboard/invoices/{quote(invoice_id, safe='')}",
-                "",
-            ])
+            lines.extend(
+                [
+                    f"*{invoice_id}*",
+                    order_next_step(escrow),
+                    f"{frontend}/dashboard/invoices/{quote(invoice_id, safe='')}",
+                    "",
+                ]
+            )
         lines.append(
             "Open an order to take the next step. Courier booking needs your ready confirmation and package photo. "
             "Nothing was changed by this status check."
@@ -210,19 +263,44 @@ class WhatsAppHandler:
             if not sender:
                 logger.warning("Missing sender in message: %s", message)
                 return
+            source_key = current_message_key()
+            if source_key:
+                existing = (
+                    self.db.query(models.Invoice)
+                    .filter(
+                        models.Invoice.source_message_key == source_key,
+                    )
+                    .one_or_none()
+                )
+                if existing is not None:
+                    if self.invoice_processor._resolve_issuer_id(sender) != existing.issuer_id:
+                        raise ValueError("WhatsApp invoice operation ownership mismatch")
+                    self.invoice_processor.resume_created_invoice(sender, existing)
+                    self._clear_completed_drafts(sender, existing.issuer_id)
+                    return
+                if self._resume_applied_draft(sender, source_key):
+                    return
 
             # Track 24-hour conversation window for outbound messaging
             mark_conversation_active(sender)
-            merchant = self.db.query(models.User).filter(
-                models.User.phone.in_(get_phone_variants(sender)),
-            ).order_by(models.User.phone_verified.desc()).first()
+            merchant = (
+                self.db.query(models.User)
+                .filter(
+                    models.User.phone.in_(get_phone_variants(sender)),
+                )
+                .order_by(models.User.phone_verified.desc())
+                .first()
+            )
             if merchant and message.get("timestamp"):
                 event_time = whatsapp_event_time(message["timestamp"])
             else:
                 event_time = None
             if merchant and event_time:
                 record_response(
-                    self.db, merchant.id, event_time, message.get("context_id"),
+                    self.db,
+                    merchant.id,
+                    event_time,
+                    message.get("context_id"),
                 )
 
             msg_type = message.get("type", "text")
@@ -261,24 +339,47 @@ class WhatsAppHandler:
                 sender,
                 "Sorry, I only support text messages, voice notes, and images.",
             )
+        except (OperationalError, RedisError, DraftStorageError):
+            self.db.rollback()
+            raise
         except Exception as exc:
+            self.db.rollback()
+            mark_processing_failed()
             logger.exception("Error handling WhatsApp message: %s", exc)
             # Try to notify user of error - but don't fail if this also errors
             try:
                 ticket_ref = self._auto_create_support_ticket(sender, exc)
                 if sender:
+                    source_key = current_message_key()
+                    existing = (
+                        self.db.query(models.Invoice)
+                        .filter(
+                            models.Invoice.source_message_key == source_key,
+                        )
+                        .one_or_none()
+                        if source_key
+                        else None
+                    )
+                    if existing:
+                        self.client.send_text(
+                            sender,
+                            f"Invoice *{existing.invoice_id}* was created, but notification needs attention.\n"
+                            "Do not recreate it. View it in your dashboard; delivery is not confirmed.",
+                        )
+                        return
                     if ticket_ref:
                         self.client.send_text(
                             sender,
                             f"⚠️ Something went wrong on our side.\n\n"
                             f"🆘 We've logged it as ticket *{ticket_ref}* — "
                             "our team will look into it. "
-                            "Try again in a moment, or email support@suoops.com.",
+                            "Check your invoice list before submitting again, or email support@suoops.com.",
                         )
                     else:
                         self.client.send_text(
                             sender,
-                            "⚠️ Something went wrong. Please try again in a moment.\n\n"
+                            "⚠️ Something went wrong on our side, not with your message format.\n"
+                            "Check your invoice list before submitting again.\n\n"
                             "If this keeps happening, contact support@suoops.com",
                         )
             except Exception:
@@ -341,14 +442,46 @@ class WhatsAppHandler:
 
         text_lower = command_text(text)
         command = match_command(text)
+        if text_lower in {"delivery", "delivery status", "did it send", "was it sent", "invoice delivery"}:
+            issuer_id = self.invoice_processor._resolve_issuer_id(sender)
+            if issuer_id is None:
+                self.client.send_text(sender, "Link this WhatsApp number to your business account first.")
+                return
+            invoice = (
+                self.db.query(models.Invoice)
+                .filter(
+                    models.Invoice.issuer_id == issuer_id,
+                    models.Invoice.source_message_key.isnot(None),
+                )
+                .order_by(models.Invoice.created_at.desc(), models.Invoice.id.desc())
+                .first()
+            )
+            if invoice is None:
+                self.client.send_text(sender, "No WhatsApp-created invoice was found for this business.")
+                return
+            self.client.send_text(
+                sender,
+                f"Invoice *{invoice.invoice_id}* is created.\n"
+                f"Customer WhatsApp: {customer_delivery_status(invoice.source_message_key)}\n"
+                f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/invoices/{invoice.invoice_id}",
+            )
+            return
         if text_lower in {"stop", "stop nudges", "unsubscribe", "start nudges"}:
-            merchant = self.db.query(models.User).filter(
-                models.User.phone.in_(get_phone_variants(sender)),
-            ).order_by(models.User.phone_verified.desc()).first()
+            merchant = (
+                self.db.query(models.User)
+                .filter(
+                    models.User.phone.in_(get_phone_variants(sender)),
+                )
+                .order_by(models.User.phone_verified.desc())
+                .first()
+            )
             if merchant:
                 try:
                     set_consent(
-                        self.db, merchant.id, text_lower == "start nudges", "whatsapp",
+                        self.db,
+                        merchant.id,
+                        text_lower == "start nudges",
+                        "whatsapp",
                         dt.datetime.now(dt.timezone.utc),
                     )
                 except ValueError as exc:
@@ -374,9 +507,14 @@ class WhatsAppHandler:
                 return
 
         if command == "continue":
+            clarification = load_draft("clarification", sender)
+            if clarification:
+                await self.invoice_processor.handle_clarification(sender, "")
+                return
             if not self._send_draft_guidance(sender):
                 self.client.send_text(
-                    sender, "You have no active draft here. It may have expired or already been completed.\n"
+                    sender,
+                    "You have no active draft here. It may have expired or already been completed.\n"
                     "Type *invoice* to start step by step, or *products* to invoice from stock.",
                 )
             return
@@ -384,16 +522,21 @@ class WhatsAppHandler:
             clear_onboarding(sender)
             clear_cart(sender)
             clear_pending_price_session(sender)
+            delete_draft("clarification", sender)
             self.client.send_text(
-                sender, "Drafts cleared. Your existing invoices have not been changed.\n"
+                sender,
+                "Drafts cleared. Your existing invoices have not been changed.\n"
                 "Type *invoice* to start again or *help* for options.",
             )
             return
         if command in {"support", "setup"} and self.support_handler.try_handle(sender, command):
             return
+        if await self.invoice_processor.handle_clarification(sender, text):
+            return
         if command == "invoice actions":
             self.client.send_text(
-                sender, "Which invoice do you mean? Type *owed* to see outstanding invoices, then use its number "
+                sender,
+                "Which invoice do you mean? Type *owed* to see outstanding invoices, then use its number "
                 "with *paid*, *remind*, or *cancel*, e.g. *1 remind*.\nNo existing invoice has been changed.",
             )
             return
@@ -406,7 +549,8 @@ class WhatsAppHandler:
         if command == "invoice" or (active_draft and text_lower.startswith("invoice ")):
             if active_draft:
                 self.client.send_text(
-                    sender, "You already have an unfinished invoice. Type *continue* to resume, "
+                    sender,
+                    "You already have an unfinished invoice. Type *continue* to resume, "
                     "or *cancel draft* before starting another one. Nothing has been replaced.",
                 )
             else:
@@ -417,7 +561,11 @@ class WhatsAppHandler:
                     from app.bot.onboarding_flow import start_guided_invoice
 
                     start_guided_invoice(
-                        self.client, sender, issuer_id, db=self.db, currency=get_user_currency(self.db, issuer_id),
+                        self.client,
+                        sender,
+                        issuer_id,
+                        db=self.db,
+                        currency=get_user_currency(self.db, issuer_id),
                     )
             return
 
@@ -425,7 +573,8 @@ class WhatsAppHandler:
         if command == "products" or search_match:
             if onboarding or pending_price:
                 self.client.send_text(
-                    sender, "Your current invoice draft is still open. Type *continue* to finish it or "
+                    sender,
+                    "Your current invoice draft is still open. Type *continue* to finish it or "
                     "*cancel draft* before browsing products for another invoice.",
                 )
                 return
@@ -446,16 +595,20 @@ class WhatsAppHandler:
             if actor_id is not None:
                 answer = await WebAssistantService(self.db).ask(
                     WebAssistantQuestion(message=text, allow_ai=False),
-                    actor_user_id=actor_id, data_owner_id=get_data_owner_id(actor_id, self.db),
+                    actor_user_id=actor_id,
+                    data_owner_id=get_data_owner_id(actor_id, self.db),
                 )
                 if answer.auto_action_id in {"new_product", "new_service"}:
                     action = answer.actions[0]
                     if action.kind == "navigate":
                         notice = f"{answer.notice}\n\n" if answer.notice else ""
-                        self.client.send_text(sender, (
-                            f"{notice}*{action.title}*\n{action.description}\n\n"
-                            f"{settings.FRONTEND_URL.rstrip('/')}{action.href}\n\nNothing has been saved."
-                        ))
+                        self.client.send_text(
+                            sender,
+                            (
+                                f"{notice}*{action.title}*\n{action.description}\n\n"
+                                f"{settings.FRONTEND_URL.rstrip('/')}{action.href}\n\nNothing has been saved."
+                            ),
+                        )
                         return
                 if not answer.actions and "owner or team admin" in answer.message:
                     self.client.send_text(sender, answer.message)
@@ -486,20 +639,23 @@ class WhatsAppHandler:
             await self._send_copilot_response(sender, issuer_id, text)
             return
 
-        if (
-            (not active_draft or text_lower not in {"✅", "❌", "👍"})
-            and self._handle_conversational(sender, text_lower)
+        if (not active_draft or text_lower not in {"✅", "❌", "👍"}) and self._handle_conversational(
+            sender, text_lower
         ):
             return
-        is_question = bool(re.match(
-            r"^(?:how|what|why|where|when|who|can you|could you|is it|does|do you|help me)\b", text_lower,
-        ))
+        is_question = bool(
+            re.match(
+                r"^(?:how|what|why|where|when|who|can you|could you|is it|does|do you|help me)\b",
+                text_lower,
+            )
+        )
         is_negated = bool(re.match(r"^(?:(?:please|i|we)\s+)*(?:don't|dont|do not|never)\b", text_lower))
         if is_question or is_negated:
             if self.support_handler.try_handle(sender, text):
                 return
             self.client.send_text(
-                sender, "I haven't changed or submitted anything. Type *help* to choose a task, "
+                sender,
+                "I haven't changed or submitted anything. Type *help* to choose a task, "
                 "*continue* for your draft's next step, or *support* for help.\n"
                 "For business facts, ask *Copilot*, e.g. `Copilot what is low on stock?`.",
             )
@@ -651,9 +807,11 @@ class WhatsAppHandler:
                     if issuer_id:
                         invoice_service = build_invoice_service(self.db, user_id=issuer_id)
                         if self.invoice_processor._enforce_quota(invoice_service, issuer_id, sender):
-                            await self.invoice_processor._create_invoice(
+                            invoice = await self.invoice_processor._create_invoice(
                                 invoice_service, issuer_id, sender, invoice_data, {}
                             )
+                            if invoice is not None:
+                                clear_cart(sender)
                 return
 
         # ── Pending-price session (qty-only items needing prices) ──
@@ -839,7 +997,7 @@ class WhatsAppHandler:
             if user_row:
                 caller_currency = getattr(user_row, "preferred_currency", "NGN") or "NGN"
 
-        parse = self.nlp.parse_text(text, is_speech=False, caller_currency=caller_currency)
+        parse = self.nlp.parse_text(text, is_speech=bool(message.get("is_speech")), caller_currency=caller_currency)
 
         # Check if user is trying to create an invoice but format is wrong
         # NLP will return "unknown" intent if the keyword is missing or format is too off
@@ -879,11 +1037,10 @@ class WhatsAppHandler:
             try:
                 await self.invoice_processor.handle(sender, parse, message)
             except Exception as exc:
+                self.db.rollback()
+                mark_processing_failed()
                 logger.exception("Error in invoice processor: %s", exc)
-                self.client.send_text(
-                    sender,
-                    "⚠️ Something went wrong creating your invoice. Please try again.",
-                )
+                raise
             return
 
         # ── Support FAQ, onboarding & escalation ─────────────────
@@ -998,13 +1155,15 @@ class WhatsAppHandler:
         invoice_service = build_invoice_service(self.db, user_id=issuer_id)
         if not self.invoice_processor._enforce_quota(invoice_service, issuer_id, sender):
             return
-        await self.invoice_processor._create_invoice(
+        invoice = await self.invoice_processor._create_invoice(
             invoice_service,
             issuer_id,
             sender,
             invoice_data,
             {},
         )
+        if invoice is not None:
+            clear_onboarding(sender)
 
     def _send_quick_status(self, sender: str, issuer_id: int) -> None:
         """Send a quick invoice status summary — available to all users for free."""
@@ -1014,17 +1173,21 @@ class WhatsAppHandler:
         def money(key: str) -> str:
             return fmt_money(cash[key], currency, decimals=currency == "USD")
 
-        self.client.send_text(sender, (
-            f"📊 *Your Dashboard Snapshot ({currency})*\n\n"
-            f"💰 Cash in today (WAT): {money('cash_collected_today')}\n"
-            f"⏳ Outstanding (all dates): {money('total_outstanding')} — {cash['outstanding_count']} invoices\n"
-            f"🔴 Overdue: {money('total_overdue')} — {cash['overdue_count']} invoices\n"
-            f"📅 Expected in 7 days: {money('expected_inflow_7_days')}\n"
-            f"🔔 Awaiting confirmation: {cash['awaiting_confirmation_count']}\n"
-            f"✅ Paid invoices (all dates): {cash['paid_count']}\n\n"
-            "Unpaid storefront checkouts are excluded. Reply *owed* to review invoices or *orders* for fulfilment.\n"
-            f"{settings.FRONTEND_URL.rstrip('/')}/dashboard"
-        ))
+        self.client.send_text(
+            sender,
+            (
+                f"📊 *Your Dashboard Snapshot ({currency})*\n\n"
+                f"💰 Cash in today (WAT): {money('cash_collected_today')}\n"
+                f"⏳ Outstanding (all dates): {money('total_outstanding')} — {cash['outstanding_count']} invoices\n"
+                f"🔴 Overdue: {money('total_overdue')} — {cash['overdue_count']} invoices\n"
+                f"📅 Expected in 7 days: {money('expected_inflow_7_days')}\n"
+                f"🔔 Awaiting confirmation: {cash['awaiting_confirmation_count']}\n"
+                f"✅ Paid invoices (all dates): {cash['paid_count']}\n\n"
+                "Unpaid storefront checkouts are excluded. "
+                "Reply *owed* to review invoices or *orders* for fulfilment.\n"
+                f"{settings.FRONTEND_URL.rstrip('/')}/dashboard"
+            ),
+        )
 
     async def _send_copilot_response(self, sender: str, issuer_id: int, text: str) -> None:
         """Send only verified, tenant-scoped commerce facts over WhatsApp."""
@@ -1220,29 +1383,38 @@ class WhatsAppHandler:
             return True
 
         data_owner_id = get_data_owner_id(issuer_id, self.db)
-        invoice = self.db.query(models.Invoice).filter(
-            *revenue_invoice_filters(data_owner_id),
-            models.Invoice.invoice_id == invoice_id,
-            models.Invoice.status.in_(["pending", "awaiting_confirmation"]),
-        ).first()
+        invoice = (
+            self.db.query(models.Invoice)
+            .filter(
+                *revenue_invoice_filters(data_owner_id),
+                models.Invoice.invoice_id == invoice_id,
+                models.Invoice.status.in_(["pending", "awaiting_confirmation"]),
+            )
+            .first()
+        )
         if invoice is None:
             self.client.send_text(
-                sender, "This invoice is no longer outstanding in your workspace. Reply *owed* to refresh.",
+                sender,
+                "This invoice is no longer outstanding in your workspace. Reply *owed* to refresh.",
             )
             return True
         if action == "view":
             from urllib.parse import quote
 
             amount = fmt_money(invoice.amount, invoice.currency or "NGN", decimals=True, convert=False)
-            self.client.send_text(sender, (
-                f"*{invoice.invoice_id}*\n{amount} · {invoice.status.replace('_', ' ')}\n"
-                f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/invoices/{quote(invoice.invoice_id, safe='')}\n\n"
-                f"No changes made. Reply '{idx + 1} paid' only after verifying receipt of the money."
-            ))
+            self.client.send_text(
+                sender,
+                (
+                    f"*{invoice.invoice_id}*\n{amount} · {invoice.status.replace('_', ' ')}\n"
+                    f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/invoices/{quote(invoice.invoice_id, safe='')}\n\n"
+                    f"No changes made. Reply '{idx + 1} paid' only after verifying receipt of the money."
+                ),
+            )
             return True
         if issuer_id != data_owner_id:
             self.client.send_text(
-                sender, "Your team role is read-only. Ask the business owner or admin to change invoices.",
+                sender,
+                "Your team role is read-only. Ask the business owner or admin to change invoices.",
             )
             return True
 
@@ -1922,7 +2094,7 @@ class WhatsAppHandler:
             "*storefront* - get your store link\n"
             "*wallet* - check your invoicing wallet\n"
             "*report* - business figures; *summary* - business priorities\n\n"
-            "You can say \"Who hasn't paid me?\" or \"Show me my balance\".\n"
+            'You can say "Who hasn\'t paid me?" or "Show me my balance".\n'
             "*continue* resumes a draft; *cancel draft* discards it without changing existing invoices.\n"
             "*full guide* - all invoice and expense examples\n"
             "*support* - reach our team",
@@ -2020,6 +2192,13 @@ class WhatsAppHandler:
         list_reply_id = message.get("list_reply_id", "")
 
         interactive_id = button_id or list_reply_id
+        if interactive_id.startswith("clarify_"):
+            if not await self.invoice_processor.handle_clarification(sender, interactive_id):
+                self.client.send_text(
+                    sender,
+                    "That draft has expired or was completed. Type *invoice* to start a new one.",
+                )
+            return
 
         logger.info(
             "[INTERACTIVE] From %s: button_id=%s, list_reply_id=%s",
@@ -2029,7 +2208,7 @@ class WhatsAppHandler:
         )
 
         # ── Guided invoice review buttons ──────────────────────────
-        if button_id in ("onb_send", "onb_edit", "onb_cancel"):
+        if button_id.startswith("onb_"):
             from app.bot.onboarding_flow import (
                 get_onboarding_session,
                 handle_onboarding_reply,
@@ -2037,6 +2216,9 @@ class WhatsAppHandler:
 
             session = get_onboarding_session(sender)
             if session:
+                if session.user_id != self.invoice_processor._resolve_issuer_id(sender):
+                    self._send_draft_guidance(sender)
+                    return
                 invoice_data = handle_onboarding_reply(
                     session,
                     self.client,
@@ -2047,7 +2229,10 @@ class WhatsAppHandler:
                 if invoice_data:
                     await self._finalize_onboarded_invoice(sender, invoice_data)
                 return
-            # No active session — silently ignore stale button press.
+            self.client.send_text(
+                sender,
+                "That draft has expired or was completed. Type *invoice* to start a new one.",
+            )
             return
         # ── End onboarding review buttons ──────────────────────────
 

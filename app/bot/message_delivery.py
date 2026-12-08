@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any
+
+import requests
+from sqlalchemy.exc import IntegrityError
+
+from app.core.config import settings
+from app.db.session import SessionLocal
+from app.models.whatsapp_models import WhatsAppOutbound
+
+logger = logging.getLogger(__name__)
+
+
+class DeliveryStorageError(RuntimeError):
+    """A reply was not safely stored; callers must not claim it was sent."""
+
+
+@dataclass
+class MessageContext:
+    key: str
+    counts: dict[tuple[str, str], int] = field(default_factory=dict)
+    failed: bool = False
+
+
+_context: ContextVar[MessageContext | None] = ContextVar("whatsapp_message_context", default=None)
+_purpose: ContextVar[str] = ContextVar("whatsapp_reply_purpose", default="reply")
+
+
+def current_message_key() -> str | None:
+    context = _context.get()
+    return context.key if context else None
+
+
+def customer_delivery_status(inbound_key: str) -> str:
+    with SessionLocal() as db:
+        states = [
+            state
+            for (state,) in db.query(WhatsAppOutbound.state).filter(
+                WhatsAppOutbound.inbound_key == inbound_key,
+                WhatsAppOutbound.purpose == "invoice.customer",
+            )
+        ]
+    if not states:
+        return "Not confirmed; share the invoice link if needed."
+    if "failed" in states:
+        return "Failed; invoice is still created. Share its link instead."
+    if "uncertain" in states:
+        return "Unknown; checking provider receipts. Not automatically resent."
+    if all(state in {"delivered", "read"} for state in states):
+        return "Delivered" + (" and read." if all(state == "read" for state in states) else ".")
+    if any(state in {"pending", "sending"} for state in states):
+        return "Queued; delivery not yet confirmed."
+    return "Accepted by WhatsApp; delivery not yet confirmed."
+
+
+def mark_processing_failed() -> None:
+    context = _context.get()
+    if context:
+        context.failed = True
+
+
+@contextmanager
+def message_context(key: str) -> Iterator[MessageContext]:
+    context = MessageContext(key)
+    token = _context.set(context)
+    try:
+        yield context
+    finally:
+        _context.reset(token)
+
+
+@contextmanager
+def reply_purpose(purpose: str) -> Iterator[None]:
+    token = _purpose.set(purpose)
+    try:
+        yield
+    finally:
+        _purpose.reset(token)
+
+
+def queue_reply(payload: dict[str, Any]) -> bool:
+    """Return False outside an inbound operation, otherwise durably accept a reply."""
+    context = _context.get()
+    if context is None:
+        return False
+    recipient = str(payload["to"])
+    purpose = _purpose.get()
+    slot = (purpose, recipient)
+    ordinal = context.counts.get(slot, 0)
+    key = hashlib.sha256(f"{context.key}:{purpose}:{recipient}:{ordinal}".encode()).hexdigest()
+    with SessionLocal() as db:
+        if db.get(WhatsAppOutbound, key) is None:
+            db.add(
+                WhatsAppOutbound(
+                    key=key,
+                    inbound_key=context.key,
+                    purpose=purpose,
+                    payload=payload,
+                    created_at=dt.datetime.now(dt.timezone.utc),
+                )
+            )
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+                if db.get(WhatsAppOutbound, key) is None:
+                    raise
+    context.counts[slot] = ordinal + 1
+    return True
+
+
+def reconcile_receipt(receipt: dict[str, Any]) -> None:
+    status = receipt.get("status")
+    if status not in {"sent", "delivered", "read", "failed"}:
+        return
+    with SessionLocal() as db:
+        query = db.query(WhatsAppOutbound)
+        callback = receipt.get("biz_opaque_callback_data")
+        if callback:
+            row = query.filter(WhatsAppOutbound.key == callback).one_or_none()
+        else:
+            row = query.filter(WhatsAppOutbound.provider_id == receipt.get("id")).one_or_none()
+        if row is None:
+            return
+        if receipt.get("id"):
+            row.provider_id = receipt["id"]
+        if status == "failed":
+            if row.state not in {"delivered", "read"}:
+                row.state = "failed"
+                row.error = "provider_delivery_failed"
+        elif row.state != "read" and not (row.state == "delivered" and status == "sent"):
+            row.state = status
+            row.error = None
+        db.commit()
+
+
+def deliver_reply(key: str) -> None:
+    now = dt.datetime.now(dt.timezone.utc)
+    with SessionLocal() as db:
+        row = db.get(WhatsAppOutbound, key)
+        if row is None:
+            return
+        earlier = (
+            db.query(WhatsAppOutbound.key)
+            .filter(
+                WhatsAppOutbound.inbound_key == row.inbound_key,
+                WhatsAppOutbound.payload["to"].as_string() == row.payload["to"],
+                WhatsAppOutbound.created_at < row.created_at,
+                WhatsAppOutbound.state.in_(["pending", "sending"]),
+            )
+            .first()
+        )
+        if earlier:
+            return
+        claimed = (
+            db.query(WhatsAppOutbound)
+            .filter(
+                WhatsAppOutbound.key == key,
+                WhatsAppOutbound.state == "pending",
+                WhatsAppOutbound.available_at <= now,
+            )
+            .update(
+                {
+                    WhatsAppOutbound.state: "sending",
+                    WhatsAppOutbound.attempts: WhatsAppOutbound.attempts + 1,
+                    WhatsAppOutbound.available_at: now + dt.timedelta(seconds=60),
+                },
+                synchronize_session=False,
+            )
+        )
+        if not claimed:
+            return
+        db.commit()
+        db.refresh(row)
+        payload = dict(row.payload)
+        payload["biz_opaque_callback_data"] = row.key
+        attempts = row.attempts
+
+    state = "uncertain"
+    error: str | None = "delivery_outcome_unknown"
+    provider_id: str | None = None
+    try:
+        from app.bot.whatsapp_client import WhatsAppClient
+
+        if WhatsAppClient._is_test_mode():
+            logger.info("WhatsApp outbox %s recorded in test mode; no provider call", key)
+            with SessionLocal() as db:
+                db.query(WhatsAppOutbound).filter(
+                    WhatsAppOutbound.key == key,
+                    WhatsAppOutbound.state == "sending",
+                ).update({WhatsAppOutbound.state: "test"}, synchronize_session=False)
+                db.commit()
+            return
+        if not settings.WHATSAPP_API_KEY or not settings.WHATSAPP_PHONE_NUMBER_ID:
+            raise DeliveryStorageError("WhatsApp delivery is not configured")
+        response = requests.post(
+            f"https://graph.facebook.com/v21.0/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages",
+            headers={"Authorization": f"Bearer {settings.WHATSAPP_API_KEY}", "Content-Type": "application/json"},
+            json=payload,
+            timeout=10,
+        )
+        if response.status_code == 429:
+            state, error = ("pending" if attempts < 5 else "failed"), "provider_rate_limited"
+        elif response.status_code >= 500:
+            # An ambiguous server failure must not blindly send the same message again.
+            state, error = "uncertain", "provider_outcome_unknown"
+        elif response.status_code >= 400:
+            state, error = "failed", f"provider_http_{response.status_code}"
+        else:
+            body = response.json()
+            messages = body.get("messages") or []
+            if messages and messages[0].get("id"):
+                provider_id = str(messages[0]["id"])
+                state, error = "sent", None
+    except requests.ConnectTimeout:
+        state, error = ("pending" if attempts < 5 else "failed"), "provider_connect_timeout"
+    except (requests.RequestException, ValueError):
+        logger.exception("WhatsApp delivery outcome uncertain for outbox %s", key)
+    except DeliveryStorageError:
+        logger.exception("WhatsApp outbox configuration failure for %s", key)
+        state, error = "failed", "provider_not_configured"
+
+    with SessionLocal() as db:
+        # A delivery receipt may have arrived while the HTTP request was in flight.
+        db.query(WhatsAppOutbound).filter(
+            WhatsAppOutbound.key == key,
+            WhatsAppOutbound.state == "sending",
+        ).update(
+            {
+                WhatsAppOutbound.state: state,
+                WhatsAppOutbound.error: error,
+                WhatsAppOutbound.provider_id: provider_id,
+                WhatsAppOutbound.available_at: now + dt.timedelta(seconds=min(300, 2**attempts)),
+            },
+            synchronize_session=False,
+        )
+        db.commit()
+    if error:
+        logger.warning("WhatsApp outbox %s: %s (%s)", key, state, error)
+
+
+def flush_replies(inbound_key: str | None = None, limit: int = 10) -> None:
+    with SessionLocal() as db:
+        now = dt.datetime.now(dt.timezone.utc)
+        # A crashed sender may already have reached Meta. Reconcile, never blindly resend.
+        db.query(WhatsAppOutbound).filter(
+            WhatsAppOutbound.state == "sending",
+            WhatsAppOutbound.available_at < now,
+        ).update(
+            {
+                WhatsAppOutbound.state: "uncertain",
+                WhatsAppOutbound.error: "sender_interrupted",
+            },
+            synchronize_session=False,
+        )
+        db.commit()
+        query = db.query(WhatsAppOutbound.key).filter(
+            WhatsAppOutbound.state == "pending",
+            WhatsAppOutbound.available_at <= now,
+        )
+        if inbound_key:
+            query = query.filter(WhatsAppOutbound.inbound_key == inbound_key)
+        keys = [row[0] for row in query.order_by(WhatsAppOutbound.created_at, WhatsAppOutbound.key).limit(limit)]
+    for key in keys:
+        deliver_reply(key)

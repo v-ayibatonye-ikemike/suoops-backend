@@ -45,6 +45,7 @@ else:
         referral_models,  # noqa: F401
         retention_models,  # noqa: F401
         tax_models,  # noqa: F401
+        whatsapp_models,  # noqa: F401
     )
 
     FiscalInvoice = "FiscalInvoice"
@@ -155,10 +156,12 @@ class Invoice(Base):
         Index("ix_invoice_issuer_wa_pending", "issuer_id", "whatsapp_delivery_pending"),
         Index("ix_invoice_customer_status", "customer_id", "status"),
         Index("ix_invoice_payment_review_queue", "payment_review_status", "paid_at", "id"),
+        UniqueConstraint("issuer_id", "source_message_key", name="uq_invoice_issuer_source_message"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     invoice_id: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+    source_message_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     issuer_id: Mapped[int] = mapped_column(ForeignKey("user.id"))  # type: ignore
     customer_id: Mapped[int] = mapped_column(ForeignKey("customer.id"), index=True)  # type: ignore
     amount: Mapped[Decimal] = mapped_column(Numeric(scale=2))

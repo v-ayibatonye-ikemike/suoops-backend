@@ -32,10 +32,6 @@ def _is_valid_phone(phone: str | None) -> bool:
 @celery_app.task(
     bind=True,
     name="whatsapp.process_inbound",
-    autoretry_for=(Exception,),
-    retry_backoff=True,
-    retry_jitter=True,
-    retry_kwargs={"max_retries": 5},
     soft_time_limit=120,
     time_limit=150,
 )
@@ -44,19 +40,19 @@ def process_whatsapp_inbound(self: Task, payload: dict[str, Any]) -> None:
 
     Heavy NLP / adapter imports are done lazily to keep baseline worker RSS low.
     """
-    from app.bot.nlp_service import NLPService
-    from app.bot.whatsapp_adapter import WhatsAppHandler
-    from app.core.whatsapp import get_whatsapp_client
+    from app.bot.message_processing import accept_payload, process_message
 
-    with session_scope() as db:
-        handler = WhatsAppHandler(
-            client=get_whatsapp_client(),
-            nlp=NLPService(),
-            db=db,
-        )
-        asyncio.run(handler.handle_incoming(payload))
-
+    keys = [payload["inbound_key"]] if "inbound_key" in payload else accept_payload(payload)
+    for key in keys:
+        process_message(key)
     gc.collect()
+
+
+@celery_app.task(name="whatsapp.recover_messages", soft_time_limit=120, time_limit=150)
+def recover_whatsapp_messages() -> None:
+    from app.bot.message_processing import recover_messages
+
+    recover_messages()
 
 
 @celery_app.task(
@@ -1638,7 +1634,12 @@ def _send_daily_cash_image(db, client, user, window_check) -> None:
 
 
 def _format_daily_summary(
-    revenue: Any, expenses: Any, outstanding: Any, overdue_count: int, *, currency: str = "NGN",
+    revenue: Any,
+    expenses: Any,
+    outstanding: Any,
+    overdue_count: int,
+    *,
+    currency: str = "NGN",
 ) -> str:
     """Format the daily WhatsApp summary message."""
     from app.utils.currency_fmt import fmt_money
