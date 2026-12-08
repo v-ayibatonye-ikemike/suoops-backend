@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
+import subprocess
+import sys
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -22,6 +26,41 @@ from app.services.invoice_service import InvoiceService
 from app.utils.feature_gate import platform_fee_kobo
 
 REAL_SEND_TEXT = WhatsAppClient.send_text
+
+
+def test_cold_worker_resolves_every_model_foreign_key_without_loading_api():
+    code = """
+import sys
+import app.workers.tasks
+from app.db.base_class import Base
+from sqlalchemy.orm import configure_mappers
+
+assert "app.api.main" not in sys.modules
+configure_mappers()
+reviewer = Base.metadata.tables["invoice"].c.payment_reviewed_by_admin_id
+assert next(iter(reviewer.foreign_keys)).column.table.name == "admin_users"
+for table in Base.metadata.tables.values():
+    for foreign_key in table.foreign_keys:
+        assert foreign_key.column is not None
+print("worker-models-ready")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).parents[1],
+        env={
+            **os.environ,
+            "ENV": "test",
+            "REDIS_URL": "",
+            "DATABASE_URL": "sqlite:///:memory:",
+            "AWS_EC2_METADATA_DISABLED": "true",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "worker-models-ready" in result.stdout
 
 
 def incoming(message_id="wamid.invoice-1", text="Invoice Joy 6000 shirts"):
@@ -350,6 +389,137 @@ async def test_clarification_is_persisted_then_creates_exact_total(
     assert invoice.amount == Decimal(expected)
     assert invoice.lines[0].quantity == 4
     assert invoice.lines[0].unit_price * 4 == invoice.amount
+
+
+@pytest.mark.parametrize("reply", ["clarify_total", "clarify_each"])
+async def test_clarification_button_through_durable_handler(merchant, db_session, monkeypatch, reply):
+    from app.bot.draft_store import load_draft
+    from app.models.support_models import SupportTicket
+
+    monkeypatch.setattr(WhatsAppClient, "send_text", REAL_SEND_TEXT)
+    monkeypatch.setattr(WhatsAppClient, "mark_read", Mock())
+    client = WhatsAppClient("test-key")
+    initial = incoming("durable-draft", "Invoice Joy 08012345678, 6000 shirts4")
+    key = processing.accept_payload(initial)[0]
+    with delivery.message_context(key):
+        await WhatsAppHandler(client, NLPService(), db_session).handle_incoming(initial)
+    assert load_draft("clarification", merchant.phone) is not None
+    assert db_session.query(Invoice).count() == 0
+    before = db_session.get(User, merchant.id).wallet_balance_kobo
+    prompt = db_session.query(WhatsAppOutbound).one().payload["interactive"]
+    button_id = next(
+        button["reply"]["id"]
+        for button in prompt["action"]["buttons"]
+        if button["reply"]["id"].endswith("_" + reply.removeprefix("clarify_"))
+    )
+
+    response = {
+        "from": merchant.phone,
+        "message_id": "durable-draft-choice",
+        "type": "interactive",
+        "button_id": button_id,
+        "button_title": "6000 total" if reply == "clarify_total" else "6000 each",
+    }
+    key = processing.accept_payload(response)[0]
+    with delivery.message_context(key):
+        await WhatsAppHandler(client, NLPService(), db_session).handle_incoming(response)
+    assert db_session.query(SupportTicket).count() == 0
+    invoice = db_session.query(Invoice).one()
+    expected = Decimal("6000" if reply == "clarify_total" else "24000")
+    assert invoice.amount == expected
+    assert invoice.lines[0].quantity == 4
+    assert invoice.lines[0].unit_price * 4 == expected
+    assert db_session.get(User, merchant.id).wallet_balance_kobo == before - platform_fee_kobo(
+        expected, channel="manual"
+    )
+    assert load_draft("clarification", merchant.phone) is None
+
+
+async def test_old_clarification_button_cannot_confirm_new_draft(merchant, db_session, service, monkeypatch):
+    client = Mock(spec=WhatsAppClient)
+    processor = InvoiceIntentProcessor(db_session, client)
+    monkeypatch.setattr("app.bot.invoice_intent_processor.build_invoice_service", lambda *args, **kwargs: service)
+    monkeypatch.setattr(processor, "_notify_customer", Mock(return_value=False))
+    for customer, amount in [("Joy", 6000), ("Ada", 8000)]:
+        parsed = NLPService().parse_text(f"Invoice {customer}, {amount} shirts4")
+        with delivery.message_context(f"draft-{customer}"):
+            await processor.handle(merchant.phone, parsed, {})
+        if customer == "Joy":
+            stale_button = client.send_interactive_buttons.call_args.args[2][0]["id"]
+    before = db_session.get(User, merchant.id).wallet_balance_kobo
+    with delivery.message_context("stale-choice"):
+        assert await processor.handle_clarification(merchant.phone, stale_button)
+    assert db_session.query(Invoice).count() == 0
+    assert db_session.get(User, merchant.id).wallet_balance_kobo == before
+
+
+async def test_editing_ambiguous_line_preserves_clear_items_and_due_date(merchant, db_session, service, monkeypatch):
+    from app.bot.draft_store import load_draft
+
+    client = Mock(spec=WhatsAppClient)
+    processor = InvoiceIntentProcessor(db_session, client)
+    monkeypatch.setattr("app.bot.invoice_intent_processor.build_invoice_service", lambda *args, **kwargs: service)
+    monkeypatch.setattr(processor, "_notify_customer", Mock(return_value=False))
+    parsed = NLPService().parse_text("Invoice Joy, 6000 shirts4, 2 caps at 1000 each")
+    parsed.entities["due_date"] = "2050-01-03T00:00:00+00:00"
+    await processor.handle(merchant.phone, parsed, {})
+    assert await processor.handle_clarification(merchant.phone, "edit")
+    saved = load_draft("clarification", merchant.phone)["data"]
+    assert len(saved["lines"]) == 2
+    assert saved["due_date"].startswith("2050-01-03")
+    assert await processor.handle_clarification(merchant.phone, "4 shirts at 2000 each")
+    invoice = db_session.query(Invoice).one()
+    assert invoice.amount == Decimal("10000")
+    assert len(invoice.lines) == 2
+    assert invoice.lines[1].quantity == 2
+    assert invoice.lines[1].unit_price == Decimal("1000")
+    assert invoice.due_date.date().isoformat() == "2050-01-03"
+
+
+async def test_retry_after_saved_invoice_does_not_create_or_charge_again(merchant, db_session, service, monkeypatch):
+    client = Mock(spec=WhatsAppClient)
+    processor = InvoiceIntentProcessor(db_session, client)
+    monkeypatch.setattr("app.bot.invoice_intent_processor.build_invoice_service", lambda *args, **kwargs: service)
+    monkeypatch.setattr(processor, "_notify_customer", Mock(return_value=False))
+    receipt = Mock(side_effect=RuntimeError("receipt formatting failed"))
+    monkeypatch.setattr(processor, "_notify_business", receipt)
+    before = db_session.get(User, merchant.id).wallet_balance_kobo
+    with delivery.message_context("draft-original"):
+        await processor.handle(merchant.phone, NLPService().parse_text("Invoice Joy, 6000 shirts4"), {})
+    with delivery.message_context("first-confirmation"):
+        with pytest.raises(RuntimeError, match="receipt formatting failed"):
+            await processor.handle_clarification(merchant.phone, "total")
+    assert db_session.query(Invoice).count() == 1
+    receipt.side_effect = None
+    with delivery.message_context("new-confirmation-message"):
+        assert await processor.handle_clarification(merchant.phone, "total")
+    assert db_session.query(Invoice).count() == 1
+    assert db_session.get(User, merchant.id).wallet_balance_kobo == before - platform_fee_kobo(6000, channel="manual")
+
+
+async def test_new_reply_after_partial_notification_keeps_one_customer_outbox_entry(
+    merchant, db_session, service, monkeypatch
+):
+    monkeypatch.setattr(WhatsAppClient, "send_text", REAL_SEND_TEXT)
+    processor = InvoiceIntentProcessor(db_session, WhatsAppClient("test-key"))
+    monkeypatch.setattr("app.bot.invoice_intent_processor.build_invoice_service", lambda *args, **kwargs: service)
+    original_receipt = processor._notify_business
+    monkeypatch.setattr(processor, "_notify_business", Mock(side_effect=RuntimeError("receipt failed")))
+    with delivery.message_context("original-invoice"):
+        await processor.handle(merchant.phone, NLPService().parse_text("Invoice Joy 08012345678, 6000 shirts4"), {})
+    with delivery.message_context("first-button-reply") as first:
+        with pytest.raises(RuntimeError, match="receipt failed"):
+            await processor.handle_clarification(merchant.phone, "total")
+    assert "original-invoice" in first.reply_keys
+    queued = db_session.query(WhatsAppOutbound).filter(WhatsAppOutbound.purpose == "invoice.customer").all()
+    assert len(queued) == 1
+    monkeypatch.setattr(processor, "_notify_business", original_receipt)
+    with delivery.message_context("later-retry") as retry:
+        assert await processor.handle_clarification(merchant.phone, "total")
+    assert "original-invoice" in retry.reply_keys
+    assert db_session.query(Invoice).count() == 1
+    assert db_session.query(WhatsAppOutbound).filter(WhatsAppOutbound.purpose == "invoice.customer").count() == 1
+    assert all(row.inbound_key == "original-invoice" for row in queued)
 
 
 async def test_voice_transcript_uses_shared_text_router(merchant, db_session, monkeypatch):

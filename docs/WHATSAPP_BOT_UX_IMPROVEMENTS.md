@@ -19,6 +19,11 @@ failures must not be described as mistakes in the customer's message.
   lines. Conflicting or indivisible monetary values require correction, not guessing.
 - Guided drafts and carts keep unrelated fields when editing. `continue` resumes
   the next step; `cancel draft` removes drafts, not previously created invoices.
+- Clarification and guided-review buttons are scoped to the displayed draft and
+  question. Old buttons cannot confirm a newer draft or changed total; the bot
+  shows the current choices instead. Plain-text answers still work.
+- Editing an ambiguous item keeps clear items, customer details and the due date.
+  Draft dates remain serializable until actual invoice creation.
 - Creation produces one merchant summary with a view/share link. Creation,
   notification queuing, provider acceptance, delivery, and failure are distinct.
   Send `delivery` to check the latest WhatsApp-created invoice's customer notification.
@@ -35,10 +40,14 @@ failures must not be described as mistakes in the customer's message.
   leases. Unexpected bugs are not automatically replayed five times.
 - A merchant-scoped source-message key makes invoice creation idempotent beyond the
   old content-matching window. The invoice and wallet charge commit together.
-  Distinct message IDs intentionally represent distinct sales, even with identical text.
+  Distinct invoice requests represent distinct sales, even with identical text.
+  Replies and retries within one draft keep a stable operation identity, including
+  retries after invoice creation but before the merchant receipt is completed.
 - Bot replies use a durable outbox and stable operation/purpose keys across retries.
   Outgoing text, templates, documents, images, buttons, and lists are covered.
   OTP APIs that require an immediate provider message ID retain their direct API.
+  Invoice notifications retain the draft's operation identity across later replies,
+  so retrying the conversation does not queue the same customer notification again.
 - Explicit rate-limit rejection and connection-establishment timeouts can retry.
   A read timeout, lost response, interrupted sender, or ambiguous server response
   becomes `uncertain`: do not blindly resend it. Status callbacks reconcile the
@@ -60,6 +69,10 @@ Focused suites cover the reported input, quantity/price arithmetic, input replay
 concurrent claims, expired leases, atomic wallet effects, distinct identical sales,
 delivery uncertainty, receipt reconciliation, account ownership, persistent drafts,
 and correction behavior. Run them with the repository's existing pytest runner.
+
+Cold-worker checks run in a separate Python process without loading the API.
+This catches missing model registrations, including the invoice reviewer's
+`admin_users` foreign key that caused BOT-22 despite API-preloaded tests passing.
 
 ---
 

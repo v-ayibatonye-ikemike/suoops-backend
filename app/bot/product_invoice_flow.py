@@ -15,8 +15,11 @@ Drafts are shared through Redis with a 15-minute TTL. No DB writes until invoice
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
+import secrets
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -64,6 +67,7 @@ class CartSession:
     product_ids: list[int] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     last_message_key: str | None = None
+    operation_key: str = field(default_factory=lambda: secrets.token_hex(32))
 
     @property
     def is_expired(self) -> bool:
@@ -112,7 +116,12 @@ def get_cart(phone: str) -> CartSession | None:
     if raw is None:
         return None
     try:
-        session = _cart_adapter.validate_json(raw)
+        data = json.loads(raw)
+        if "operation_key" not in data:
+            data["operation_key"] = hashlib.sha256(
+                f"legacy:cart:{phone.lstrip('+')}:{data['user_id']}:{data['created_at']}".encode()
+            ).hexdigest()
+        session = _cart_adapter.validate_python(data)
     except Exception as exc:
         raise DraftStorageError("Cart is invalid. Please cancel it and start again.") from exc
     if session.is_expired:
@@ -613,6 +622,7 @@ class ProductInvoiceFlow:
             )
 
         invoice_data = {
+            "source_message_key": session.operation_key,
             "customer_name": customer_name,
             "customer_phone": customer_phone,
             "customer_email": customer_email,

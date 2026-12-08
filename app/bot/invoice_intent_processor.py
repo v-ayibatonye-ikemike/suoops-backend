@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import logging
 import re
+import secrets
 import time
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -10,8 +12,8 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.bot.draft_store import delete_draft, load_draft, save_draft
-from app.bot.message_delivery import current_message_key, customer_delivery_status, reply_purpose
+from app.bot.draft_store import delete_draft, encode_draft, load_draft, save_draft
+from app.bot.message_delivery import current_message_key, customer_delivery_status, reply_purpose, set_invoice_key
 from app.bot.whatsapp_client import WhatsAppClient
 from app.core.config import settings
 from app.core.exceptions import InvoiceBalanceExhaustedError, MissingBankDetailsError
@@ -116,10 +118,27 @@ class InvoiceIntentProcessor:
                 return desc
         return None
 
+    @staticmethod
+    def _clarification_token(data: dict[str, Any]) -> str:
+        identity = {
+            "operation": data.get("source_message_key"),
+            "question": data["clarification"],
+            "editing": data.get("_editing_line", False),
+        }
+        return hashlib.sha256(encode_draft(identity).encode()).hexdigest()[:16]
+
     def send_clarification(self, sender: str, data: dict[str, Any]) -> None:
         question = data["clarification"]
         if question["kind"] == "multiple_items":
             question = question["items"][0]
+        if data.get("_editing_line"):
+            self.client.send_text(
+                sender,
+                f"Send the corrected *{question['description']}* item, for example "
+                "*4 shirts at 6000 each* or *4 shirts total 6000*.\n"
+                "Your customer, other items and due date are kept. Nothing changed or charged yet.",
+            )
+            return
         currency = data.get("currency", "NGN")
         if question["kind"] == "quantity_price":
             amount = fmt_money_full(Decimal(str(question["stated_amount"])), currency, convert=False)
@@ -147,6 +166,9 @@ class InvoiceIntentProcessor:
                 "Nothing created or charged yet."
             )
             buttons = [{"id": "clarify_edit", "title": "Edit item"}]
+        token = self._clarification_token(data)
+        for button in buttons:
+            button["id"] = f"clarify_{token}_{button['id'].removeprefix('clarify_')}"
         if not self.client.send_interactive_buttons(sender, body, buttons):
             self.client.send_text(sender, body + "\nReply *total*, *each*, or *edit*. Type *cancel draft* to stop.")
 
@@ -159,11 +181,42 @@ class InvoiceIntentProcessor:
             return True
         data = draft["data"]
         choice = text.strip().lower().removeprefix("clarify_")
+        if text.strip().lower().startswith("clarify_"):
+            token, _, action = choice.partition("_")
+            if token != self._clarification_token(data) or action not in {"total", "each", "edit", "confirm"}:
+                self.client.send_text(
+                    sender, "That button belongs to an older question. Please use the latest choices."
+                )
+                self.send_clarification(sender, data)
+                return True
+            choice = action
+        operation_key = data.get("source_message_key")
+        if operation_key:
+            existing = (
+                self.db.query(models.Invoice)
+                .filter(
+                    models.Invoice.issuer_id == draft["user_id"],
+                    models.Invoice.source_message_key == operation_key,
+                )
+                .one_or_none()
+            )
+            if existing is not None:
+                self.resume_created_invoice(sender, existing)
+                delete_draft("clarification", sender)
+                return True
         if choice in {"cancel", "cancel draft"}:
             delete_draft("clarification", sender)
             self.client.send_text(sender, "Draft cancelled. No invoice created or fee charged.")
             return True
         if choice in {"edit", "edit item"}:
+            question = data["clarification"]
+            if question["kind"] == "multiple_items":
+                question = question["items"][0]
+            if question["kind"] == "quantity_price":
+                data["_editing_line"] = True
+                save_draft("clarification", sender, {"user_id": draft["user_id"], "data": data}, _PRICE_TTL)
+                self.send_clarification(sender, data)
+                return True
             from app.bot.onboarding_flow import start_guided_invoice
 
             start_guided_invoice(
@@ -173,6 +226,8 @@ class InvoiceIntentProcessor:
                 customer_name=data.get("customer_name"),
                 customer_phone=data.get("customer_phone"),
                 description=self._best_description(data),
+                lines=data.get("lines"),
+                due_date=data.get("due_date"),
                 db=self.db,
                 currency=data.get("currency", "NGN"),
             )
@@ -197,11 +252,28 @@ class InvoiceIntentProcessor:
         if question["kind"] == "multiple_items":
             remaining_questions = question["items"][1:]
             question = question["items"][0]
-        if question["kind"] == "quantity_price" and choice in {"total", "each"}:
+        edited_line = None
+        if data.get("_editing_line"):
+            from app.bot.nlp_service import NLPService
+
+            edited = NLPService().parse_text(f"Invoice Draft, {text}", caller_currency=data.get("currency", "NGN"))
+            edited_lines = edited.entities.get("lines") or []
+            if (
+                edited.intent != "create_invoice"
+                or edited.entities.get("clarification")
+                or len(edited_lines) != 1
+                or edited_lines[0].get("unit_price") is None
+                or edited.entities.get("amount", 0) <= 0
+            ):
+                self.send_clarification(sender, data)
+                return True
+            edited_line = edited_lines[0]
+            data.pop("_editing_line")
+        if question["kind"] == "quantity_price" and (choice in {"total", "each"} or edited_line is not None):
             quantity = int(question["quantity"])
             amount = Decimal(str(question["stated_amount"]))
             unit_price = amount if choice == "each" else amount / quantity
-            if unit_price != unit_price.quantize(Decimal("0.01")):
+            if edited_line is None and unit_price != unit_price.quantize(Decimal("0.01")):
                 self.client.send_text(
                     sender,
                     "That total cannot be split evenly to two decimal places. "
@@ -210,7 +282,7 @@ class InvoiceIntentProcessor:
                 return True
             lines = list(data["lines"])
             index = question.get("line_index", 0)
-            lines[index] = {
+            lines[index] = edited_line or {
                 **lines[index],
                 "description": question["description"],
                 "quantity": quantity,
@@ -245,6 +317,7 @@ class InvoiceIntentProcessor:
 
     def resume_created_invoice(self, sender: str, invoice: models.Invoice) -> None:
         """Recover notification work without replaying a financial operation."""
+        set_invoice_key(invoice.source_message_key)
         data = {"customer_phone": invoice.customer.phone if invoice.customer else None}
         service = build_invoice_service(self.db, user_id=invoice.issuer_id)
         with reply_purpose("invoice.customer"):
@@ -319,7 +392,10 @@ class InvoiceIntentProcessor:
         data: dict[str, Any],
         payload: dict[str, Any],
     ) -> models.Invoice | None:
-        source_key = current_message_key()
+        source_key = data.get("source_message_key") or current_message_key()
+        if source_key is None and data.get("clarification"):
+            source_key = secrets.token_hex(32)
+        set_invoice_key(source_key)
         data = dict(data)
         if source_key:
             existing = (
@@ -335,9 +411,6 @@ class InvoiceIntentProcessor:
                 return existing
         if data.get("amount") is not None:
             data["amount"] = Decimal(str(data["amount"]))
-        if isinstance(data.get("due_date"), str):
-            due_date = dt.datetime.fromisoformat(data["due_date"])
-            data["due_date"] = due_date.replace(tzinfo=due_date.tzinfo or dt.timezone.utc)
         if source_key:
             data["source_message_key"] = source_key
         if data.get("clarification"):
@@ -476,6 +549,9 @@ class InvoiceIntentProcessor:
         if not self._enforce_quota(invoice_service, issuer_id, sender):
             return None
         try:
+            if isinstance(data.get("due_date"), str):
+                due_date = dt.datetime.fromisoformat(data["due_date"])
+                data["due_date"] = due_date.replace(tzinfo=due_date.tzinfo or dt.timezone.utc)
             data["channel"] = "whatsapp"
             invoice = invoice_service.create_invoice(issuer_id=issuer_id, data=data)
         except InvoiceBalanceExhaustedError as exc:

@@ -206,12 +206,14 @@ def process_message(key: str) -> None:
     if claimed is None:
         return
     payload, token = claimed
+    reply_keys = {key}
     try:
         from app.bot.nlp_service import NLPService
         from app.bot.whatsapp_adapter import WhatsAppHandler
         from app.core.whatsapp import get_whatsapp_client
 
         with message_context(key) as context:
+            context.reply_keys = reply_keys
             for entry in payload.get("entry", []):
                 for change in entry.get("changes", []):
                     for receipt in change.get("value", {}).get("statuses", []):
@@ -227,7 +229,8 @@ def process_message(key: str) -> None:
         # Unexpected bugs are terminal, not an instruction to resend a user-facing error five times.
         logger.exception("WhatsApp message %s failed; automatic replay stopped", key)
         finish_message(key, token, error="processing_failed")
-    flush_replies(key)
+    for reply_key in sorted(reply_keys):
+        flush_replies(reply_key)
     dispatch_pending(sender_key=key)
 
 

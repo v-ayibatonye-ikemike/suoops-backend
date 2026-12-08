@@ -28,6 +28,8 @@ class MessageContext:
     key: str
     counts: dict[tuple[str, str], int] = field(default_factory=dict)
     failed: bool = False
+    invoice_key: str | None = None
+    reply_keys: set[str] = field(default_factory=set)
 
 
 _context: ContextVar[MessageContext | None] = ContextVar("whatsapp_message_context", default=None)
@@ -37,6 +39,19 @@ _purpose: ContextVar[str] = ContextVar("whatsapp_reply_purpose", default="reply"
 def current_message_key() -> str | None:
     context = _context.get()
     return context.key if context else None
+
+
+def current_invoice_key() -> str | None:
+    context = _context.get()
+    return (context.invoice_key or context.key) if context else None
+
+
+def set_invoice_key(key: str | None) -> None:
+    if key is not None and (not isinstance(key, str) or not key or len(key) > 64):
+        raise ValueError("Invalid invoice operation key")
+    context = _context.get()
+    if context is not None:
+        context.invoice_key = key
 
 
 def customer_delivery_status(inbound_key: str) -> str:
@@ -93,15 +108,16 @@ def queue_reply(payload: dict[str, Any]) -> bool:
         return False
     recipient = str(payload["to"])
     purpose = _purpose.get()
+    inbound_key = context.invoice_key if purpose.startswith("invoice.") and context.invoice_key else context.key
     slot = (purpose, recipient)
     ordinal = context.counts.get(slot, 0)
-    key = hashlib.sha256(f"{context.key}:{purpose}:{recipient}:{ordinal}".encode()).hexdigest()
+    key = hashlib.sha256(f"{inbound_key}:{purpose}:{recipient}:{ordinal}".encode()).hexdigest()
     with SessionLocal() as db:
         if db.get(WhatsAppOutbound, key) is None:
             db.add(
                 WhatsAppOutbound(
                     key=key,
-                    inbound_key=context.key,
+                    inbound_key=inbound_key,
                     purpose=purpose,
                     payload=payload,
                     created_at=dt.datetime.now(dt.timezone.utc),
@@ -114,6 +130,7 @@ def queue_reply(payload: dict[str, Any]) -> bool:
                 if db.get(WhatsAppOutbound, key) is None:
                     raise
     context.counts[slot] = ordinal + 1
+    context.reply_keys.add(inbound_key)
     return True
 
 

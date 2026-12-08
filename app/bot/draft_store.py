@@ -8,6 +8,7 @@ as strings so money is never silently rounded by JSON serialization.
 from __future__ import annotations
 
 import json
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -28,6 +29,8 @@ def _key(kind: str, phone: str) -> str:
 def _json_default(value: Any) -> str:
     if isinstance(value, Decimal) and value.is_finite():
         return str(value)
+    if isinstance(value, (date, datetime)):
+        return value.isoformat()
     raise TypeError("Draft contains an unsupported value")
 
 

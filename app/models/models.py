@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 else:
     # Import at runtime for SQLAlchemy relationship resolution
     from app.models import (
+        admin_models,  # noqa: F401
         inventory_models,  # noqa: F401
         oauth_models,  # noqa: F401
         payment_models,  # noqa: F401
