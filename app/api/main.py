@@ -21,6 +21,7 @@ from app.api.routes_expense import router as expense_router
 from app.api.routes_health import router as health_router
 from app.api.routes_inventory import router as inventory_router
 from app.api.routes_invoice import router as invoice_router
+from app.api.routes_invoice_interpretation import router as invoice_interpretation_router
 from app.api.routes_invoice_public import router as invoice_public_router
 from app.api.routes_metrics import router as metrics_router
 from app.api.routes_oauth import router as oauth_router
@@ -235,6 +236,7 @@ def create_app() -> FastAPI:
     app.include_router(oauth_router, tags=["oauth"])
     app.include_router(webhook_router, prefix="/webhooks", tags=["webhooks"])
     app.include_router(invoice_public_router, prefix="/public/invoices", tags=["invoices-public"])
+    app.include_router(invoice_interpretation_router, prefix="/invoices", tags=["invoices"])
     app.include_router(invoice_router, prefix="/invoices", tags=["invoices"])
     app.include_router(expense_router, tags=["expenses"])
     app.include_router(ocr_router, tags=["ocr"])
