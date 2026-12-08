@@ -1,5 +1,37 @@
 # 📬 How Customers Receive Invoices & Receipts
 
+## Current delivery contract (December 2026)
+
+- Creating a revenue invoice with a valid WhatsApp number requests automatic
+  customer notification from both the dashboard and the WhatsApp bot. Nigerian
+  local numbers are normalized; invalid numbers are rejected before charging.
+- Dashboard creation commits its WhatsApp dispatch intent in the same database
+  transaction as the invoice and wallet debit. Outbox recovery resumes interrupted
+  preparation without recreating or recharging the invoice. Retrying an existing
+  dispatch cannot send the same customer message twice.
+- Approved document-header templates are preferred for all customers, including
+  returning customers: an old opt-in does not prove that Meta's 24-hour freeform
+  messaging window is still open. If only a basic approved invitation is available,
+  the customer must reply before the PDF can be sent. This is disclosed separately
+  from the invitation's delivery receipt.
+- PDF preparation can be retried for up to ten minutes before falling back to an
+  approved invitation. Provider acceptance is not customer delivery; ambiguous
+  provider failures are not blindly retried.
+- `GET /invoices/{invoice_id}/whatsapp-delivery` is authenticated and scoped to the
+  business/team data owner. It returns `status`, `pdf_awaiting_reply`, and
+  `confirmed_at` (when the system observed a verified delivered/read receipt).
+  Statuses are `not_requested`, `not_confirmed`, `queued`, `sending`, `sent`,
+  `delivered`, `read`, `failed`, `uncertain`, and `test`.
+- The dashboard displays delivery independently of invoice payment, refreshes
+  receipts automatically for a bounded period, and offers status-only refresh and
+  support. A delivery/read receipt never marks an invoice paid.
+- Historical untracked sends remain unconfirmed; they are not automatically
+  resent. Test-mode messages are explicitly labeled and never count as real sends.
+
+The examples below illustrate messages and journeys, not delivery-time or
+success-rate guarantees. Actual content depends on approved templates and payment
+settings.
+
 ## Complete Customer Journey from Invoice to Receipt
 
 ---
@@ -9,8 +41,9 @@
 ### **Channel 1: WhatsApp Direct Message** 💬 (Primary)
 
 **When**: Business creates invoice with customer's phone number  
-**Delivery Time**: Instant (within 5 seconds)  
-**Success Rate**: 95%+ in Nigeria  
+**Delivery Time**: Queued automatically; provider and recipient availability determine delivery.
+
+**Confirmation**: Only verified Meta delivery/read receipts confirm arrival.
 
 **What Customer Receives**:
 ```
@@ -34,15 +67,17 @@
 [📄 Invoice_INV-123456.pdf] ← PDF attached
 ```
 
-**Code Implementation**: `app/bot/whatsapp_adapter.py` lines 289-318
+**Code Implementation**: `app/services/invoice_whatsapp.py`, `app/bot/message_delivery.py`,
+and `app/services/notification/channels/whatsapp.py`
 
 ---
 
 ### **Channel 2: Email with PDF Attachment** 📧 (Professional)
 
 **When**: Business creates invoice with customer's email  
-**Delivery Time**: Within 30 seconds  
-**Provider**: Amazon SES (unlimited) or Gmail (500/day)  
+**Delivery Time**: Provider dependent; request acceptance is not inbox confirmation.
+
+**Provider**: Configured SMTP transport or Brevo API.
 
 **What Customer Receives**:
 ```
@@ -85,7 +120,7 @@ Attachment: Invoice_INV-123456.pdf (125 KB)
 ```
 
 **Code Implementation**: `app/services/notification_service.py`  
-**Current Status**: ✅ Implemented, requires email verification (SES sandbox)
+**Current Status**: Implemented; requires valid configured sender credentials.
 
 ---
 
