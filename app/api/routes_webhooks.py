@@ -4,10 +4,11 @@ import json
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.rate_limit import RATE_LIMITS, limiter
 from app.core.config import settings
@@ -41,7 +42,7 @@ def verify_whatsapp_webhook(
 
 @router.post("/whatsapp")
 @limiter.limit(RATE_LIMITS["webhook_whatsapp_inbound"])
-async def whatsapp_webhook(request: Request):
+async def whatsapp_webhook(request: Request, background_tasks: BackgroundTasks):
     """Handle incoming WhatsApp messages.
 
     Messages are enqueued for async processing via Celery worker.
@@ -84,7 +85,14 @@ async def whatsapp_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
 
     # enqueue for async processing via Celery worker
-    whatsapp_queue.enqueue_message(payload)
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid WhatsApp payload")
+    try:
+        keys = await run_in_threadpool(whatsapp_queue.enqueue_message, payload)
+    except ValueError as exc:
+        logger.warning("Rejected malformed WhatsApp event: %s", exc)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    background_tasks.add_task(whatsapp_queue.dispatch_messages, keys)
     return {"ok": True, "queued": True}
 
 
@@ -691,9 +699,8 @@ def _handle_paystack_invoice_payment(payload: dict, db: Session, signature: str 
         return {"status": "error", "message": "amount or currency mismatch"}
 
     # Confirmed genuine — record dedup (only now) then finalize.
-    if (
-        _record_webhook(db, "paystack:invoice_payment", reference, signature)
-        and _invoice_payment_completed(db, invoice_id, transaction)
+    if _record_webhook(db, "paystack:invoice_payment", reference, signature) and _invoice_payment_completed(
+        db, invoice_id, transaction
     ):
         logger.info("Paystack invoice payment webhook duplicate for %s", reference)
         return {"status": "duplicate", "reference": reference}
@@ -960,7 +967,8 @@ def _apply_shipbubble_update(
     escrow = (
         db.query(models.StorefrontOrderEscrow)
         .filter(models.StorefrontOrderEscrow.shipbubble_order_id == order_id)
-        .populate_existing().with_for_update()
+        .populate_existing()
+        .with_for_update()
         .first()
     )
     if not escrow:
@@ -981,7 +989,12 @@ def _apply_shipbubble_update(
     # buyer and seller can see live progress, and nudge the buyer on key moves.
     code = _sb.normalize_status(order_status)
     progress = {
-        "booked": 0, "pickup_enroute": 1, "picked_up": 2, "in_transit": 3, "out_for_delivery": 4, "delivered": 5,
+        "booked": 0,
+        "pickup_enroute": 1,
+        "picked_up": 2,
+        "in_transit": 3,
+        "out_for_delivery": 4,
+        "delivered": 5,
     }
     if escrow.delivery_status in {"returned", "cancelled"} and code != escrow.delivery_status:
         return

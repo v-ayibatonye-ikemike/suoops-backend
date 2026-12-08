@@ -8,17 +8,23 @@ first invoice step by step:
   Step 3: Ask customer phone (optional)
   Step 4: Create the invoice
 
-Uses the same ephemeral in-memory state pattern as PendingPriceSession
-and CartSession. Sessions expire after 30 minutes of inactivity.
+Redis is authoritative across workers. Sessions expire after 30 minutes
+of inactivity; storage failures are explicit and never revive cached drafts.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
+
+from app.bot.draft_store import DraftStorageError, encode_draft
+from app.bot.message_delivery import current_message_key
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +43,7 @@ class OnboardingSession:
     description: str = ""
     customer_phone: str = ""
     currency: str = "NGN"
+    due_date: str | None = None
     # Multi-line items captured at the amount step (e.g. "5000 shoe, 4000 belt").
     # When non-empty, this is the source of truth for the invoice contents;
     # ``amount``/``description`` mirror the totals/first item for backwards
@@ -44,6 +51,7 @@ class OnboardingSession:
     lines: list = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    last_message_key: str | None = None
 
     @property
     def is_expired(self) -> bool:
@@ -53,9 +61,7 @@ class OnboardingSession:
         self.updated_at = time.time()
 
 
-# In-memory fallback (used only if Redis is unavailable). Onboarding
-# state MUST be visible across gunicorn workers, so the canonical store
-# is Redis; this dict is a best-effort fallback for local dev.
+# Compatibility/inspection seam only. Never read as a fallback.
 _sessions: dict[str, OnboardingSession] = {}
 
 
@@ -64,34 +70,34 @@ def _redis_key(phone: str) -> str:
 
 
 def _redis():
-    """Return a Redis client, or None if unavailable."""
-    try:
-        from app.db.redis_client import get_redis_client
+    """Return the shared Redis client."""
+    from app.db.redis_client import get_redis_client
 
-        return get_redis_client()
-    except Exception:
-        return None
+    return get_redis_client()
 
 
 def _save_session(phone: str, session: OnboardingSession) -> None:
     """Persist session to Redis (with TTL); also keep in-memory copy."""
-    _sessions[phone] = session
-    r = _redis()
-    if r is None:
-        return
     try:
-        r.setex(_redis_key(phone), _ONBOARDING_TTL, json.dumps(asdict(session)))
-    except Exception:
-        logger.exception("Failed to persist onboarding session for %s", phone)
+        session.last_message_key = current_message_key() or session.last_message_key
+        if not _redis().setex(_redis_key(phone), _ONBOARDING_TTL, encode_draft(asdict(session))):
+            raise RuntimeError("Redis did not acknowledge draft")
+        _sessions[phone] = session
+    except Exception as exc:
+        _sessions.pop(phone, None)
+        raise DraftStorageError("Draft was not saved. Please retry.") from exc
 
 
 def get_onboarding_session(phone: str) -> OnboardingSession | None:
     """Get active onboarding session, or None if expired/missing.
 
-    Reads from Redis first so all gunicorn workers share state. Falls
-    back to the in-process dict for local dev when Redis isn't running.
+    Redis is authoritative, including when its value is missing.
     """
-    r = _redis()
+    try:
+        r = _redis()
+    except Exception as exc:
+        _sessions.pop(phone, None)
+        raise DraftStorageError("Draft could not be loaded. Please retry.") from exc
     if r is not None:
         try:
             raw = r.get(_redis_key(phone))
@@ -112,15 +118,11 @@ def get_onboarding_session(phone: str) -> OnboardingSession | None:
             # on this worker.
             _sessions.pop(phone, None)
             return None
-        except Exception:
-            logger.exception("Failed to load onboarding session for %s", phone)
-
-    # Redis unavailable — fall back to local dict
-    session = _sessions.get(phone)
-    if session and session.is_expired:
-        del _sessions[phone]
-        return None
-    return session
+        except Exception as exc:
+            _sessions.pop(phone, None)
+            raise DraftStorageError("Draft could not be loaded. Please retry.") from exc
+    _sessions.pop(phone, None)
+    raise DraftStorageError("Draft storage is unavailable. Please retry.")
 
 
 def start_onboarding(phone: str, user_id: int) -> OnboardingSession:
@@ -183,7 +185,7 @@ def _lookup_customer_phone(db, user_id: int, name: str) -> str | None:
             .order_by(models.Invoice.created_at.desc())
             .first()
         )
-        if row and row.phone:
+        if row and isinstance(row.phone, str) and row.phone:
             return row.phone
     except Exception:
         logger.exception("customer-autocomplete lookup failed")
@@ -197,9 +199,9 @@ def _send_review(client, phone: str, session: OnboardingSession) -> None:
 
     # Multi-item invoices get a per-line breakdown so the user can verify
     # the parser correctly split "5000 shoe, 4000 belt" into two items.
-    if session.lines and len(session.lines) > 1:
+    if session.lines:
         items_block = "\n".join(
-            f"• {_money_label(float(li.get('unit_price') or 0), session.currency)}"
+            f"• {li.get('quantity', 1)} × {_money_label(float(li.get('unit_price') or 0), session.currency)}"
             f" — {(li.get('description') or 'Item').strip()}"
             for li in session.lines
         )
@@ -220,6 +222,8 @@ def _send_review(client, phone: str, session: OnboardingSession) -> None:
             f"{phone_line}\n\n"
             "Send it now?"
         )
+    if session.due_date:
+        body = body.replace("\n\nSend it now?", f"\n📅 Due: {session.due_date}\n\nSend it now?")
     sent = False
     try:
         send_buttons = getattr(client, "send_interactive_buttons", None)
@@ -254,6 +258,8 @@ def start_guided_invoice(
     customer_phone: str | None = None,
     amount: float | None = None,
     description: str | None = None,
+    lines: list[dict[str, Any]] | None = None,
+    due_date: str | date | None = None,
     db: Any = None,
     currency: str = "NGN",
 ) -> OnboardingSession:
@@ -274,14 +280,22 @@ def start_guided_invoice(
         session.amount = float(amount)
     if description:
         session.description = description
+    if lines:
+        session.lines = lines
+    if due_date:
+        session.due_date = (
+            due_date.date().isoformat()
+            if isinstance(due_date, datetime)
+            else due_date.isoformat()
+            if isinstance(due_date, date)
+            else due_date
+        )
 
     # Auto-complete phone from history if we already have a name.
     if session.customer_name and not session.customer_phone:
         existing = _lookup_customer_phone(db, user_id, session.customer_name)
         if existing:
             session.customer_phone = existing
-
-    _save_session(phone, session)
 
     if not session.customer_name:
         session.step = "customer_name"
@@ -330,17 +344,27 @@ def send_current_prompt(client, phone: str, session: OnboardingSession) -> None:
         )
     elif session.step == "review":
         _send_review(client, phone, session)
+    elif session.step == "edit_field":
+        client.send_text(
+            phone, "What should change: *customer*, *items*, *phone*, or *due date*? Other details stay unchanged."
+        )
+    elif session.step.startswith("edit_"):
+        prompts = {
+            "edit_customer_name": "Who is the customer?",
+            "edit_amount": "What are the new items and prices? e.g. *5000 shirt, 2000 cap*.",
+            "edit_phone": "Which phone number? Type *skip* to remove it.",
+            "edit_due_date": "When is payment due? Use *tomorrow*, *YYYY-MM-DD*, or *none*.",
+        }
+        client.send_text(phone, prompts[session.step])
 
 
 def clear_onboarding(phone: str) -> None:
     """Remove onboarding session from Redis and the in-memory cache."""
+    try:
+        _redis().delete(_redis_key(phone))
+    except Exception as exc:
+        raise DraftStorageError("Draft could not be cancelled. Please retry.") from exc
     _sessions.pop(phone, None)
-    r = _redis()
-    if r is not None:
-        try:
-            r.delete(_redis_key(phone))
-        except Exception:
-            logger.exception("Failed to clear onboarding session for %s", phone)
 
 
 def send_onboarding_prompt(client, phone: str, name: str) -> None:
@@ -376,7 +400,7 @@ def handle_onboarding_reply(
     text_lower = text.lower()
 
     # Allow user to skip/cancel at any point
-    if text_lower in {"cancel", "stop"} or (
+    if text_lower in {"cancel", "stop", "onb_cancel"} or (
         session.step != "phone" and text_lower in {"skip", "no", "later", "not now"}
     ):
         clear_onboarding(phone)
@@ -390,6 +414,12 @@ def handle_onboarding_reply(
 
     session.touch()
 
+    if text_lower in {"onb_send", "send", "confirm"} and session.step != "review":
+        send_current_prompt(client, phone, session)
+        return None
+    if _handle_correction(session, client, phone, text):
+        _save_session(phone, session)
+        return None
     if session.step == "customer_name":
         result = _handle_customer_name(session, client, phone, text, db=db)
     elif session.step == "amount":
@@ -405,9 +435,117 @@ def handle_onboarding_reply(
     # message (which may be served by a different gunicorn worker)
     # picks up the latest state. The completion path clears the
     # session itself, so only re-save while still mid-flow.
-    if result is None:
+    if result is None and session.step != "done":
         _save_session(phone, session)
     return result
+
+
+def _handle_correction(session, client, phone: str, text: str) -> bool:
+    """Apply one explicit correction, then require a fresh review."""
+    lower = text.lower().strip()
+    fields = {
+        "customer": "customer_name",
+        "name": "customer_name",
+        "items": "amount",
+        "amount": "amount",
+        "price": "amount",
+        "phone": "phone",
+        "due date": "due_date",
+        "date": "due_date",
+    }
+    if session.step == "edit_field":
+        target = fields.get(lower)
+        if target:
+            session.step = f"edit_{target}"
+            send_current_prompt(client, phone, session)
+            return True
+    match = re.fullmatch(r"(?:change|set)\s+(customer|name|phone|items|amount|due date)\s+to\s+(.+)", text, re.I)
+    phone_match = re.fullmatch(r"use (?:phone\s*)?([+\d][\d ()+-]{8,})", text, re.I)
+    target, value = None, text
+    if match:
+        target, value = fields[match[1].lower()], match[2].strip()
+    elif phone_match:
+        target, value = "phone", phone_match[1]
+    elif lower == "use phone":
+        session.step = "edit_phone"
+        send_current_prompt(client, phone, session)
+        return True
+    elif lower == "tomorrow" or re.fullmatch(r"\d{4}-\d{2}-\d{2}", lower):
+        target = "due_date"
+    elif session.step in {"edit_customer_name", "edit_amount", "edit_phone", "edit_due_date"}:
+        target = session.step.removeprefix("edit_")
+
+    quantity = re.fullmatch(r"(?:make it|change quantity to)\s+(\d+)(?:\s+(.+))?", lower)
+    if quantity:
+        qty = int(quantity[1])
+        if not session.amount:
+            client.send_text(phone, "First enter an item and price, e.g. *5000 shirt*.")
+            return True
+        lines = session.lines or [
+            {
+                "description": session.description or "Service",
+                "quantity": 1,
+                "unit_price": session.amount,
+            }
+        ]
+        query = (quantity[2] or "").strip().rstrip("s")
+        matches = [li for li in lines if not query or query == str(li["description"]).lower().rstrip("s")]
+        if not 1 <= qty <= 100 or len(matches) != 1:
+            client.send_text(phone, "Specify one item and a quantity from 1 to 100, e.g. *make it 5 shirts*.")
+            return True
+        session.lines = [dict(li) for li in lines]
+        index = lines.index(matches[0])
+        session.lines[index]["quantity"] = qty
+        session.amount = float(sum(Decimal(str(li["unit_price"])) * li["quantity"] for li in session.lines))
+        session.step = "review" if session.customer_name else "customer_name"
+        send_current_prompt(client, phone, session)
+        return True
+    if target == "customer_name":
+        if len(value) < 2 or not any(c.isalpha() for c in value):
+            client.send_text(phone, "Please enter the customer's name.")
+            return True
+        session.customer_name = value
+    elif target == "phone":
+        digits = re.sub(r"\D", "", value)
+        if value.lower() in {"skip", "none", "no phone"}:
+            session.customer_phone = ""
+        elif 10 <= len(digits) <= 15:
+            session.customer_phone = ("+" if value.startswith("+") else "") + digits
+        else:
+            client.send_text(phone, "Enter a phone number with 10–15 digits, or *skip*.")
+            return True
+    elif target == "due_date":
+        try:
+            due = (
+                date.today() + timedelta(days=1)
+                if value.lower() == "tomorrow"
+                else (None if value.lower() in {"none", "skip"} else date.fromisoformat(value))
+            )
+            if due and due < date.today():
+                raise ValueError("Past date")
+        except ValueError:
+            client.send_text(phone, "Use *tomorrow*, a future *YYYY-MM-DD*, or *none*.")
+            return True
+        session.due_date = due.isoformat() if due else None
+    elif target == "amount":
+        old_step = session.step
+        session.step = "edit_amount"
+        _handle_amount(session, client, phone, value)
+        if session.step == "edit_amount":
+            session.step = old_step
+        return True
+    else:
+        if session.step == "edit_field":
+            send_current_prompt(client, phone, session)
+            return True
+        return False
+    session.step = (
+        "review"
+        if session.customer_name and session.amount
+        else ("customer_name" if not session.customer_name else "amount")
+    )
+    send_current_prompt(client, phone, session)
+    return True
 
 
 def _handle_customer_name(
@@ -445,6 +583,10 @@ def _handle_customer_name(
         existing = _lookup_customer_phone(db, session.user_id, name)
         if existing:
             session.customer_phone = existing
+    if session.amount:
+        session.step = "review" if session.customer_phone else "phone"
+        send_current_prompt(client, phone, session)
+        return None
 
     examples = _money_examples(session.currency)
     autoph = f"\n_(I'll send it to {session.customer_phone} — saved from before.)_" if session.customer_phone else ""
@@ -476,6 +618,22 @@ def _handle_amount(
     from decimal import Decimal
 
     text = text.strip()
+    is_edit = session.step == "edit_amount"
+    if re.search(r"\b(?:USD|NGN|EUR|GBP)\b|[$€£₦]", text, re.I):
+        codes = re.findall(r"\b(?:USD|NGN|EUR|GBP)\b|[$€£₦]", text, re.I)
+        mapped = {"$": "USD", "₦": "NGN", "€": "EUR", "£": "GBP"}
+        if any(mapped.get(code, code.upper()) != session.currency for code in codes):
+            client.send_text(
+                phone,
+                f"This draft is in {session.currency}. Enter prices in {session.currency}; currency was not changed.",
+            )
+            return None
+        text = re.sub(r"\b(?:USD|NGN)\b|[$₦]", "", text, flags=re.I).strip()
+    if re.match(r"[-+]|\d+(?:\.\d+)?\s*[x×]", text):
+        client.send_text(
+            phone, "Enter a positive price and item, e.g. *5000 shirt*. To change quantity, use *make it 5 shirts*."
+        )
+        return None
 
     # Multi-item detection: try the NLP line-item parser first when
     # the input looks like it might contain more than one amount.
@@ -488,20 +646,30 @@ def _handle_amount(
         from app.bot.nlp_service import NLPService
 
         nlp = NLPService()
-        candidate = nlp._extract_line_items(
-            text,
-            phone_variants=set(),
-            is_usd=is_usd,
-        )
-        # Drop quantity-only items (no unit price) — those need
-        # inventory lookup that the guided flow doesn't support yet.
-        candidate = [c for c in candidate if c.get("unit_price") is not None]
-        if len(candidate) >= 2:
+        candidate, clarifications, issues = nlp._parse_invoice_items(nlp._normalize_invoice_text(text), is_usd=is_usd)
+        if clarifications or issues or any(c.get("unit_price") is None for c in candidate):
+            client.send_text(
+                phone,
+                "Please specify the price clearly: *4 shirts at 6000 each* "
+                "or *4 shirts total 6000*. Nothing changed.",
+            )
+            return None
+        if candidate:
             multi_lines = candidate
     except Exception:
-        logger.exception("multi-item parse failed; falling back to single-item")
+        logger.exception("guided item parse failed")
+        client.send_text(phone, "I couldn't safely read those prices. Please retry with *5000 shirt*.")
+        return None
 
     if multi_lines:
+        if any(
+            not Decimal(str(li["unit_price"])).is_finite()
+            or Decimal(str(li["unit_price"])) <= 0
+            or not 1 <= int(li.get("quantity") or 1) <= 100
+            for li in multi_lines
+        ):
+            client.send_text(phone, "Use positive prices and quantities from 1 to 100.")
+            return None
         total = sum(Decimal(str(li["unit_price"])) * int(li.get("quantity") or 1) for li in multi_lines)
         min_amt, min_label = _money_min(session.currency)
         if float(total) < min_amt:
@@ -521,7 +689,7 @@ def _handle_amount(
         ]
         session.description = ", ".join(li["description"] for li in session.lines)
 
-        if session.customer_phone:
+        if session.customer_phone or is_edit:
             session.step = "review"
             _send_review(client, phone, session)
             return None
@@ -580,7 +748,7 @@ def _handle_amount(
 
     # If we already auto-completed the phone in the name step, jump
     # straight to the review screen — no need to ask again.
-    if session.customer_phone:
+    if session.customer_phone or is_edit:
         session.step = "review"
         _send_review(client, phone, session)
         return None
@@ -615,7 +783,7 @@ def _handle_phone(
     if text_lower not in {"skip", "no", "none", "no phone", "n/a", "-"}:
         # Try to extract a phone number
         digits = re.sub(r"[^\d+]", "", text)
-        if len(digits) >= 10:
+        if re.fullmatch(r"\+?\d{10,15}", digits):
             customer_phone = digits
         else:
             client.send_text(
@@ -662,25 +830,13 @@ def _handle_review(
 
     if text_lower in cancel_words:
         clear_onboarding(phone)
+        session.step = "done"
         client.send_text(phone, "❌ Invoice cancelled. Type *invoice* to start again.")
         return None
 
     if text_lower in edit_words:
-        # Restart at the customer-name step but keep what we know so the
-        # user can quickly correct one field; cleanest UX is to walk
-        # through again from the top.
-        session.customer_name = ""
-        session.amount = 0
-        session.description = ""
-        session.customer_phone = ""
-        session.lines = []
-        session.step = "customer_name"
-        client.send_text(
-            phone,
-            "✏️ No problem — let's redo it.\n\n"
-            "👤 *Who are you billing?*\n"
-            "_Type the customer's name (or *cancel* to stop)._",
-        )
+        session.step = "edit_field"
+        send_current_prompt(client, phone, session)
         return None
 
     if text_lower in confirm_words:
@@ -709,7 +865,8 @@ def _handle_review(
             "lines": lines,
             "currency": (session.currency or "NGN").upper(),
         }
-        clear_onboarding(phone)
+        if session.due_date:
+            invoice_data["due_date"] = session.due_date
         return invoice_data
 
     # Anything else — re-show the review with a gentle nudge.

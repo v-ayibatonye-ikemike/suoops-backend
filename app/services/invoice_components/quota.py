@@ -83,27 +83,42 @@ class InvoiceQuotaMixin:
                 pack_price=WALLET_TOPUP_TIERS[0],
             )
 
-    def deduct_invoice_balance(self, issuer_id: int, amount=None) -> None:
-        """Charge the manual-invoice fee from the wallet after creation."""
+    def deduct_invoice_balance(self, issuer_id: int, amount=None, *, commit: bool = True) -> None:
+        """Charge atomically, optionally inside the invoice transaction."""
         fee = platform_fee_kobo(amount, channel="manual")
         # Lock the user row so concurrent deductions serialise and cannot both
         # read the same balance and overdraw the wallet (race condition).
         user = self.db.query(models.User).with_for_update().filter(models.User.id == issuer_id).one_or_none()
-        if user and self._wallet_kobo(user) >= fee:
-            user.wallet_balance_kobo = self._wallet_kobo(user) - fee
-            self.db.commit()
-            logger.info(
-                "Charged ₦%.2f from user %s wallet (remaining ₦%.2f)",
-                fee / 100,
-                issuer_id,
-                self._wallet_kobo(user) / 100,
+        if not user:
+            raise UserNotFoundError()
+        charged = (
+            self.db.query(models.User)
+            .filter(
+                models.User.id == issuer_id,
+                models.User.wallet_balance_kobo >= fee,
             )
+            .update(
+                {
+                    models.User.wallet_balance_kobo: models.User.wallet_balance_kobo - fee,
+                },
+                synchronize_session="fetch",
+            )
+        )
+        if not charged:
+            raise InvoiceBalanceExhaustedError(
+                balance=self._wallet_kobo(user),
+                pack_price=WALLET_TOPUP_TIERS[0],
+            )
+        if commit:
+            self.db.commit()
+            self._sync_wallet_balance(user)
+        logger.info("Wallet fee %s for user %s: %s", fee, issuer_id, "committed" if commit else "staged")
 
-            # Sync low balance status to Brevo (best-effort, fire-and-forget)
-            try:
-                from app.services.brevo_service import sync_low_balance_status
-                from app.utils.async_utils import run_async
+    def _sync_wallet_balance(self, user: models.User) -> None:
+        try:
+            from app.services.brevo_service import sync_low_balance_status
+            from app.utils.async_utils import run_async
 
-                run_async(sync_low_balance_status(user))
-            except Exception as e:
-                logger.debug("Brevo low balance sync skipped: %s", e)
+            run_async(sync_low_balance_status(user))
+        except Exception as exc:
+            logger.debug("Brevo low balance sync skipped: %s", exc)

@@ -155,10 +155,25 @@ class NLPService:
         if is_speech:
             text = self._clean_speech_text(text)
 
-        lower = text.lower()
-        if "invoice" in lower and not self._is_question(lower):
+        lower = text.lower().strip()
+        lower = re.sub(r"\b(?:inovice|invioce|invoce)\b", "invoice", lower)
+        command = re.match(
+            r"^(?:(?:please|pls|abeg|oya|help me|can you|could you|would you|i wan(?:t)?(?: to)?)\s+)*"
+            r"(?:(?:create|make|prepare|send|raise|generate|do)\s+(?:an?\s+)?(?:invoice|bill)|"
+            r"invoice|bill|charge)\b",
+            lower,
+        )
+        if command and not self._is_question(lower.rstrip("?")):
+            lower = "invoice " + re.sub(r"^(?:for|to)\s+", "", lower[command.end() :].strip())
             entities = self._extract_invoice(lower, caller_currency=caller_currency)
-            return ParseResult(intent="create_invoice", entities=entities)
+            confidence = 0.45 if entities.get("clarification") else 0.95
+            if not entities.get("clarification") and (
+                entities["customer_name"] == "Customer"
+                or any(line["unit_price"] is None for line in entities["lines"])
+                or any(line["description"] == "Item" for line in entities["lines"])
+            ):
+                confidence = 0.65
+            return ParseResult(intent="create_invoice", entities=entities, confidence=confidence)
         return ParseResult(intent="unknown", entities={}, confidence=0.2)
 
     @staticmethod
@@ -213,6 +228,12 @@ class NLPService:
         # Convert spoken numbers to digits
         for pattern, number in self.NUMBER_WORDS.items():
             text = re.sub(pattern, number, text, flags=re.IGNORECASE)
+        text = re.sub(
+            r"\b(" + "|".join(self._QUANTITY_WORDS) + r")\s+thousand\b",
+            lambda m: str(int(self._QUANTITY_WORDS[m.group(1).lower()]) * 1000),
+            text,
+            flags=re.IGNORECASE,
+        )
 
         # Normalize whitespace
         text = re.sub(r"\s+", " ", text).strip()
@@ -221,9 +242,13 @@ class NLPService:
         tokens = []
         digit_buffer: list[str] = []
         for raw_token in text.split():
-            token_lower = raw_token.lower()
+            token_lower = raw_token.lower().rstrip(",;:.!?")
             if token_lower in self.DIGIT_WORDS:
                 digit_buffer.append(self.DIGIT_WORDS[token_lower])
+                punctuation = raw_token[len(token_lower) :]
+                if punctuation:
+                    tokens.append("".join(digit_buffer) + punctuation)
+                    digit_buffer = []
                 continue
             if digit_buffer:
                 tokens.append("".join(digit_buffer))
@@ -259,21 +284,10 @@ class NLPService:
             "+447911123456"  → "+447911123456" (UK)
             "+33612345678"   → "+33612345678" (France)
         """
-        # First try standard pattern
-        match = self.PHONE_PATTERN.search(text)
-        if match:
-            phone = match.group(1)
-        else:
-            # Try to find phone with spaces: look for digit sequences that form a phone
-            # Pattern: starts with 0 or +, followed by digits (possibly with spaces)
-            # E.g., "0902018 0595" or "090 2018 0595"
-            space_phone_pattern = re.compile(r"(0[789][\d\s]{8,12})")
-            space_match = space_phone_pattern.search(text)
-            if space_match:
-                # Remove all spaces to get clean phone number
-                phone = space_match.group(1).replace(" ", "")
-            else:
-                return None
+        match = self._phone_match(text)
+        if not match:
+            return None
+        phone = re.sub(r"[ -]", "", match.group())
 
         # If already has +, it's properly formatted
         if phone.startswith("+"):
@@ -480,130 +494,54 @@ class NLPService:
         *,
         caller_currency: str = "NGN",
     ) -> dict[str, object]:
+        """Parse deterministic invoice grammar; never infer total-versus-unit prices.
+
+        ``None`` unit prices retain the existing inventory/price-gathering contract.
+        Unsafe input adds ``clarification`` and leaves the invoice amount at zero.
         """
-        Extract invoice data including support for multiple items.
-
-        Supported formats:
-            Standard (name first):
-                "invoice Joy 08012345678, 12000 wig"
-                "invoice Joy 12000 wig"
-
-            Alternate (amount first - common user mistake):
-                "invoice 500, Monica fish"
-                "invoice 12000 Joy wig"
-
-            Multiple items (comma separated, amount before item):
-                "invoice Joy 08012345678, 2000 boxers, 5000 hair"
-                "invoice Joy 08012345678, 1000 wig, 2000 shoe, 4000 belt"
-
-        Args:
-            caller_currency: The caller's preferred currency.  When ``"USD"``,
-                amounts as small as 1 digit are accepted automatically.
-        """
-        tokens = text.split()
-
-        # Detect currency: honour the user's global toggle first,
-        # then fall back to per-message markers ($, "usd", "dollar").
-        text_lower = text.lower()
-        has_usd_marker = bool(self.USD_AMOUNT_PATTERN.search(text)) or "dollar" in text_lower
-        is_usd = caller_currency == "USD" or has_usd_marker
-
-        # Smart name extraction: check if second token looks like amount
-        # If so, look for name elsewhere in the text
-        name = "Customer"
-        if len(tokens) > 1:
-            second_token = tokens[1].replace(",", "").replace("₦", "").replace("ngn", "").replace("$", "")
-            # USD amounts can be 1+ digit ($5, $50); NGN amounts need 3+ digits
-            min_amount_digits = 1 if is_usd else 3
-            if second_token.isdigit() and len(second_token) >= min_amount_digits:
-                # Amount came first - look for name after the comma or amount
-                name = self._extract_name_from_text(text)
-            else:
-                # Standard format - name is second token, possibly multi-word
-                # Collect consecutive alphabetic tokens until we hit a phone, amount, or comma-separated item
-                name_parts = [tokens[1].rstrip(",.")]
-                for t in tokens[2:]:
-                    clean_t = t.rstrip(",.")
-                    # Stop at phone numbers, amounts, or tokens with digits (like prices)
-                    if clean_t.replace("+", "").replace("-", "").isdigit():
-                        break
-                    if self.PHONE_PATTERN.match(clean_t):
-                        break
-                    if not clean_t.isalpha():
-                        break
-                    # Stop if we hit a known item/description word (not a name)
-                    if clean_t.lower() in self.COMMON_NAMES and len(name_parts) >= 1:
-                        # Could be a second name — only stop if we already have 2+ parts
-                        if len(name_parts) >= 2:
-                            break
-                    name_parts.append(clean_t)
-                    # Cap at 3 name parts (first middle last)
-                    if len(name_parts) >= 3:
-                        break
-                name = " ".join(name_parts)
-
-        # Extract phone number first so we can avoid treating it as amount
+        text = self._normalize_invoice_text(text)
+        usd = bool(re.search(r"\$|\busd(?=\s|\d)|\bdollars?\b", text))
+        ngn = bool(re.search(r"₦|\bngn(?=\s|\d)|\bnaira\b|\bn(?=\d)", text))
+        currency = "USD" if caller_currency == "USD" or usd else "NGN"
         phone = self._extract_phone(text)
-
-        # Extract email address
         email = self._extract_email(text)
-
-        # Build a set of phone-related digit strings to skip
-        phone_variants: set[str] = set()
-        if phone:
-            phone_digits = phone.replace("+", "")
-            phone_variants.add(phone_digits)
-            phone_variants.add(phone_digits.lstrip("234"))
-            if phone_digits.startswith("234"):
-                phone_variants.add("0" + phone_digits[3:])
-
-        # Try to extract multiple items using pattern: <item_name> <amount>
-        # Supports: "wig 1000, shoe 3000" or "wig 1000 shoe 3000"
-        lines = self._extract_line_items(text, phone_variants, is_usd=is_usd)
-
-        # Calculate total amount from all items
-        if lines:
-            needs_price = any(line.get("unit_price") is None for line in lines)
-            if needs_price:
-                # Quantity-only items — prices must be resolved from inventory
-                total_amount = Decimal("0")
-            else:
-                total_amount = sum(Decimal(str(line["unit_price"])) * line.get("quantity", 1) for line in lines)
-        else:
-            # Fallback: single amount extraction for backward compatibility
-            amount_raw = "0"
-            # Try USD-prefixed pattern first when $ or usd marker present
-            if is_usd:
-                for match in self.USD_AMOUNT_PATTERN.finditer(text):
-                    candidate = match.group(1).replace(",", "")
-                    if candidate in phone_variants:
-                        continue
-                    amount_raw = candidate
-                    break
-            if amount_raw == "0":
-                for match in self.AMOUNT_PATTERN.finditer(text):
-                    candidate = match.group(1).replace(",", "")
-                    if candidate in phone_variants:
-                        continue
-                    amount_raw = candidate
-                    break
-            total_amount = Decimal(amount_raw)
-
-            # Create a single line item with description
-            description = self._extract_description(text)
-            lines = [{"description": description, "quantity": 1, "unit_price": total_amount}]
-
-        # Extract due date — supports natural language
         due = self._extract_due_date(text)
-
-        # If name looks like a phone number, use a default name
-        if name and name.replace("+", "").replace("-", "").isdigit():
-            name = "Customer"
-
-        # Currency already detected at the top of this method
-        currency = "USD" if is_usd else "NGN"
-
-        return {
+        body = re.sub(r"^invoice\s*", "", text).strip()
+        phone_match = self._phone_match(body)
+        if phone_match:
+            body = body[: phone_match.start()] + " " + body[phone_match.end() :]
+        body = self.EMAIL_PATTERN.sub("", body)
+        body = re.sub(
+            r"\b(?:due\s+)?tomorrow\b|\bdue\s+next\s+week\b|"
+            r"\b(?:due\s+)?in\s+\d{1,3}\s*(?:days?|d)\b|"
+            r"\bdue\s+(?:next\s+)?(?:on\s+)?(?:" + "|".join(self._WEEKDAYS) + r")\b|"
+            r"\bdue\s+(?:on\s+)?(?:" + "|".join(self._MONTHS) + r")\s+\d{1,2}\b",
+            "",
+            body,
+        )
+        # A delimiter or first numeric/currency token ends the customer header.
+        header = re.match(r"^([^,;:\d₦$]+?)(?=\s+(?:for\b|[-+]?\d|₦|\$|ngn\b|usd\b|n\d)|[,;:]|$)", body)
+        name = "Customer"
+        if header:
+            name = re.sub(r"\s+(?:for|for the|wey buy|bought|bought the)\s*$", "", header.group(1)).strip()
+            body = re.sub(r"^for\s+", "", body[header.end() :].lstrip(" ,;:"))
+        elif self._MONEY.match(body.lstrip(" ,;:")):
+            # Preserve the established amount-first format: "invoice 500, Monica fish".
+            known = re.search(r"\b(?:" + "|".join(sorted(self.COMMON_NAMES)) + r")\b", body)
+            if known:
+                name = known.group()
+                body = body[: known.start()] + body[known.end() :]
+            body = re.sub(r"^(" + self._MONEY.pattern + r")\s*,\s*", r"\1 ", body)
+        name = name.strip(" .,'") or "Customer"
+        lines, clarifications, issues = self._parse_invoice_items(body, is_usd=currency == "USD")
+        if usd and ngn:
+            issues.append("mixed_currencies")
+        if not lines:
+            lines = [{"description": "Item", "quantity": 1, "unit_price": None}]
+        total_amount = Decimal("0")
+        if not issues and not clarifications and all(line["unit_price"] is not None for line in lines):
+            total_amount = sum((line["unit_price"] * line["quantity"] for line in lines), Decimal("0"))
+        entities = {
             "customer_name": name.title(),
             "amount": total_amount,
             "currency": currency,
@@ -612,6 +550,272 @@ class NLPService:
             "customer_email": email,
             "lines": lines,
         }
+        if issues:
+            entities["issues"] = sorted(set(issues))
+            entities["clarification"] = {"kind": "invalid_invoice", "issues": entities["issues"]}
+        elif len(clarifications) == 1:
+            entities["clarification"] = clarifications[0]
+        elif clarifications:
+            entities["clarification"] = {"kind": "multiple_items", "items": clarifications}
+        return entities
+
+    _MONEY = re.compile(r"(?<![\w.])(?:(?:[₦$]|ngn|usd|n)\s*)?[+-]?\d[\d,]*(?:\.\d+)?k?(?![\w.])")
+    _QUANTITY_WORDS = {
+        **{word: digit for word, digit in DIGIT_WORDS.items() if word not in {"oh", "o"}},
+        "ten": "10",
+        "eleven": "11",
+        "twelve": "12",
+        "thirteen": "13",
+        "fourteen": "14",
+        "fifteen": "15",
+        "sixteen": "16",
+        "seventeen": "17",
+        "eighteen": "18",
+        "nineteen": "19",
+        "twenty": "20",
+    }
+
+    @classmethod
+    def _normalize_invoice_text(cls, text: str) -> str:
+        text = text.lower().replace("’", "'").replace("×", " x ").replace("−", "-")
+        text = re.sub(r"\b(at|for|qty|quantity)(?=\d)", r"\1 ", text)
+        text = re.sub(r"\b(\d+)(shirts?|wigs?|shoes?|bags?|packs?|bottles?|chairs?)\b", r"\1 \2", text)
+        text = re.sub(r"\bnaira\b", "ngn", text)
+        text = re.sub(r"\b(?:ea|apiece)\b", "each", text)
+        for pattern, number in cls.NUMBER_WORDS.items():
+            text = re.sub(pattern, number, text)
+        # General small spoken amounts, without conflating adjacent spoken phone digits.
+        text = re.sub(
+            r"\b(" + "|".join(cls._QUANTITY_WORDS) + r")\s+thousand\b",
+            lambda m: str(int(cls._QUANTITY_WORDS[m.group(1)]) * 1000),
+            text,
+        )
+        text = re.sub(
+            r"\b(" + "|".join(cls._QUANTITY_WORDS) + r")\b",
+            lambda m: cls._QUANTITY_WORDS[m.group(1)],
+            text,
+        )
+        return re.sub(r"[^\S\n]+", " ", text).strip()
+
+    @classmethod
+    def _phone_match(cls, text: str) -> re.Match | None:
+        # Grouped phones must have phone-like group sizes, not an adjacent item price.
+        grouped = re.search(
+            r"(?<!\w)(?:\+?234[ -]?[789]\d{2}[ -]\d{3}[ -]\d{4}|"
+            r"0[789]\d{2}[ -]\d{3}[ -]\d{4}|0[789]\d[ -]\d{4}[ -]\d{4}|"
+            r"0[789]\d{5}[ -]\d{4}|"
+            r"\+\d{1,3}[ -]\d{3}[ -]\d{3}[ -]\d{4})(?!\d)",
+            text,
+        )
+        if grouped:
+            return grouped
+        return re.search(r"(?<![\w\d])" + cls.PHONE_PATTERN.pattern + r"(?!\d)", text)
+
+    @staticmethod
+    def _money_value(raw: str) -> Decimal:
+        raw = re.sub(r"^(?:[₦$]|ngn|usd|n)\s*", "", raw)
+        if "," in raw and not re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?k?", raw):
+            raise ValueError("invalid_price")
+        value = Decimal(raw.rstrip("k").replace(",", ""))
+        if raw.endswith("k"):
+            value *= 1000
+        if value <= 0 or value != value.quantize(Decimal("0.01")):
+            raise ValueError("invalid_price")
+        return value
+
+    def _parse_invoice_items(
+        self,
+        text: str,
+        *,
+        is_usd: bool = False,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]], list[str]]:
+        """Return lines, ambiguities, and issues.
+
+        Each ambiguity's additive ``line_index`` identifies its zero-based entry
+        in the returned lines, including when only one line needs clarification.
+        Indices belong to this parse result and must be recomputed after edits.
+        """
+        lines: list[dict[str, object]] = []
+        clarifications: list[dict[str, object]] = []
+        issues: list[str] = []
+        asserted_totals: list[Decimal] = []
+        text = self._normalize_invoice_text(text)
+        # Only valid thousands separators are protected; malformed numeric commas
+        # stay together for validation rather than silently changing the amount.
+        text = re.sub(r"(?<=\d),(?=\d)", "\u2009", text)
+        chunks = re.split(r"[,;\n]|\s+and\s+(?=[₦$]?\d)|\s+plus\s+", text)
+        # A comma immediately after a price is punctuation, not a separate item.
+        for index in range(len(chunks) - 1):
+            current = chunks[index].replace("\u2009", ",").strip()
+            following = chunks[index + 1].strip()
+            if self._MONEY.fullmatch(current) and following and not self._MONEY.search(following):
+                chunks[index + 1] = chunks[index] + " " + following
+                chunks[index] = ""
+        for chunk in chunks:
+            chunk = chunk.replace("\u2009", ",").strip(" .:?!")
+            if not chunk:
+                continue
+            matches = list(self._MONEY.finditer(chunk))
+            if lines and re.match(r"^(?:total|altogether|in all)\b", chunk):
+                try:
+                    expected = self._money_value(matches[0].group()) if len(matches) == 1 else None
+                    actual = (
+                        sum((line["unit_price"] * line["quantity"] for line in lines), Decimal("0"))
+                        if all(line["unit_price"] is not None for line in lines)
+                        else None
+                    )
+                    if expected is None or actual is None or expected != actual:
+                        issues.append("conflicting_total")
+                    if expected is not None:
+                        asserted_totals.append(expected)
+                except (ValueError, ArithmeticError):
+                    issues.append("invalid_price")
+                continue
+            # Preserve unpunctuated legacy lists: "1000 wig 2000 shoe".
+            if len(matches) > 1 and not re.search(r"\b(?:at|each|for|total|qty|quantity|x)\b|@", chunk):
+                ends = [m.start() for m in matches[1:]] + [len(chunk)]
+                if matches[0].start() == 0 and all(
+                    re.search(r"[a-z]", chunk[match.end() : end]) for match, end in zip(matches, ends, strict=True)
+                ):
+                    for index, match in enumerate(matches):
+                        end = matches[index + 1].start() if index + 1 < len(matches) else len(chunk)
+                        sublines, subclarifications, subissues = self._parse_invoice_items(
+                            chunk[match.start() : end],
+                            is_usd=is_usd,
+                        )
+                        for clarification in subclarifications:
+                            clarification["line_index"] += len(lines)
+                        lines.extend(sublines)
+                        clarifications.extend(subclarifications)
+                        issues.extend(subissues)
+                    continue
+                if matches[0].start() > 0 and matches[-1].end() == len(chunk):
+                    starts = [0] + [m.end() for m in matches[:-1]]
+                    if all(
+                        re.search(r"[a-z]", chunk[start : match.start()])
+                        for start, match in zip(starts, matches, strict=True)
+                    ):
+                        for start, match in zip(starts, matches, strict=True):
+                            sublines, subclarifications, subissues = self._parse_invoice_items(
+                                chunk[start : match.end()],
+                                is_usd=is_usd,
+                            )
+                            for clarification in subclarifications:
+                                clarification["line_index"] += len(lines)
+                            lines.extend(sublines)
+                            clarifications.extend(subclarifications)
+                            issues.extend(subissues)
+                        continue
+            line, clarification, issue = self._parse_invoice_item(chunk, is_usd=is_usd)
+            if clarification:
+                clarification["line_index"] = len(lines)
+                clarifications.append(clarification)
+            if line:
+                lines.append(line)
+            if issue:
+                issues.append(issue)
+        if asserted_totals and all(line["unit_price"] is not None for line in lines):
+            actual = sum((line["unit_price"] * line["quantity"] for line in lines), Decimal("0"))
+            if any(total != actual for total in asserted_totals):
+                issues.append("conflicting_total")
+        return lines, clarifications, issues
+
+    def _parse_invoice_item(
+        self,
+        text: str,
+        *,
+        is_usd: bool,
+    ) -> tuple[dict[str, object] | None, dict[str, object] | None, str | None]:
+        quantity = 1
+        explicit_quantity = False
+        if re.search(r"(?<!\w)[+-]\s+\d", text):
+            return None, None, "invalid_price"
+        # Glued plural common nouns are probable shorthand, not arbitrary SKU digits.
+        trailing = re.search(
+            r"\b(shirts|wigs|shoes|bags|boxers|packs|bottles|chairs)(\d+(?:\.\d+)?)\b",
+            text,
+        )
+        if trailing:
+            if len(trailing.group(2)) > 7 or "." in trailing.group(2):
+                return None, None, "invalid_quantity"
+            quantity = int(trailing.group(2))
+            explicit_quantity = True
+            text = text[: trailing.start()] + trailing.group(1) + text[trailing.end() :]
+        qty = re.search(r"\b(?:(?:qty|quantity)\s*[:=]?\s*|x\s+)([+-]?\d+(?:\.\d+)?)\b", text)
+        if not qty:
+            qty = re.search(r"\bfor\s+([+-]?\d+(?:\.\d+)?)\s+(?=[a-z])", text)
+        if not qty:
+            qty = re.search(
+                r"\b(?:shirts|wigs|shoes|bags|boxers|packs|bottles|chairs)\s+"
+                r"([+-]?\d{1,2}(?:\.\d+)?)(?=\s+(?:at|each|for|total)\b|$)",
+                text,
+            )
+        if not qty and not trailing:
+            qty = re.match(r"^([+-]?\d+(?:\.\d+)?)(?:\s*x\s+|\s+(?=[a-z]))", text)
+            if qty and re.match(r"(?:ngn|usd|dollars?|for|at|total|each)\b", text[qty.end() :]):
+                qty = None
+            if qty and not re.search(r"\b(?:at|each|for|total)\b|@", text) and not trailing:
+                raw = qty.group(1)
+                if is_usd or len(raw.lstrip("+-")) >= 3:
+                    qty = None
+        if qty:
+            raw_qty = Decimal(qty.group(1))
+            if raw_qty != raw_qty.to_integral_value() or raw_qty <= 0 or raw_qty > 1000000:
+                return None, None, "invalid_quantity"
+            if explicit_quantity and quantity != int(raw_qty):
+                return None, None, "conflicting_quantities"
+            quantity = int(raw_qty)
+            explicit_quantity = True
+            # Remove only the numeric quantity, retaining "for" (total semantics)
+            # and the noun when the quantity was written after the item.
+            text = text[: qty.start(1)] + text[qty.end(1) :]
+            text = re.sub(r"\b(?:qty|quantity|x)\s*[:=]?\s*(?=\s|$)", " ", text)
+        if not 1 <= quantity <= 1000000:
+            return None, None, "invalid_quantity"
+        matches = list(self._MONEY.finditer(text))
+        values: list[Decimal] = []
+        try:
+            values = [self._money_value(m.group()) for m in matches]
+        except (ValueError, ArithmeticError):
+            return None, None, "invalid_price"
+        description = self._MONEY.sub(" ", text)
+        description = re.sub(
+            r"\b(?:at|each|for|total|totalling|totaling|altogether|in all|na|naira|ngn|usd|"
+            r"dollars?|per (?:item|piece|unit)|unit price|price|costs?|amount|of|the)\b|[@=:]",
+            " ",
+            description,
+        )
+        description = re.sub(r"\s+", " ", description).strip(" .,-") or "Item"
+        line = {"description": description.capitalize(), "quantity": quantity, "unit_price": None}
+        if not values:
+            return line, None, None
+        unit = bool(re.search(r"\b(?:at|each|per (?:item|piece|unit)|unit price)\b|@", text))
+        total = bool(re.search(r"\b(?:for|total|totalling|totaling|altogether|in all)\b", text))
+        if len(values) > 1:
+            # Only accept a separately stated total when it verifies the unit price.
+            if len(values) == 2 and unit and total and values[0] * quantity == values[1]:
+                line["unit_price"] = values[0]
+                return line, None, None
+            return line, None, "conflicting_prices"
+        stated = values[0]
+        if explicit_quantity and quantity != 1 and not unit and not total:
+            return (
+                line,
+                {
+                    "kind": "quantity_price",
+                    "quantity": quantity,
+                    "description": line["description"],
+                    "stated_amount": stated,
+                },
+                None,
+            )
+        if unit and total:
+            return line, None, "conflicting_price_semantics"
+        price = stated / quantity if total else stated
+        if price != price.quantize(Decimal("0.01")):
+            return line, None, "indivisible_total"
+        line["unit_price"] = price
+        return line, None, None
 
     def _extract_line_items(
         self,
@@ -620,185 +824,13 @@ class NLPService:
         *,
         is_usd: bool = False,
     ) -> list[dict[str, object]]:
-        """
-        Extract multiple line items from text.
-
-        Supports formats:
-            1. Amount first: "1000 wig, 2000 shoe, 4000 belt"
-            2. Item first: "wig 1000, shoe 2000" (fallback)
-            3. Comma-formatted amounts: "11,000 Design, 10,000 Printing"
-            4. Space-separated items: "40,000 shoe 50,000 bag"
-            5. Comma after amount: "40,000, shoe, 50,000 bag"
-            6. Typo handling: "20,00" treated as "2000" (2 digits after comma)
-            7. Quantity-only: "5 wig, 10 shoe, 20 pack" (unit_price=None, needs inventory lookup)
-            8. USD small amounts: "$50 wig, $25 shoe" (1+ digit when USD)
-
-        When *is_usd* is True, amounts as small as 1 digit are accepted
-        (e.g. ``$5 wig``).  Otherwise the minimum is 3 digits (NGN).
-        """
-        lines = []
-
-        # Remove common prefixes to focus on item data
-        clean_text = text.lower()
-
-        # Remove "invoice" and customer name (consecutive alpha tokens after invoice)
-        clean_text = re.sub(r"^invoice(?:\s+[a-zA-Z]+)+\s*", "", clean_text)
-
-        # Expand 'k' shorthand BEFORE stripping symbols (5k→5000, 10k→10000)
-        clean_text = re.sub(r"\b(\d+)k\b", lambda m: str(int(m.group(1)) * 1000), clean_text)
-
-        # Strip currency symbols/prefixes so amounts are clean digits
-        # Support 'N' as informal Naira shorthand (N5000 → 5000)
-        clean_text = clean_text.replace("₦", "").replace("$", "")
-        clean_text = re.sub(r"\bn(\d{3,})", r"\1", clean_text)  # N5000 → 5000
-        clean_text = re.sub(r"\busd\b", "", clean_text)
-        clean_text = re.sub(r"\bngn\b", "", clean_text)
-        clean_text = re.sub(r"\bdollars?\b", "", clean_text)
-
-        for word in ["for", "due", "tomorrow", "today", "next week"]:
-            clean_text = clean_text.replace(word, " ")
-
-        # Remove phone number from text (include +prefix)
-        # IMPORTANT: Sort by length descending to avoid partial replacements
+        """Compatibility helper using the same grammar as text and voice commands."""
+        body = self._normalize_invoice_text(text)
+        if body.startswith("invoice"):
+            return self._extract_invoice(body, caller_currency="USD" if is_usd else "NGN")["lines"]
         for variant in sorted(phone_variants, key=len, reverse=True):
-            clean_text = clean_text.replace("+" + variant.lower(), " ")
-            clean_text = clean_text.replace(variant.lower(), " ")
-
-        # Also remove phone patterns directly (including + prefix)
-        clean_text = re.sub(r"\+?" + self.PHONE_PATTERN.pattern, " ", clean_text)
-
-        # Remove email from text
-        clean_text = self.EMAIL_PATTERN.sub(" ", clean_text)
-
-        # Normalize comma-formatted numbers FIRST
-        # Convert "11,000" to "11000" but handle edge cases
-        # Pattern: digit,digit (e.g., "11,000" but not "wig, shoe")
-        # Also handle typos like "20,00" (2 digits after comma) → "2000"
-        clean_text = re.sub(r"(\d),(\d{3})\b", r"\1\2", clean_text)  # 11,000 → 11000
-        clean_text = re.sub(r"(\d),(\d{2})\b", r"\1\2", clean_text)  # 20,00 → 2000 (typo)
-        clean_text = re.sub(r"(\d),(\d{1})\b", r"\1\2", clean_text)  # 5,0 → 50 (edge case)
-
-        # Remove any remaining commas (now safe since amounts are normalized)
-        clean_text = clean_text.replace(",", " ")
-
-        # Normalize whitespace
-        clean_text = re.sub(r"\s+", " ", clean_text).strip()
-
-        # Strategy: Use regex to find all <amount> <description> pairs
-        # or <quantity> <description> at <amount> patterns
-        # Pattern: number (3+ digits) followed by non-numeric words until next number
-        # This handles both comma-separated and space-separated items
-
-        # Also support quantity prefix: "3 wigs" (small number before a word)
-        # Vs amount: "5000 wig" (large number before a word)
-
-        # Find all amounts and their positions
-        # USD amounts can be 1+ digit ($5, $50); NGN needs 3+ digits
-        min_digits = 1 if is_usd else 3
-        amount_pattern = re.compile(rf"\b(\d{{{min_digits},}})\b")
-        matches = list(amount_pattern.finditer(clean_text))
-
-        if matches:
-            # Determine format: description-first vs amount-first.
-            # If there's meaningful text before the first amount, descriptions
-            # precede their amounts (e.g. "Airport pick up 6000, 4kg 209000")
-            pre_first = clean_text[: matches[0].start()].strip()
-            desc_before_amount = bool(pre_first) and any(c.isalpha() for c in pre_first)
-
-            if desc_before_amount:
-                # Description-first: pair text before each amount with that amount
-                prev_end = 0
-                for match in matches:
-                    amount_str = match.group(1)
-                    if amount_str in phone_variants:
-                        prev_end = match.end()
-                        continue
-                    description = clean_text[prev_end : match.start()].strip()
-                    description = re.sub(r"^[\s,]+|[\s,]+$", "", description)
-
-                    if description and not description.isdigit():
-                        lines.append(
-                            {
-                                "description": description.capitalize(),
-                                "quantity": 1,
-                                "unit_price": Decimal(amount_str),
-                            }
-                        )
-                    prev_end = match.end()
-            else:
-                # Amount-first: pair each amount with text after it
-                for i, match in enumerate(matches):
-                    amount_str = match.group(1)
-
-                    # Skip if it looks like a phone number
-                    if amount_str in phone_variants:
-                        continue
-
-                    amount_start = match.end()
-
-                    # Description ends at next amount or end of string
-                    if i + 1 < len(matches):
-                        desc_end = matches[i + 1].start()
-                    else:
-                        desc_end = len(clean_text)
-
-                    # Extract description between this amount and the next
-                    description = clean_text[amount_start:desc_end].strip()
-
-                    # Clean up description - remove leading/trailing punctuation
-                    description = re.sub(r"^[\s,]+|[\s,]+$", "", description)
-
-                    if description and not description.isdigit():
-                        lines.append(
-                            {
-                                "description": description.capitalize(),
-                                "quantity": 1,
-                                "unit_price": Decimal(amount_str),
-                            }
-                        )
-
-        # Fallback: if no lines found with amount-first, try item-first pattern
-        # e.g., "wig 1000, shoe 2000"
-        if not lines:
-            tokens = clean_text.split()
-            i = 0
-            while i < len(tokens) - 1:
-                # Check if current token is non-numeric and next is amount
-                current = tokens[i]
-                next_token = tokens[i + 1]
-
-                min_len = 1 if is_usd else 3
-                if not current[0].isdigit() and next_token.isdigit() and len(next_token) >= min_len:
-                    if next_token not in phone_variants:
-                        lines.append(
-                            {
-                                "description": current.capitalize(),
-                                "quantity": 1,
-                                "unit_price": Decimal(next_token),
-                            }
-                        )
-                        i += 2
-                        continue
-                i += 1
-
-        # Fallback 2: quantity-only patterns (small number + word)
-        # e.g., "5 wig 10 shoe 20 pack" → quantities without unit prices
-        # These need inventory price lookup downstream.
-        if not lines:
-            qty_pattern = re.compile(r"\b(\d{1,2})\s+([a-zA-Z][a-zA-Z\s]*?)(?=\s+\d|\s*$)")
-            qty_matches = qty_pattern.findall(clean_text)
-            for qty_str, desc in qty_matches:
-                qty = int(qty_str)
-                desc = desc.strip()
-                if 1 <= qty <= 99 and desc and not desc.isdigit():
-                    lines.append(
-                        {
-                            "description": desc.capitalize(),
-                            "quantity": qty,
-                            "unit_price": None,  # signal: needs inventory lookup
-                        }
-                    )
-
+            body = re.sub(r"(?<!\d)\+?" + re.escape(variant) + r"(?!\d)", " ", body)
+        lines, _, _ = self._parse_invoice_items(body, is_usd=is_usd)
         return lines
 
     def _extract_description(self, text: str) -> str:

@@ -1,16 +1,21 @@
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import re
 import time
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.bot.draft_store import delete_draft, load_draft, save_draft
+from app.bot.message_delivery import current_message_key, customer_delivery_status, reply_purpose
 from app.bot.whatsapp_client import WhatsAppClient
 from app.core.config import settings
 from app.core.exceptions import InvoiceBalanceExhaustedError, MissingBankDetailsError
+from app.models import models
 from app.services.invoice_service import build_invoice_service
 from app.utils.currency_fmt import fmt_money, fmt_money_full, get_user_currency
 from app.utils.pii import mask_phone
@@ -39,21 +44,34 @@ class PendingPriceSession:
         return (time.time() - self.created_at) > _PRICE_TTL
 
 
-_pending_prices: dict[str, PendingPriceSession] = {}
-
-
 def get_pending_price_session(phone: str) -> PendingPriceSession | None:
-    """Get active pending-price session, or None if expired/missing."""
-    session = _pending_prices.get(phone)
-    if session and session.is_expired:
-        del _pending_prices[phone]
+    data = load_draft("prices", phone)
+    if data is None:
+        return None
+    session = PendingPriceSession(**data)
+    if session.is_expired:
+        clear_pending_price_session(phone)
         return None
     return session
 
 
 def clear_pending_price_session(phone: str) -> None:
     """Remove pending-price session for phone."""
-    _pending_prices.pop(phone, None)
+    delete_draft("prices", phone)
+
+
+def save_pending_price_session(phone: str, session: PendingPriceSession) -> None:
+    save_draft(
+        "prices",
+        phone,
+        {
+            "user_id": session.user_id,
+            "lines": session.lines,
+            "data": session.data,
+            "created_at": session.created_at,
+        },
+        _PRICE_TTL,
+    )
 
 
 class InvoiceIntentProcessor:
@@ -86,10 +104,6 @@ class InvoiceIntentProcessor:
             return
 
         invoice_service = build_invoice_service(self.db, user_id=issuer_id)
-
-        if not self._enforce_quota(invoice_service, issuer_id, sender):
-            return
-
         await self._create_invoice(invoice_service, issuer_id, sender, data, payload)
 
     @staticmethod
@@ -102,13 +116,156 @@ class InvoiceIntentProcessor:
                 return desc
         return None
 
+    def send_clarification(self, sender: str, data: dict[str, Any]) -> None:
+        question = data["clarification"]
+        if question["kind"] == "multiple_items":
+            question = question["items"][0]
+        currency = data.get("currency", "NGN")
+        if question["kind"] == "quantity_price":
+            amount = fmt_money_full(Decimal(str(question["stated_amount"])), currency, convert=False)
+            body = (
+                f"Did you mean *{question['quantity']} {question['description']}* "
+                f"for *{data.get('customer_name') or 'your customer'}*?\n"
+                f"Is {amount} the total or the price of each item?\nNothing created or charged yet."
+            )
+            buttons = [
+                {"id": "clarify_total", "title": f"{amount} total" if len(amount) <= 14 else "Use as total"},
+                {"id": "clarify_each", "title": f"{amount} each" if len(amount) <= 15 else "Use as unit price"},
+                {"id": "clarify_edit", "title": "Edit item"},
+            ]
+        elif question["kind"] == "confirm_amount":
+            total_text = fmt_money_full(Decimal(str(data["amount"])), currency, convert=False)
+            body = f"Please confirm the total: *{total_text}*.\nNothing created or charged yet."
+            buttons = [
+                {"id": "clarify_confirm", "title": "Confirm total"},
+                {"id": "clarify_edit", "title": "Edit item"},
+            ]
+        else:
+            body = (
+                "I couldn't safely work out the price or quantity. "
+                "Choose *Edit item*, or send the corrected invoice.\n"
+                "Nothing created or charged yet."
+            )
+            buttons = [{"id": "clarify_edit", "title": "Edit item"}]
+        if not self.client.send_interactive_buttons(sender, body, buttons):
+            self.client.send_text(sender, body + "\nReply *total*, *each*, or *edit*. Type *cancel draft* to stop.")
+
+    async def handle_clarification(self, sender: str, text: str) -> bool:
+        draft = load_draft("clarification", sender)
+        if draft is None:
+            return False
+        if draft["user_id"] != self._resolve_issuer_id(sender):
+            self.client.send_text(sender, "This draft is not linked to your current account. Nothing was changed.")
+            return True
+        data = draft["data"]
+        choice = text.strip().lower().removeprefix("clarify_")
+        if choice in {"cancel", "cancel draft"}:
+            delete_draft("clarification", sender)
+            self.client.send_text(sender, "Draft cancelled. No invoice created or fee charged.")
+            return True
+        if choice in {"edit", "edit item"}:
+            from app.bot.onboarding_flow import start_guided_invoice
+
+            start_guided_invoice(
+                self.client,
+                sender,
+                draft["user_id"],
+                customer_name=data.get("customer_name"),
+                customer_phone=data.get("customer_phone"),
+                description=self._best_description(data),
+                db=self.db,
+                currency=data.get("currency", "NGN"),
+            )
+            delete_draft("clarification", sender)
+            return True
+        if re.match(r"^(?:invoice|bill|charge)\b", choice):
+            from app.bot.nlp_service import NLPService
+
+            parsed = NLPService().parse_text(text, caller_currency=data.get("currency", "NGN"))
+            if parsed.intent == "create_invoice":
+                corrected = dict(parsed.entities)
+                for field_name in ("customer_name", "customer_phone", "customer_email"):
+                    if not corrected.get(field_name) or corrected[field_name] == "Customer":
+                        corrected[field_name] = data.get(field_name)
+                service = build_invoice_service(self.db, user_id=draft["user_id"])
+                invoice = await self._create_invoice(service, draft["user_id"], sender, corrected, {})
+                if invoice is not None:
+                    delete_draft("clarification", sender)
+                return True
+        question = data["clarification"]
+        remaining_questions = []
+        if question["kind"] == "multiple_items":
+            remaining_questions = question["items"][1:]
+            question = question["items"][0]
+        if question["kind"] == "quantity_price" and choice in {"total", "each"}:
+            quantity = int(question["quantity"])
+            amount = Decimal(str(question["stated_amount"]))
+            unit_price = amount if choice == "each" else amount / quantity
+            if unit_price != unit_price.quantize(Decimal("0.01")):
+                self.client.send_text(
+                    sender,
+                    "That total cannot be split evenly to two decimal places. "
+                    "Choose *edit* to change the item, quantity or price. Nothing has been charged.",
+                )
+                return True
+            lines = list(data["lines"])
+            index = question.get("line_index", 0)
+            lines[index] = {
+                **lines[index],
+                "description": question["description"],
+                "quantity": quantity,
+                "unit_price": unit_price,
+            }
+            data["lines"] = lines
+            if remaining_questions:
+                data["clarification"] = (
+                    remaining_questions[0]
+                    if len(remaining_questions) == 1
+                    else {"kind": "multiple_items", "items": remaining_questions}
+                )
+                save_draft("clarification", sender, {"user_id": draft["user_id"], "data": data}, _PRICE_TTL)
+                self.send_clarification(sender, data)
+                return True
+            data["amount"] = sum(
+                Decimal(str(line["unit_price"])) * line.get("quantity", 1)
+                for line in lines
+                if line.get("unit_price") is not None
+            )
+        elif question["kind"] == "confirm_amount" and choice in {"confirm", "confirm total", "yes"}:
+            data["amount_confirmed"] = True
+        else:
+            self.send_clarification(sender, data)
+            return True
+        data.pop("clarification")
+        service = build_invoice_service(self.db, user_id=draft["user_id"])
+        invoice = await self._create_invoice(service, draft["user_id"], sender, data, {})
+        if invoice is not None:
+            delete_draft("clarification", sender)
+        return True
+
+    def resume_created_invoice(self, sender: str, invoice: models.Invoice) -> None:
+        """Recover notification work without replaying a financial operation."""
+        data = {"customer_phone": invoice.customer.phone if invoice.customer else None}
+        service = build_invoice_service(self.db, user_id=invoice.issuer_id)
+        with reply_purpose("invoice.customer"):
+            pending = self._notify_customer(invoice, data, invoice.issuer_id) if data["customer_phone"] else False
+        with reply_purpose("invoice.receipt"):
+            self._notify_business(
+                sender,
+                invoice,
+                service,
+                invoice.issuer_id,
+                whatsapp_pending=pending,
+                no_contact_info=not data["customer_phone"],
+            )
+
     def _enforce_quota(self, invoice_service, issuer_id: int, sender: str) -> bool:
         """Check invoice balance before creating invoice. Returns (can_create, balance)."""
         try:
             quota_check = invoice_service.check_invoice_quota(issuer_id)
         except Exception as exc:  # noqa: BLE001
             logger.error("Failed to check quota: %s", exc)
-            return True
+            raise
 
         # Don't show warning here - we'll show remaining count AFTER successful creation
         # This prevents confusing UX when invoice creation succeeds
@@ -161,13 +318,41 @@ class InvoiceIntentProcessor:
         sender: str,
         data: dict[str, Any],
         payload: dict[str, Any],
-    ) -> None:
+    ) -> models.Invoice | None:
+        source_key = current_message_key()
+        data = dict(data)
+        if source_key:
+            existing = (
+                self.db.query(models.Invoice)
+                .filter(
+                    models.Invoice.issuer_id == issuer_id,
+                    models.Invoice.source_message_key == source_key,
+                )
+                .one_or_none()
+            )
+            if existing is not None:
+                self.resume_created_invoice(sender, existing)
+                return existing
+        if data.get("amount") is not None:
+            data["amount"] = Decimal(str(data["amount"]))
+        if isinstance(data.get("due_date"), str):
+            due_date = dt.datetime.fromisoformat(data["due_date"])
+            data["due_date"] = due_date.replace(tzinfo=due_date.tzinfo or dt.timezone.utc)
+        if source_key:
+            data["source_message_key"] = source_key
+        if data.get("clarification"):
+            save_draft("clarification", sender, {"user_id": issuer_id, "data": data}, _PRICE_TTL)
+            self.send_clarification(sender, data)
+            return
         # ── Resolve prices from inventory for quantity-only items ──
         amount = data.get("amount", 0)
         lines = data.get("lines", [])
         needs_price = any(line.get("unit_price") is None for line in lines)
 
-        if needs_price and lines:
+        has_named_items = any(
+            (line.get("description") or "").strip().lower() not in {"", "item", "service"} for line in lines
+        )
+        if needs_price and lines and has_named_items:
             resolved = self._resolve_prices_from_inventory(
                 issuer_id,
                 lines,
@@ -177,8 +362,6 @@ class InvoiceIntentProcessor:
             if resolved is None:
                 return  # error already sent to user
             data["lines"] = resolved
-            from decimal import Decimal
-
             amount = sum(Decimal(str(line["unit_price"])) * line.get("quantity", 1) for line in resolved)
             data["amount"] = amount
 
@@ -189,26 +372,18 @@ class InvoiceIntentProcessor:
             # already extracted (name, phone). That's friendlier than
             # dumping a rigid format guide and forcing the user to start
             # over.
-            try:
-                from app.bot.onboarding_flow import start_guided_invoice
+            from app.bot.onboarding_flow import start_guided_invoice
 
-                start_guided_invoice(
-                    self.client,
-                    sender,
-                    issuer_id,
-                    customer_name=data.get("customer_name") or None,
-                    customer_phone=data.get("customer_phone") or None,
-                    description=self._best_description(data),
-                )
-            except Exception:
-                logger.exception("Failed to start guided invoice flow for %s", sender)
-                self.client.send_text(
-                    sender,
-                    "👋 Let's create your invoice!\n\n"
-                    "Just tell me:\n"
-                    "`Invoice [Name] [Phone], [Amount] [Item]`\n\n"
-                    "📋 *Example:* `Invoice Joy 08012345678, 12000 wig`",
-                )
+            start_guided_invoice(
+                self.client,
+                sender,
+                issuer_id,
+                customer_name=data.get("customer_name") or None,
+                customer_phone=data.get("customer_phone") or None,
+                description=self._best_description(data),
+                db=self.db,
+                currency=data.get("currency", "NGN"),
+            )
             return
 
         # Currency-aware minimum: $1 for USD, ₦100 for NGN
@@ -237,17 +412,19 @@ class InvoiceIntentProcessor:
         # ── Guard: missing customer name ──
         customer_name = data.get("customer_name", "")
         if not customer_name or customer_name == "Customer":
-            self.client.send_text(
+            from app.bot.onboarding_flow import start_guided_invoice
+
+            start_guided_invoice(
+                self.client,
                 sender,
-                "❌ I couldn't find a customer name.\n\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n"
-                "✅ *CORRECT FORMAT:*\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                "`Invoice [Name] [Phone], [Amount] [Item]`\n\n"
-                "📋 *EXAMPLES:*\n"
-                "• `Invoice Joy 08012345678, 12000 wig`\n"
-                "• `Invoice Ada 5000 braids`\n\n"
-                "💡 *TIP:* Customer name comes right after the word 'Invoice'",
+                issuer_id,
+                customer_phone=data.get("customer_phone"),
+                description=self._best_description(data),
+                amount=float(amount),
+                lines=data.get("lines"),
+                due_date=data.get("due_date"),
+                db=self.db,
+                currency=inv_currency,
             )
             return
 
@@ -283,7 +460,7 @@ class InvoiceIntentProcessor:
             is_suspicious = True
             suspicious_reason = "unusually large amount"
 
-        if is_suspicious:
+        if is_suspicious and not data.get("amount_confirmed"):
             logger.warning(
                 "Suspicious invoice amount %s%s (%s) - raw data: %s",
                 "$" if inv_currency == "USD" else "₦",
@@ -291,23 +468,13 @@ class InvoiceIntentProcessor:
                 suspicious_reason,
                 data,
             )
-            currency = get_user_currency(self.db, issuer_id)
-            # Send format reminder but continue with creation (user may know what they're doing)
-            self.client.send_text(
-                sender,
-                f"⚠️ Heads up: The total is {fmt_money_full(amount, currency)}\n\n"
-                "If this looks wrong, cancel and try again with this format:\n\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n"
-                "✅ *CORRECT FORMAT:*\n"
-                "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                "`Invoice [Name] [Phone] [Amount] [Item], [Amount] [Item]`\n\n"
-                "📋 *EXAMPLES:*\n"
-                "• `Invoice Joy 08012345678 11000 Design, 10000 Printing, 1000 Delivery`\n"
-                "• `Invoice Ada 08098765432 5000 braids, 2000 gel`\n\n"
-                "💡 *TIP:* Put amount BEFORE item name, separate items with commas\n\n"
-                "Creating invoice anyway...",
-            )
+            data["clarification"] = {"kind": "confirm_amount"}
+            save_draft("clarification", sender, {"user_id": issuer_id, "data": data}, _PRICE_TTL)
+            self.send_clarification(sender, data)
+            return
 
+        if not self._enforce_quota(invoice_service, issuer_id, sender):
+            return None
         try:
             data["channel"] = "whatsapp"
             invoice = invoice_service.create_invoice(issuer_id=issuer_id, data=data)
@@ -340,115 +507,10 @@ class InvoiceIntentProcessor:
                 "Once done, come back and send your invoice again! 🚀",
             )
             return
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Failed to create invoice")
-            error_msg = str(exc).lower()
-
-            # Invoice balance exhausted (fallback string check)
-            if "invoice_balance_exhausted" in error_msg or "inv005" in error_msg:
-                self.client.send_text(
-                    sender,
-                    "🚫 *Your invoice wallet is too low.*\n\n"
-                    "Top up to keep creating invoices:\n"
-                    "• ₦1,250 · ₦5,000 · ₦20,000\n\n"
-                    "Or share your storefront so customers order & pay you online.\n\n"
-                    "Top up: suoops.com/dashboard/billing/purchase",
-                )
-            # Missing amount
-            elif "amount" in error_msg or data.get("amount", 0) == 0:
-                self.client.send_text(
-                    sender,
-                    "❌ I couldn't find a valid amount in your message.\n\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n"
-                    "✅ *CORRECT FORMAT:*\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                    "`Invoice [Name] [Phone], [Amount] [Item]`\n\n"
-                    "📱 *WITH PHONE:*\n"
-                    "• `Invoice Joy 08012345678, 12000 wig`\n"
-                    "• `Invoice Ada 08098765432, 5000 braids, 2000 gel`\n\n"
-                    "📝 *WITHOUT PHONE:*\n"
-                    "• `Invoice Joy 12000 wig`\n"
-                    "• `Invoice Mike 8000 shirt`\n\n"
-                    "💡 *TIP:* The amount must be at least ₦100",
-                )
-            # Missing customer name
-            elif (
-                "customer" in error_msg
-                or "name" in error_msg
-                or not data.get("customer_name")
-                or data.get("customer_name") == "Customer"
-            ):
-                self.client.send_text(
-                    sender,
-                    "❌ Please include a customer name.\n\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n"
-                    "✅ *CORRECT FORMAT:*\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                    "`Invoice [Name] [Phone], [Amount] [Item]`\n\n"
-                    "📋 *EXAMPLES:*\n"
-                    "• `Invoice Joy 08012345678, 12000 wig`\n"
-                    "• `Invoice Ada 5000 braids` (no phone)\n"
-                    "• `Invoice Mike 08091234567, 25000 consulting`\n\n"
-                    "💡 *TIP:* Customer name should come right after 'Invoice'",
-                )
-            # Database errors
-            elif "not-null" in error_msg or "constraint" in error_msg:
-                self.client.send_text(
-                    sender,
-                    "❌ Something was missing from your invoice.\n\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n"
-                    "✅ *CORRECT FORMAT:*\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                    "`Invoice [Name] [Phone], [Amount] [Item]`\n\n"
-                    "📋 *COMPLETE EXAMPLES:*\n"
-                    "• `Invoice Joy 08012345678, 12000 wig`\n"
-                    "• `Invoice Ada 08098765432, 5000 braids, 2000 gel`\n"
-                    "• `Invoice Mike 25000 consulting`\n\n"
-                    "💡 *TIP:* Type *help* to see the full guide",
-                )
-            # Connection errors
-            elif "connection" in error_msg or "timeout" in error_msg:
-                self.client.send_text(sender, "❌ Network issue. Please try again in a moment.")
-            # Missing bank details (fallback string check)
-            elif "bank" in error_msg or "inv004" in error_msg:
-                self.client.send_text(
-                    sender,
-                    "🏦 *Please add your bank details first!*\n\n"
-                    "Your invoice message is correct ✅ but I need your bank "
-                    "account info to include on the invoice.\n\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n"
-                    "📱 *How to add:*\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                    "1. Go to suoops.com/dashboard/settings\n"
-                    "2. Add your *Bank Name*\n"
-                    "3. Add your *Account Number*\n"
-                    "4. Add your *Account Name*\n\n"
-                    "Once done, come back and send your invoice again! 🚀",
-                )
-            # Generic fallback - provide comprehensive guide
-            else:
-                self.client.send_text(
-                    sender,
-                    "❌ Sorry, I couldn't create that invoice.\n\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n"
-                    "✅ *CORRECT FORMAT:*\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                    "`Invoice [Name] [Phone], [Amount] [Item]`\n\n"
-                    "📱 *WITH PHONE NUMBER:*\n"
-                    "• `Invoice Joy 08012345678, 12000 wig`\n"
-                    "• `Invoice Ada 08098765432, 5000 braids, 2000 gel`\n\n"
-                    "📝 *WITHOUT PHONE:*\n"
-                    "• `Invoice Joy 12000 wig`\n"
-                    "• `Invoice Mike 25000 consulting`\n\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n"
-                    "💡 *TIPS:*\n"
-                    "━━━━━━━━━━━━━━━━━━━━━\n\n"
-                    "• Use the word 'Invoice' to start\n"
-                    "• Include customer name, amount, and item description\n"
-                    "• Phone number is optional but needed for WhatsApp notifications\n"
-                    "• Type *help* anytime for the full guide",
-                )
-            return
+        except Exception:
+            self.db.rollback()
+            logger.exception("Invoice creation failed; this is not a formatting error")
+            raise
 
         # Send notifications via all channels (Email only - WhatsApp handled separately by _notify_customer)
         customer_email = data.get("customer_email")
@@ -468,14 +530,13 @@ class InvoiceIntentProcessor:
             except Exception as exc:
                 logger.error("Failed to send invoice email: %s", exc)
 
-        whatsapp_pending = self._notify_customer(invoice, data, issuer_id) if customer_phone else False
-        # If WhatsApp went out and isn't waiting on a reply (doc template delivered
-        # the PDF, or a full message was sent), record it as a completed channel.
-        if customer_phone and not whatsapp_pending:
-            results["whatsapp"] = True
-        self._notify_business(
-            sender, invoice, invoice_service, issuer_id, customer_email, results, whatsapp_pending, no_contact_info
-        )
+        with reply_purpose("invoice.customer"):
+            whatsapp_pending = self._notify_customer(invoice, data, issuer_id) if customer_phone else False
+        with reply_purpose("invoice.receipt"):
+            self._notify_business(
+                sender, invoice, invoice_service, issuer_id, customer_email, results, whatsapp_pending, no_contact_info
+            )
+        return invoice
 
     def _notify_business(
         self,
@@ -540,58 +601,16 @@ class InvoiceIntentProcessor:
             icon = "📉" if wallet_naira < 500 else "👛"
             business_message += f"{icon} Wallet: ₦{wallet_naira:,.0f}\n"
 
-        # Show notification status
+        source_key = current_message_key()
+        customer_phone = getattr(invoice.customer, "phone", None) if invoice.customer else None
+        if customer_phone:
+            delivery_status = customer_delivery_status(source_key) if source_key else "Delivery not confirmed."
+            business_message += f"\n📱 Customer WhatsApp: {delivery_status}"
+        if customer_email:
+            email_accepted = notification_results and notification_results.get("email")
+            business_message += "\n📧 Email accepted for delivery." if email_accepted else "\n📧 Email not confirmed."
         if no_contact_info:
-            business_message += (
-                "\n📝 No phone/email provided.\n"
-                "⏳ Awaiting payment confirmation.\n"
-                f"💡 Click 'Mark Paid' when customer pays: suoops.com/dashboard/invoices/{invoice.invoice_id}"
-            )
-        elif whatsapp_pending:
-            # The template we sent already carries the payment details (bank
-            # details or a pay-online link). Only the PDF document waits for the
-            # customer to reply (a WhatsApp first-message rule), so don't imply
-            # they must reply before they can pay.
-            from app.utils.invoice_delivery import (
-                invoice_has_contact,
-                is_online_only,
-            )
-
-            issuer = getattr(invoice, "issuer", None)
-            online_only = (
-                is_online_only(
-                    issuer,
-                    has_contact=invoice_has_contact(invoice),
-                    channel=getattr(invoice, "channel", None),
-                )
-                if issuer
-                else False
-            )
-            if online_only:
-                business_message += (
-                    "\n📱 WhatsApp sent with a pay-online link!\n"
-                    "💳 Your customer can pay right away — no reply needed.\n"
-                    "💡 The invoice PDF arrives once they reply to the message."
-                )
-            else:
-                business_message += (
-                    "\n📱 WhatsApp sent with payment details!\n"
-                    "💳 Your customer can pay now with the details in the message.\n"
-                    "💡 The invoice PDF arrives once they reply (first-time customers)."
-                )
-        elif notification_results:
-            sent_channels = []
-            if notification_results.get("email"):
-                sent_channels.append("📧 Email")
-            if notification_results.get("whatsapp"):
-                sent_channels.append("💬 WhatsApp")
-
-            if sent_channels:
-                business_message += f"\n✉️ Sent via: {', '.join(sent_channels)}"
-        elif customer_email:
-            business_message += "\n📧 Notifications sent to customer!"
-        else:
-            business_message += "\n✅ Full invoice sent to customer via WhatsApp!"
+            business_message += "\nNo customer contact supplied. Share the invoice link below."
 
         # Append low-wallet nudge to the same message (saves an API call)
         if wallet_naira is not None and wallet_naira < 500:
@@ -599,23 +618,11 @@ class InvoiceIntentProcessor:
                 f"\n⚠️ Wallet low: ₦{wallet_naira:,.0f}.\n" "💳 Top up → suoops.com/dashboard/billing/purchase"
             )
 
-        # Inline the "create another?" hint to avoid splitting the
-        # post-creation feedback across multiple chat bubbles.
         business_message += (
-            "\n\n💡 _Want to create another? Just type your next one — e.g._\n"
-            "`Invoice Ade 08012345678, 10000 design work`"
+            f"\n\nView or share: {settings.FRONTEND_URL.rstrip('/')}/dashboard/invoices/{invoice.invoice_id}"
         )
 
         self.client.send_text(sender, business_message)
-
-        # Send invoice PDF as document (better UX than URL link)
-        if invoice.pdf_url and invoice.pdf_url.startswith("http"):
-            self.client.send_document(
-                sender,
-                invoice.pdf_url,
-                f"Invoice_{invoice.invoice_id}.pdf",
-                f"📄 Invoice {short_id} — {fmt_money_full(invoice.amount, inv_currency, convert=False)}",
-            )
 
     def _notify_customer(self, invoice, data: dict[str, Any], issuer_id: int) -> bool:
         """
@@ -1326,7 +1333,7 @@ class InvoiceIntentProcessor:
             ],
             data={k: v for k, v in data.items() if k not in ("lines", "amount")},
         )
-        _pending_prices[sender] = session
+        save_pending_price_session(sender, session)
         self.send_price_prompt(sender, session)
 
     def send_price_prompt(self, sender: str, session: PendingPriceSession) -> None:
@@ -1395,12 +1402,12 @@ class InvoiceIntentProcessor:
         data["lines"] = resolved_lines
         data["amount"] = total
 
-        clear_pending_price_session(sender)
-
         issuer_id = session.user_id
         invoice_service = build_invoice_service(self.db, user_id=issuer_id)
         if self._enforce_quota(invoice_service, issuer_id, sender):
-            await self._create_invoice(invoice_service, issuer_id, sender, data, {})
+            invoice = await self._create_invoice(invoice_service, issuer_id, sender, data, {})
+            if invoice is not None:
+                clear_pending_price_session(sender)
 
         return True
 

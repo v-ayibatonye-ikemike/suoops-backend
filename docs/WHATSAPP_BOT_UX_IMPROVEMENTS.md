@@ -1,4 +1,69 @@
-# WhatsApp Bot UX Improvements - Invoice Format Guidance
+# WhatsApp Bot UX Improvements
+
+## Conversational invoicing and reliable processing (December 2026)
+
+This supersedes the older format-guide behavior documented below. Internal
+failures must not be described as mistakes in the customer's message.
+
+### Merchant experience
+
+- Text and transcribed voice use the same conversation router, linked account,
+  currency, drafts, and corrections. A short voice reply can answer a draft question.
+- Natural invoices accept common punctuation, currency formats, shorthand amounts,
+  quantities, explicit unit prices/totals, and supported Nigerian Pidgin.
+  Product identifiers such as `iPhone15` are not treated as quantities.
+- `4 shirts at 6000 each` means four units and a total of 24,000.
+  `6000 shirts4` instead asks whether 6,000 is the total or unit price.
+  Nothing is created or charged until the ambiguity is resolved.
+- Multiple ambiguous items are clarified one at a time without discarding clear
+  lines. Conflicting or indivisible monetary values require correction, not guessing.
+- Guided drafts and carts keep unrelated fields when editing. `continue` resumes
+  the next step; `cancel draft` removes drafts, not previously created invoices.
+- Creation produces one merchant summary with a view/share link. Creation,
+  notification queuing, provider acceptance, delivery, and failure are distinct.
+  Send `delivery` to check the latest WhatsApp-created invoice's customer notification.
+
+### Processing and delivery guarantees
+
+- Apply migration `20261208_whatsapp_reliability` before starting updated API,
+  worker, and beat services. Keep Celery beat running.
+- Signed Meta callbacks are split into individual messages and receipts and stored
+  before HTTP acknowledgement. Broker outages leave durable pending work; there is
+  no synchronous webhook execution or process-local fallback queue.
+- Database leases prevent concurrent handling of the same message and serialize
+  each business/phone conversation. Recovery runs every minute and reclaims expired
+  leases. Unexpected bugs are not automatically replayed five times.
+- A merchant-scoped source-message key makes invoice creation idempotent beyond the
+  old content-matching window. The invoice and wallet charge commit together.
+  Distinct message IDs intentionally represent distinct sales, even with identical text.
+- Bot replies use a durable outbox and stable operation/purpose keys across retries.
+  Outgoing text, templates, documents, images, buttons, and lists are covered.
+  OTP APIs that require an immediate provider message ID retain their direct API.
+- Explicit rate-limit rejection and connection-establishment timeouts can retry.
+  A read timeout, lost response, interrupted sender, or ambiguous server response
+  becomes `uncertain`: do not blindly resend it. Status callbacks reconcile the
+  provider ID and opaque outbox reference. `sent` means provider acceptance, not delivery.
+- Inspect `whatsapp_inbound` states/errors and `whatsapp_outbound` states/errors
+  during incidents. Resolve `uncertain` outcomes with provider receipts/logs before
+  any operator-approved resend; never ask merchants to recreate an existing invoice.
+  Customer templates and messaging-window requirements still apply.
+- Completed/failed callback content and known delivery content are cleared after
+  seven days. Completed/failed inbox identities and all outbox records expire after
+  thirty days. Pending/processing inbox records remain until resolved, so monitor
+  overdue work and storage growth. Invoice source keys remain with invoices.
+  Drafts have their own TTL.
+  Do not put customer payloads or access tokens into incident reports.
+
+### Regression coverage
+
+Focused suites cover the reported input, quantity/price arithmetic, input replay,
+concurrent claims, expired leases, atomic wallet effects, distinct identical sales,
+delivery uncertainty, receipt reconciliation, account ownership, persistent drafts,
+and correction behavior. Run them with the repository's existing pytest runner.
+
+---
+
+## Historical format-guidance implementation
 
 **Date:** December 30, 2024  
 **Status:** ✅ Implemented and Tested

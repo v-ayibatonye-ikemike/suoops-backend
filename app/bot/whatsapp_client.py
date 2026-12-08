@@ -16,6 +16,24 @@ logger = logging.getLogger(__name__)
 class WhatsAppClient:
     """WhatsApp Cloud API client for sending messages and downloading media."""
 
+    def _queue_message(self, to: str, kind: str, content: dict[str, Any]) -> bool | None:
+        from app.bot.message_delivery import current_message_key, queue_reply
+
+        if current_message_key() is None:
+            return None
+        recipient = self._clean_recipient(to)
+        if not recipient:
+            logger.error("Cannot queue WhatsApp %s: invalid recipient", kind)
+            return False
+        return queue_reply(
+            {
+                "messaging_product": "whatsapp",
+                "to": recipient,
+                "type": kind,
+                kind: content,
+            }
+        )
+
     @staticmethod
     def _is_test_mode() -> bool:
         # Keep tests hermetic: never hit real WhatsApp APIs under pytest.
@@ -93,7 +111,10 @@ class WhatsAppClient:
             return False
 
     def send_text(self, to: str, body: str) -> bool:
-        """Send a plain text message. Returns True on success, False on failure."""
+        """Return True when durably queued (inbound bot) or accepted by Meta."""
+        queued = self._queue_message(to, "text", {"body": body})
+        if queued is not None:
+            return queued
         if self._is_test_mode():
             logger.info("[WHATSAPP][TEST] Would send text to %s: %s", to, body[:200])
             return True
@@ -141,6 +162,12 @@ class WhatsAppClient:
 
         Returns True on success, False on failure.
         """
+        queued_document: dict[str, Any] = {"filename": filename, "link" if "://" in url else "id": url}
+        if caption:
+            queued_document["caption"] = caption
+        queued = self._queue_message(to, "document", queued_document)
+        if queued is not None:
+            return queued
         if self._is_test_mode():
             logger.info("[WHATSAPP DOC][TEST] Would send to %s: %s (%s)", to, filename, url)
             return True
@@ -191,6 +218,12 @@ class WhatsAppClient:
 
         Returns True on success, False on failure.
         """
+        queued_image: dict[str, Any] = {"link" if "://" in url else "id": url}
+        if caption:
+            queued_image["caption"] = caption
+        queued = self._queue_message(to, "image", queued_image)
+        if queued is not None:
+            return queued
         if self._is_test_mode():
             logger.info("[WHATSAPP IMG][TEST] Would send to %s: %s", to, url)
             return True
@@ -275,6 +308,12 @@ class WhatsAppClient:
         :meth:`send_template_with_id` if you need the returned wamid (e.g. to
         correlate delivery-status webhooks).
         """
+        template: dict[str, Any] = {"name": template_name, "language": {"code": language}}
+        if components:
+            template["components"] = components
+        queued = self._queue_message(to, "template", template)
+        if queued is not None:
+            return queued
         wamid = self.send_template_with_id(to, template_name, language, components)
         if wamid is None:
             return False
@@ -443,6 +482,26 @@ class WhatsAppClient:
         Returns:
             True if sent successfully
         """
+        queued_sections = []
+        remaining_rows = 10
+        for section in sections:
+            if remaining_rows <= 0:
+                break
+            rows = section.get("rows", [])[:remaining_rows]
+            queued_sections.append({**section, "rows": rows})
+            remaining_rows -= len(rows)
+        queued_list: dict[str, Any] = {
+            "type": "list",
+            "body": {"text": body},
+            "action": {"button": button_text[:20], "sections": queued_sections},
+        }
+        if header:
+            queued_list["header"] = {"type": "text", "text": header}
+        if footer:
+            queued_list["footer"] = {"text": footer}
+        queued = self._queue_message(to, "interactive", queued_list)
+        if queued is not None:
+            return queued
         if self._is_test_mode():
             logger.info("[WHATSAPP LIST][TEST] Would send list to %s: %s", to, body[:100])
             return True
@@ -526,6 +585,23 @@ class WhatsAppClient:
         Returns:
             True if sent successfully
         """
+        queued_buttons: dict[str, Any] = {
+            "type": "button",
+            "body": {"text": body},
+            "action": {
+                "buttons": [
+                    {"type": "reply", "reply": {"id": button["id"], "title": button["title"][:20]}}
+                    for button in buttons[:3]
+                ]
+            },
+        }
+        if header:
+            queued_buttons["header"] = {"type": "text", "text": header}
+        if footer:
+            queued_buttons["footer"] = {"text": footer}
+        queued = self._queue_message(to, "interactive", queued_buttons)
+        if queued is not None:
+            return queued
         if self._is_test_mode():
             logger.info("[WHATSAPP BUTTONS][TEST] Would send to %s: %s", to, body[:80])
             return True

@@ -13,6 +13,22 @@ jobs:
   release:
     name: production-release-checks
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: suoops_bot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      WHATSAPP_TEST_DATABASE_URL: postgresql+psycopg2://postgres:postgres@localhost:5432/suoops_bot_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -29,6 +45,11 @@ jobs:
           tests/test_invoice_delivery_status.py
           tests/test_notification_facade.py
           tests/test_production_cors.py
+          tests/test_whatsapp_reliability.py
+          tests/test_whatsapp_postgres.py
+          tests/test_invoice_natural_language.py
+          tests/test_guided_draft_edits.py
+          tests/test_pending_price_flow.py
       - name: Validate deployment scripts
         run: |
           bash -n deploy/automation/github-deploy.sh deploy/automation/install-runner.sh

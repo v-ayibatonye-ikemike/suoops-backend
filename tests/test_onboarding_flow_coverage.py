@@ -1,9 +1,7 @@
 """Coverage-focused tests for app/bot/onboarding_flow.py.
 
 Drives the guided first-invoice state machine (customer_name → amount →
-phone → review → done) with a mocked WhatsApp client. Redis is patched to
-None so all session state stays in the in-memory fallback dict, keeping the
-tests fast and deterministic.
+phone → review) with a mocked WhatsApp client and shared fake Redis.
 """
 
 from __future__ import annotations
@@ -35,9 +33,8 @@ from app.bot.onboarding_flow import (
 
 
 @pytest.fixture(autouse=True)
-def _no_redis(monkeypatch):
-    """Force the in-memory fallback store (no Redis round-trips)."""
-    monkeypatch.setattr(ob, "_redis", lambda: None)
+def _shared_redis(product_cart_store):
+    """Keep process caches isolated; Redis remains authoritative."""
     ob._sessions.clear()
     yield
     ob._sessions.clear()
@@ -105,7 +102,7 @@ def test_lookup_customer_phone_swallows_errors():
 def test_start_get_and_clear_session():
     session = start_onboarding("2348010000000", user_id=7)
     assert session.user_id == 7
-    assert get_onboarding_session("2348010000000") is session
+    assert get_onboarding_session("2348010000000") == session
     clear_onboarding("2348010000000")
     assert get_onboarding_session("2348010000000") is None
 
@@ -113,6 +110,7 @@ def test_start_get_and_clear_session():
 def test_get_session_expired_returns_none():
     session = start_onboarding("2348010000001", user_id=7)
     session.updated_at -= 10_000  # older than the 30-min TTL
+    ob._save_session("2348010000001", session)
     assert get_onboarding_session("2348010000001") is None
 
 
@@ -300,7 +298,7 @@ def test_handle_amount_single_item():
     session = OnboardingSession(user_id=1, customer_name="Joy", step="amount")
     _handle_amount(session, client, "234801", "5000 wig")
     assert session.amount == 5000
-    assert session.description == "wig"
+    assert session.description.lower() == "wig"
     assert session.step == "phone"
 
 
@@ -316,7 +314,8 @@ def test_handle_amount_no_number():
     client = _client()
     session = OnboardingSession(user_id=1, customer_name="Joy", step="amount")
     _handle_amount(session, client, "234801", "just some words")
-    assert "couldn't find an amount" in _last_text(client)
+    assert "specify the price clearly" in _last_text(client)
+    assert session.amount == 0
 
 
 def test_handle_amount_with_existing_phone_jumps_to_review():
@@ -388,7 +387,7 @@ def test_handle_review_confirm_returns_invoice_data():
     assert result["customer_name"] == "Joy"
     assert result["amount"] == 5000
     assert result["lines"][0]["unit_price"] == 5000
-    assert "234801" not in ob._sessions
+    assert session.step == "review"
 
 
 def test_handle_review_confirm_with_lines():
@@ -407,7 +406,7 @@ def test_handle_review_confirm_with_lines():
     assert len(result["lines"]) == 2
 
 
-def test_handle_review_edit_resets_flow():
+def test_handle_review_edit_preserves_values_and_selects_field():
     client = _client()
     session = OnboardingSession(
         user_id=1,
@@ -417,8 +416,9 @@ def test_handle_review_edit_resets_flow():
     )
     result = _handle_review(session, client, "234801", "edit")
     assert result is None
-    assert session.step == "customer_name"
-    assert session.customer_name == ""
+    assert session.step == "edit_field"
+    assert session.customer_name == "Joy"
+    assert session.amount == 5000
 
 
 def test_handle_review_cancel():

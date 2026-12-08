@@ -14,9 +14,9 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from app.bot.invoice_intent_processor import (
     InvoiceIntentProcessor,
     PendingPriceSession,
-    _pending_prices,
     clear_pending_price_session,
     get_pending_price_session,
+    save_pending_price_session,
 )
 from app.bot.nlp_service import NLPService
 
@@ -37,43 +37,35 @@ def _make_processor() -> tuple[InvoiceIntentProcessor, Mock]:
 
 
 class TestPendingPriceSession:
-    def setup_method(self):
-        _pending_prices.clear()
-
-    def teardown_method(self):
-        _pending_prices.clear()
-
     def test_store_and_retrieve(self):
         session = PendingPriceSession(
             user_id=1,
             lines=[{"description": "wig", "quantity": 5}],
             data={"customer_name": "Tonye"},
         )
-        _pending_prices["2348012345678"] = session
-        assert get_pending_price_session("2348012345678") is session
+        save_pending_price_session("2348012345678", session)
+        assert get_pending_price_session("2348012345678") == session
 
     def test_missing_returns_none(self):
         assert get_pending_price_session("9999999") is None
 
     def test_expired_returns_none(self):
-        session = PendingPriceSession(
-            user_id=1,
-            lines=[{"description": "wig", "quantity": 5}],
-            data={},
-        )
-        session.created_at -= 1000  # expired (> 900s TTL)
-        _pending_prices["2348012345678"] = session
-        assert get_pending_price_session("2348012345678") is None
-        assert "2348012345678" not in _pending_prices
+        # Redis expiry removes the stored entry rather than mutating a local cache.
+        with patch("app.bot.invoice_intent_processor.load_draft", return_value=None) as load:
+            assert get_pending_price_session("2348012345678") is None
+        load.assert_called_once_with("prices", "2348012345678")
 
     def test_clear_session(self):
-        _pending_prices["2348012345678"] = PendingPriceSession(
-            user_id=1,
-            lines=[],
-            data={},
+        save_pending_price_session(
+            "2348012345678",
+            PendingPriceSession(
+                user_id=1,
+                lines=[],
+                data={},
+            ),
         )
         clear_pending_price_session("2348012345678")
-        assert "2348012345678" not in _pending_prices
+        assert get_pending_price_session("2348012345678") is None
 
 
 # ── Price reply parsing tests ────────────────────────────────────
@@ -165,12 +157,6 @@ class TestParsePriceReply:
 
 
 class TestStartPendingPriceSession:
-    def setup_method(self):
-        _pending_prices.clear()
-
-    def teardown_method(self):
-        _pending_prices.clear()
-
     def test_stores_session_and_sends_prompt(self):
         proc, client = _make_processor()
         lines = [
@@ -196,7 +182,7 @@ class TestStartPendingPriceSession:
             )
 
         # Session stored
-        session = _pending_prices.get("2348012345678")
+        session = get_pending_price_session("2348012345678")
         assert session is not None
         assert session.user_id == 1
         assert len(session.lines) == 2
@@ -216,12 +202,6 @@ class TestStartPendingPriceSession:
 
 
 class TestHandlePriceReply:
-    def setup_method(self):
-        _pending_prices.clear()
-
-    def teardown_method(self):
-        _pending_prices.clear()
-
     def test_no_session_returns_false(self):
         proc, _ = _make_processor()
         result = asyncio.run(
@@ -234,13 +214,16 @@ class TestHandlePriceReply:
         sender = "2348012345678"
 
         # Set up pending session
-        _pending_prices[sender] = PendingPriceSession(
-            user_id=42,
-            lines=[
-                {"description": "wig", "quantity": 5},
-                {"description": "shoe", "quantity": 10},
-            ],
-            data={"customer_name": "Tonye", "customer_phone": "08078557662"},
+        save_pending_price_session(
+            sender,
+            PendingPriceSession(
+                user_id=42,
+                lines=[
+                    {"description": "wig", "quantity": 5},
+                    {"description": "shoe", "quantity": 10},
+                ],
+                data={"customer_name": "Tonye", "customer_phone": "08078557662"},
+            ),
         )
 
         with (
@@ -256,7 +239,7 @@ class TestHandlePriceReply:
 
         assert result is True
         # Session cleared
-        assert sender not in _pending_prices
+        assert get_pending_price_session(sender) is None
         # Invoice created with correct data
         assert mock_create.called
         call_data = mock_create.call_args[0][3]  # 4th arg is data
@@ -270,13 +253,16 @@ class TestHandlePriceReply:
         proc, client = _make_processor()
         sender = "2348012345678"
 
-        _pending_prices[sender] = PendingPriceSession(
-            user_id=42,
-            lines=[
-                {"description": "wig", "quantity": 5},
-                {"description": "shoe", "quantity": 10},
-            ],
-            data={"customer_name": "Tonye", "customer_phone": "08078557662"},
+        save_pending_price_session(
+            sender,
+            PendingPriceSession(
+                user_id=42,
+                lines=[
+                    {"description": "wig", "quantity": 5},
+                    {"description": "shoe", "quantity": 10},
+                ],
+                data={"customer_name": "Tonye", "customer_phone": "08078557662"},
+            ),
         )
 
         result = asyncio.run(
@@ -285,7 +271,7 @@ class TestHandlePriceReply:
 
         assert result is True
         # Session NOT cleared (user can retry)
-        assert sender in _pending_prices
+        assert get_pending_price_session(sender) is not None
         # Hint sent
         msg = client.send_text.call_args[0][1]
         assert "couldn't read" in msg.lower()
@@ -295,12 +281,6 @@ class TestHandlePriceReply:
 
 
 class TestNoCatalogTriggersSession:
-    def setup_method(self):
-        _pending_prices.clear()
-
-    def teardown_method(self):
-        _pending_prices.clear()
-
     def test_no_catalog_starts_price_session(self):
         """When user has no products, _resolve_prices_from_inventory
         should start a pending-price session instead of blocking."""
@@ -338,7 +318,7 @@ class TestNoCatalogTriggersSession:
 
         assert result is None
         # Session was stored
-        session = _pending_prices.get(sender)
+        session = get_pending_price_session(sender)
         assert session is not None
         assert session.user_id == 42
         assert len(session.lines) == 2

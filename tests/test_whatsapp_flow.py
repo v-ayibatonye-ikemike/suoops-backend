@@ -267,8 +267,8 @@ class TestWhatsAppThreeWayFlow:
         messages = [call[0][1] for call in mock_client.send_text.call_args_list]
         confirm = next((m for m in messages if "✅" in m), None)
         assert confirm is not None, f"No confirmation message with ✅ found. Messages: {messages}"
-        assert "no phone/email provided" in confirm.lower()
-        assert "mark paid" in confirm.lower()
+        assert "no customer contact supplied" in confirm.lower()
+        assert "view or share" in confirm.lower()
 
 
 class TestPhoneExtraction:

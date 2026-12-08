@@ -117,9 +117,9 @@ async def test_error_message_on_missing_customer():
         print(f"\n📱 Error message sent:\n{error_message}")
 
         # Verify message contains helpful guidance
-        assert "customer name" in error_message.lower(), "Expected customer name mention"
-        assert "CORRECT FORMAT" in error_message, "Expected format guidance"
-        assert "Invoice Joy" in error_message or "Invoice Ada" in error_message, "Expected example"
+        assert "billing" in error_message.lower(), "Expected a focused customer question"
+        assert "CORRECT FORMAT" not in error_message
+        mock_service.create_invoice.assert_not_called()
 
         print("\n✅ Test passed! Helpful error message was sent.")
     finally:

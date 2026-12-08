@@ -233,8 +233,8 @@ def test_handle_customer_reply_builds_invoice_data(flow, issuer, db_session):
     assert data["customer_phone"] == "+2348012345678"
     assert data["amount"] == Decimal("10000")
     assert data["lines"][0]["product_id"] is not None
-    # cart cleared
-    assert get_cart("234801") is None
+    # Keep the draft until financial creation succeeds.
+    assert get_cart("234801") is not None
 
 
 def test_handle_customer_reply_more(flow, issuer, db_session):

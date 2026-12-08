@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 from app.bot.invoice_intent_processor import InvoiceIntentProcessor
 from app.bot.nlp_service import NLPService
 from app.bot.whatsapp_client import WhatsAppClient
 from app.core.config import settings
 from app.models import models
+from app.utils.currency_fmt import get_user_currency
 
 logger = logging.getLogger(__name__)
 
@@ -21,11 +23,13 @@ class VoiceMessageProcessor:
         nlp: NLPService,
         invoice_processor: InvoiceIntentProcessor,
         speech_service_factory: Callable[[], Any],
+        text_handler: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     ) -> None:
         self.client = client
         self.nlp = nlp
         self.invoice_processor = invoice_processor
         self._speech_service_factory = speech_service_factory
+        self._text_handler = text_handler
 
     def _check_user_has_business_plan(self, sender: str) -> tuple[bool, models.User | None]:
         """
@@ -37,23 +41,8 @@ class VoiceMessageProcessor:
         Returns:
             (has_access: bool, user: User | None)
         """
-        # Fast path: feature flag disabled – open access.
-        if not settings.FEATURE_VOICE_REQUIRES_PAID:
-            return True, None
-        # Dev/Test environments bypass gating for easier local workflows.
-        if settings.ENV.lower() not in {"prod", "production"}:
-            return True, None
-
-        normalized = sender.strip()
-        if not normalized.startswith("+"):
-            if normalized.startswith("234"):
-                normalized = f"+{normalized}"
-            elif normalized.startswith("0"):
-                normalized = f"+234{normalized[1:]}"
-            else:
-                normalized = f"+{normalized}"
-
-        user = self.invoice_processor.db.query(models.User).filter(models.User.phone == normalized).first()
+        issuer_id = self.invoice_processor._resolve_issuer_id(sender)
+        user = self.invoice_processor.db.get(models.User, issuer_id) if issuer_id is not None else None
         if not user:
             return False, None
 
@@ -83,12 +72,11 @@ class VoiceMessageProcessor:
                 )
                 return
 
-            self.client.send_text(sender, "🎙️ Processing your voice message...")
             media_url = await self.client.get_media_url(media_id)
             audio_bytes = await self.client.download_media(media_url)
 
             transcript = await self._speech_service_factory().transcribe_audio(audio_bytes)
-            if not transcript or len(transcript.split()) < 3:
+            if not transcript or not transcript.strip():
                 self.client.send_text(
                     sender,
                     "⚠️ Your voice message was too short or unclear.\n\n"
@@ -97,9 +85,6 @@ class VoiceMessageProcessor:
                 )
                 return
 
-            self.client.send_text(sender, f'📝 I heard: "{transcript}"\n\nProcessing...')
-            parse = self.nlp.parse_text(transcript, is_speech=True)
-            await self.invoice_processor.handle(sender, parse, payload)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[VOICE] Failed to process audio")
             error_msg = str(exc).lower()
@@ -120,3 +105,21 @@ class VoiceMessageProcessor:
                     "`Invoice Joy 08012345678, 5000 wig`"
                 )
             self.client.send_text(sender, user_msg)
+            return
+        if self._text_handler:
+            await self._text_handler(
+                sender,
+                {
+                    **payload,
+                    "type": "text",
+                    "text": transcript,
+                    "is_speech": True,
+                },
+            )
+        else:
+            parse = self.nlp.parse_text(
+                transcript,
+                is_speech=True,
+                caller_currency=get_user_currency(self.invoice_processor.db, user.id),
+            )
+            await self.invoice_processor.handle(sender, parse, payload)

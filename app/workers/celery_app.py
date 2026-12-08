@@ -44,6 +44,10 @@ def _create_celery() -> Celery:
     # Beat schedule (only active outside test env)
     if settings.ENV.lower() not in {"test"}:
         celery.conf.beat_schedule = {
+            "whatsapp-recover-messages": {
+                "task": "whatsapp.recover_messages",
+                "schedule": crontab(minute="*"),
+            },
             "escrow-recover-courier-bookings": {
                 "task": "escrow.recover_courier_bookings",
                 "schedule": crontab(minute="*"),

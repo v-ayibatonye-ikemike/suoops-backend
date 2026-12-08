@@ -48,6 +48,7 @@ from .maintenance_tasks import (
 from .messaging_tasks import (
     ocr_parse_image,
     process_whatsapp_inbound,
+    recover_whatsapp_messages,
     send_customer_payment_reminders,
     send_daily_summaries,
     send_overdue_reminders,
@@ -83,6 +84,7 @@ __all__ = [
     "generate_receipt_pdf_async",
     # Messaging tasks
     "process_whatsapp_inbound",
+    "recover_whatsapp_messages",
     "send_overdue_reminders",
     "send_customer_payment_reminders",
     "send_daily_summaries",

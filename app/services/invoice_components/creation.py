@@ -6,6 +6,7 @@ import datetime as dt
 import logging
 from decimal import Decimal
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app import metrics
@@ -111,6 +112,24 @@ class InvoiceCreationMixin:
         consume_balance: bool = True,
     ) -> models.Invoice:
         invoice_type = data.get("invoice_type", "revenue")
+        source_message_key: str | None = None
+        if data.get("source_message_key") is not None:
+            raw_source_key = data["source_message_key"]
+            if not isinstance(raw_source_key, str) or not raw_source_key or len(raw_source_key) > 64:
+                raise ValueError("Invalid invoice operation key")
+            source_message_key = raw_source_key
+        if source_message_key:
+            self.db.query(models.User).filter(models.User.id == issuer_id).with_for_update().one()
+            existing = (
+                self.db.query(models.Invoice)
+                .filter(
+                    models.Invoice.issuer_id == issuer_id,
+                    models.Invoice.source_message_key == source_message_key,
+                )
+                .one_or_none()
+            )
+            if existing is not None:
+                return existing
 
         # Idempotency safety net. A double-submit — a fast double-tap (the button's
         # disabled state only applies on the next render), an auto-retried request
@@ -118,7 +137,7 @@ class InvoiceCreationMixin:
         # twice and create duplicate invoices that BOTH go out to the customer. If
         # an identical revenue invoice for this issuer was created seconds ago,
         # return it instead of creating a second one.
-        if invoice_type == "revenue":
+        if invoice_type == "revenue" and not source_message_key:
             existing = self._find_recent_duplicate(issuer_id, data)
             if existing is not None:
                 logger.info(
@@ -255,7 +274,25 @@ class InvoiceCreationMixin:
             )
 
         self.db.add(invoice)
-        self.db.commit()
+        invoice.source_message_key = source_message_key
+        try:
+            if invoice_type == "revenue" and consume_balance:
+                self.deduct_invoice_balance(issuer_id, amount=invoice.amount, commit=False)
+            self.db.commit()
+        except IntegrityError:
+            self.db.rollback()
+            if source_message_key:
+                existing = (
+                    self.db.query(models.Invoice)
+                    .filter(
+                        models.Invoice.issuer_id == issuer_id,
+                        models.Invoice.source_message_key == source_message_key,
+                    )
+                    .one_or_none()
+                )
+                if existing is not None:
+                    return existing
+            raise
         self.db.refresh(invoice)
 
         # Process inventory updates ONLY for expense invoices at creation time
@@ -268,6 +305,8 @@ class InvoiceCreationMixin:
             self.cache.invalidate_user_invoices(issuer_id)
 
         user = self.db.query(models.User).filter(models.User.id == issuer_id).one()
+        if invoice_type == "revenue" and consume_balance:
+            self._sync_wallet_balance(user)
         metrics.invoice_created_by_plan(user.plan.value)
         total_amount = sum(float(line.unit_price) * line.quantity for line in invoice.lines)
         metrics.record_invoice_amount(total_amount)
@@ -303,12 +342,6 @@ class InvoiceCreationMixin:
                         invoice.invoice_id,
                     )
                     invoice.pdf_url = None
-
-        # Deduct from invoice_balance for revenue invoices (new billing model).
-        # Storefront / online-commission orders pass consume_balance=False so the
-        # business is not charged a pack invoice for an inbound sale.
-        if invoice_type == "revenue" and consume_balance:
-            self.deduct_invoice_balance(issuer_id, amount=invoice.amount)
 
         self.db.commit()
         self.db.refresh(invoice)

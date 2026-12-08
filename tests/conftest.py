@@ -72,13 +72,18 @@ warnings.filterwarnings(
 
 @pytest.fixture(autouse=True)
 def product_cart_store(monkeypatch):
-    """Keep shared product draft tests hermetic without a live Redis."""
-    from app.bot import product_invoice_flow
+    """Keep all shared draft stores hermetic without a live Redis."""
+    from app.bot import draft_store, onboarding_flow, product_invoice_flow
 
     values: dict[str, bytes] = {}
     client = Mock()
     client.get.side_effect = values.get
-    client.setex.side_effect = lambda key, ttl, value: values.__setitem__(key, value)
+
+    def save(key, ttl, value):
+        values[key] = value
+        return True
+
+    client.setex.side_effect = save
     client.delete.side_effect = lambda key: values.pop(key, None)
 
     def consume(script, key_count, key, expected):
@@ -89,6 +94,8 @@ def product_cart_store(monkeypatch):
 
     client.eval.side_effect = consume
     monkeypatch.setattr(product_invoice_flow, "get_redis_client", lambda: client)
+    monkeypatch.setattr(draft_store, "get_redis_client", lambda: client)
+    monkeypatch.setattr(onboarding_flow, "_redis", lambda: client)
     return client
 
 
