@@ -19,7 +19,12 @@ from app.bot.invoice_intent_processor import (
     clear_pending_price_session,
     get_pending_price_session,
 )
-from app.bot.message_delivery import current_message_key, customer_delivery_status, mark_processing_failed
+from app.bot.message_delivery import (
+    current_invoice_key,
+    current_message_key,
+    customer_delivery_status,
+    mark_processing_failed,
+)
 from app.bot.message_extractor import extract_message
 from app.bot.nlp_service import NLPService
 from app.bot.onboarding_flow import (
@@ -263,7 +268,7 @@ class WhatsAppHandler:
             if not sender:
                 logger.warning("Missing sender in message: %s", message)
                 return
-            source_key = current_message_key()
+            source_key = current_invoice_key()
             if source_key:
                 existing = (
                     self.db.query(models.Invoice)
@@ -361,6 +366,7 @@ class WhatsAppHandler:
                         else None
                     )
                     if existing:
+                        self._clear_completed_drafts(sender, existing.issuer_id)
                         self.client.send_text(
                             sender,
                             f"Invoice *{existing.invoice_id}* was created, but notification needs attention.\n"

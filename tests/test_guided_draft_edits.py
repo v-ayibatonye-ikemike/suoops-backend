@@ -69,7 +69,26 @@ def draft(shared):
 
 
 def reply(draft, text):
+    if text in {"onb_send", "onb_edit", "onb_cancel"}:
+        text = f"onb_{flow._review_token(draft)}_{text.removeprefix('onb_')}"
     return flow.handle_onboarding_reply(draft, Mock(), "23480", text)
+
+
+def test_stale_review_cannot_confirm_changed_customer_or_total(draft):
+    client = Mock()
+    flow._send_review(client, "23480", draft)
+    stale = client.send_interactive_buttons.call_args.args[2][0]["id"]
+    reply(draft, "change customer to Ada")
+    assert flow.handle_onboarding_reply(draft, client, "23480", stale) is None
+    assert flow.get_onboarding_session("23480").customer_name == "Ada"
+    assert reply(draft, "send")["customer_name"] == "Ada"
+
+
+def test_guided_operation_identity_survives_reload_and_is_distinct_for_new_drafts(draft):
+    before = reply(draft, "send")["source_message_key"]
+    loaded = flow.get_onboarding_session("23480")
+    assert reply(loaded, "send")["source_message_key"] == before
+    assert flow.OnboardingSession(user_id=draft.user_id).operation_key != before
 
 
 def test_targeted_customer_edit_preserves_every_other_field(draft):

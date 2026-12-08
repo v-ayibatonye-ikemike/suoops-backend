@@ -4,6 +4,7 @@ import importlib.util
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -15,12 +16,17 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from app.bot import message_delivery as delivery
 from app.bot import message_processing as processing
+from app.bot.nlp_service import NLPService
+from app.bot.whatsapp_adapter import WhatsAppHandler
+from app.bot.whatsapp_client import WhatsAppClient
 from app.core.exceptions import InvoiceBalanceExhaustedError
 from app.db.base_class import Base
 from app.models.models import Invoice, User
 from app.models.whatsapp_models import WhatsAppConversation, WhatsAppInbound, WhatsAppOutbound
 from app.services.invoice_service import InvoiceService
 from app.utils.feature_gate import platform_fee_kobo
+
+REAL_SEND_TEXT = WhatsAppClient.send_text
 
 DATABASE_URL = os.getenv("WHATSAPP_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not DATABASE_URL, reason="Requires dedicated PostgreSQL regression database")
@@ -135,6 +141,48 @@ def test_postgres_parallel_callbacks_and_claims_are_unique(postgres):
     with sessions() as db:
         assert db.query(WhatsAppInbound).count() == 1
         assert db.get(WhatsAppInbound, key).attempts == 1
+
+
+@pytest.mark.parametrize("reply,amount", [("clarify_total", "6000"), ("clarify_each", "24000")])
+async def test_postgres_serialized_clarification_through_handler(postgres, monkeypatch, reply, amount):
+    from app.models.support_models import SupportTicket
+
+    sessions, _ = postgres
+    merchant_id = merchant(sessions, 1_000_000)
+    monkeypatch.setattr(WhatsAppClient, "send_text", REAL_SEND_TEXT)
+    monkeypatch.setattr(WhatsAppClient, "mark_read", Mock())
+    with sessions() as db:
+        initial = {
+            "from": "+2348012345678",
+            "message_id": "wamid.clarification",
+            "type": "text",
+            "text": "Invoice Mr Tonye 08012345678, 6000 shirts4",
+        }
+        key = processing.accept_payload(initial)[0]
+        with delivery.message_context(key):
+            await WhatsAppHandler(WhatsAppClient("test-key"), NLPService(), db).handle_incoming(initial)
+        assert db.query(Invoice).count() == 0
+        prompt = db.query(WhatsAppOutbound).one().payload["interactive"]
+        button_id = next(
+            button["reply"]["id"]
+            for button in prompt["action"]["buttons"]
+            if button["reply"]["id"].endswith("_" + reply.removeprefix("clarify_"))
+        )
+    with sessions() as db:
+        response = {
+            "from": initial["from"],
+            "message_id": "wamid.choice",
+            "type": "interactive",
+            "button_id": button_id,
+        }
+        key = processing.accept_payload(response)[0]
+        with delivery.message_context(key):
+            await WhatsAppHandler(WhatsAppClient("test-key"), NLPService(), db).handle_incoming(response)
+        assert db.query(SupportTicket).count() == 0
+        invoice = db.query(Invoice).one()
+        assert invoice.amount == Decimal(amount)
+        assert invoice.lines[0].quantity == 4
+        assert db.get(User, merchant_id).wallet_balance_kobo == 1_000_000 - platform_fee_kobo(amount, channel="manual")
 
 
 def test_postgres_migration_preserves_existing_invoice_and_reverses(postgres):

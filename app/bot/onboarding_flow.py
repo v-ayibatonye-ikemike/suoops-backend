@@ -14,9 +14,11 @@ of inactivity; storage failures are explicit and never revive cached drafts.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import secrets
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta
@@ -52,6 +54,7 @@ class OnboardingSession:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     last_message_key: str | None = None
+    operation_key: str = field(default_factory=lambda: secrets.token_hex(32))
 
     @property
     def is_expired(self) -> bool:
@@ -103,6 +106,10 @@ def get_onboarding_session(phone: str) -> OnboardingSession | None:
             raw = r.get(_redis_key(phone))
             if raw:
                 data = json.loads(raw)
+                if "operation_key" not in data:
+                    data["operation_key"] = hashlib.sha256(
+                        f"legacy:onboarding:{phone}:{data['user_id']}:{data['created_at']}".encode()
+                    ).hexdigest()
                 session = OnboardingSession(**data)
                 if session.is_expired:
                     try:
@@ -192,6 +199,24 @@ def _lookup_customer_phone(db, user_id: int, name: str) -> str | None:
     return None
 
 
+def _review_token(session: OnboardingSession) -> str:
+    data = asdict(session)
+    identity = {
+        key: data[key]
+        for key in (
+            "operation_key",
+            "customer_name",
+            "customer_phone",
+            "amount",
+            "description",
+            "currency",
+            "due_date",
+            "lines",
+        )
+    }
+    return hashlib.sha256(encode_draft(identity).encode()).hexdigest()[:16]
+
+
 def _send_review(client, phone: str, session: OnboardingSession) -> None:
     """Confirm-before-send review with interactive buttons (text fallback)."""
     money = _money_label(session.amount, session.currency)
@@ -233,9 +258,9 @@ def _send_review(client, phone: str, session: OnboardingSession) -> None:
                     phone,
                     body,
                     [
-                        {"id": "onb_send", "title": "✅ Send"},
-                        {"id": "onb_edit", "title": "✏️ Edit"},
-                        {"id": "onb_cancel", "title": "❌ Cancel"},
+                        {"id": f"onb_{_review_token(session)}_send", "title": "✅ Send"},
+                        {"id": f"onb_{_review_token(session)}_edit", "title": "✏️ Edit"},
+                        {"id": f"onb_{_review_token(session)}_cancel", "title": "❌ Cancel"},
                     ],
                 )
             )
@@ -398,6 +423,13 @@ def handle_onboarding_reply(
     """
     text = text.strip()
     text_lower = text.lower()
+    if text_lower.startswith("onb_"):
+        token, _, action = text_lower.removeprefix("onb_").partition("_")
+        if token != _review_token(session) or action not in {"send", "edit", "cancel"}:
+            client.send_text(phone, "That button belongs to an older review. Please use the latest choices.")
+            send_current_prompt(client, phone, session)
+            return None
+        text = text_lower = action
 
     # Allow user to skip/cancel at any point
     if text_lower in {"cancel", "stop", "onb_cancel"} or (
@@ -859,6 +891,7 @@ def _handle_review(
                 }
             ]
         invoice_data: dict[str, Any] = {
+            "source_message_key": session.operation_key,
             "customer_name": session.customer_name,
             "customer_phone": session.customer_phone,
             "amount": session.amount,
