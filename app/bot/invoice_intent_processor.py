@@ -24,6 +24,7 @@ from app.bot.whatsapp_client import WhatsAppClient
 from app.core.config import settings
 from app.core.exceptions import InvoiceBalanceExhaustedError, MissingBankDetailsError
 from app.models import models
+from app.services.invoice_pricing import resolve_unit_price
 from app.services.invoice_service import build_invoice_service
 from app.utils.currency_fmt import fmt_money, fmt_money_full, get_user_currency
 from app.utils.pii import mask_phone
@@ -278,14 +279,18 @@ class InvoiceIntentProcessor:
         if question["kind"] == "quantity_price" and (choice in {"total", "each"} or edited_line is not None):
             quantity = int(question["quantity"])
             amount = Decimal(str(question["stated_amount"]))
-            unit_price = amount if choice == "each" else amount / quantity
-            if edited_line is None and unit_price != unit_price.quantize(Decimal("0.01")):
-                self.client.send_text(
-                    sender,
-                    "That total cannot be split evenly to two decimal places. "
-                    "Choose *edit* to change the item, quantity or price. Nothing has been charged.",
-                )
-                return True
+            try:
+                unit_price = resolve_unit_price(amount, quantity, "each" if choice == "each" else "total")
+            except ValueError:
+                if edited_line is not None:
+                    unit_price = edited_line["unit_price"]
+                else:
+                    self.client.send_text(
+                        sender,
+                        "That total cannot be split evenly to two decimal places. "
+                        "Choose *edit* to change the item, quantity or price. Nothing has been charged.",
+                    )
+                    return True
             lines = list(data["lines"])
             index = question.get("line_index", 0)
             lines[index] = edited_line or {

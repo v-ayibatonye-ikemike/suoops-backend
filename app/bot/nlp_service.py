@@ -5,6 +5,8 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal
 
+from app.services.invoice_pricing import resolve_unit_price
+
 
 @dataclass
 class ParseResult:
@@ -811,8 +813,9 @@ class NLPService:
             )
         if unit and total:
             return line, None, "conflicting_price_semantics"
-        price = stated / quantity if total else stated
-        if price != price.quantize(Decimal("0.01")):
+        try:
+            price = resolve_unit_price(stated, quantity, "total" if total else "each")
+        except ValueError:
             return line, None, "indivisible_total"
         line["unit_price"] = price
         return line, None, None
