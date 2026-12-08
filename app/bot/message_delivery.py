@@ -6,6 +6,7 @@ import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -158,22 +159,42 @@ def queue_reply(payload: dict[str, Any]) -> bool:
     return True
 
 
+def document_attachments(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    if payload.get("type") == "document":
+        return [payload["document"]]
+    if payload.get("type") == "template":
+        return [
+            parameter["document"]
+            for component in payload["template"].get("components", [])
+            if component.get("type") == "header"
+            for parameter in component.get("parameters", [])
+            if parameter.get("type") == "document"
+        ]
+    return []
+
+
 def reconcile_receipt(receipt: dict[str, Any]) -> None:
     status = receipt.get("status")
-    if status not in {"sent", "delivered", "read", "failed"}:
+    if not isinstance(status, str) or status not in {"sent", "delivered", "read", "failed"}:
+        return
+    callback = receipt.get("biz_opaque_callback_data")
+    provider_id = receipt.get("id")
+    callback = callback if isinstance(callback, str) and callback.strip() else None
+    provider_id = provider_id if isinstance(provider_id, str) and provider_id.strip() else None
+    if callback is None and provider_id is None:
+        logger.warning("Ignoring WhatsApp receipt without a valid message identifier")
         return
     with SessionLocal() as db:
-        query = db.query(WhatsAppOutbound)
-        callback = receipt.get("biz_opaque_callback_data")
+        query = db.query(WhatsAppOutbound).with_for_update()
         if callback:
             row = query.filter(WhatsAppOutbound.key == callback).one_or_none()
         else:
-            row = query.filter(WhatsAppOutbound.provider_id == receipt.get("id")).one_or_none()
+            row = query.filter(WhatsAppOutbound.provider_id == provider_id).one_or_none()
         if row is None:
             return
         previous_state = row.state
-        if receipt.get("id"):
-            row.provider_id = receipt["id"]
+        if provider_id:
+            row.provider_id = provider_id
         if status == "failed":
             if row.state not in {"delivered", "read"}:
                 row.state = "failed"
@@ -224,7 +245,7 @@ def deliver_reply(key: str) -> None:
             return
         db.commit()
         db.refresh(row)
-        payload = dict(row.payload)
+        payload = deepcopy(row.payload)
         payload["biz_opaque_callback_data"] = row.key
         attempts = row.attempts
         purpose = row.purpose
@@ -254,6 +275,11 @@ def deliver_reply(key: str) -> None:
             return
         if not settings.WHATSAPP_API_KEY or not settings.WHATSAPP_PHONE_NUMBER_ID:
             raise DeliveryStorageError("WhatsApp delivery is not configured")
+        if purpose == "invoice.customer":
+            from app.storage.s3_client import s3_client
+
+            for document in document_attachments(payload):
+                document["link"] = s3_client.refresh_presigned_url(document["link"])
         response = requests.post(
             f"https://graph.facebook.com/v21.0/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages",
             headers={"Authorization": f"Bearer {settings.WHATSAPP_API_KEY}", "Content-Type": "application/json"},

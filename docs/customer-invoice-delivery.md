@@ -27,6 +27,21 @@
   support. A delivery/read receipt never marks an invoice paid.
 - Historical untracked sends remain unconfirmed; they are not automatically
   resent. Test-mode messages are explicitly labeled and never count as real sends.
+- Queued invoice PDFs are re-signed immediately before provider submission so a
+  delayed outbox does not reuse an expired stored download link.
+- Customer-reply PDFs are linked to the saved invoice for dashboard receipt
+  tracking. Missing/rejected PDF sends leave the reply wait pending and offer the
+  actual saved invoice link, rather than claiming the PDF was sent.
+  Paying an invoice before replying does not prevent receiving its promised PDF;
+  cancelled invoices remain excluded.
+- Receipt updates are serialized per outbound message so concurrent callbacks
+  cannot regress a read/delivered status. Receipts without a valid message
+  identifier are logged and ignored, never matched to unsent messages.
+- Invoice and receipt messages use the invoice's own currency without converting
+  a stored USD amount or labeling it as naira.
+- Once an actual PDF is queued, its delivery evidence takes precedence over an
+  older invitation or dispatch-preparation failure. A recovered PDF is not
+  incorrectly reported as failed because its original invitation failed.
 
 The examples below illustrate messages and journeys, not delivery-time or
 success-rate guarantees. Actual content depends on approved templates and payment

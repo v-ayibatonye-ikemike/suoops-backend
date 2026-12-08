@@ -11,6 +11,7 @@ from typing import Literal, TypedDict
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 
+from app.bot.message_delivery import document_attachments
 from app.db.session import SessionLocal
 from app.models.models import Invoice
 from app.models.whatsapp_models import WhatsAppOutbound
@@ -96,11 +97,16 @@ def invoice_delivery_evidence(db: Session, invoice: Invoice) -> InvoiceDeliveryE
         .all()
     )
     messages = [row for row in rows if row.purpose == "invoice.customer"]
+    pdf_messages = [row for row in messages if document_attachments(row.payload)]
+    if pdf_messages:
+        messages = pdf_messages
     states = {row.state for row in messages}
     status: DeliveryState
     if not rows:
         status = "not_confirmed" if invoice.customer and invoice.customer.phone else "not_requested"
-    elif "failed" in states or any(row.state == "failed" for row in rows if row.purpose == "invoice.dispatch"):
+    elif "failed" in states or (
+        not messages and any(row.state == "failed" for row in rows if row.purpose == "invoice.dispatch")
+    ):
         status = "failed"
     elif "uncertain" in states:
         status = "uncertain"

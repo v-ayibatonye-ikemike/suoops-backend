@@ -4,6 +4,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from app.core.config import settings
+from app.utils.currency_fmt import fmt_money_full
 
 if TYPE_CHECKING:  # pragma: no cover
     from app.models import models
@@ -15,9 +16,8 @@ logger = logging.getLogger(__name__)
 class WhatsAppChannel:
     """Encapsulates WhatsApp messaging for invoices and receipts.
 
-    Centralizes the WhatsApp first-time customer logic:
-    - For customers who have opted-in (replied before): send full invoice with payment details
-    - For new customers: send template message and mark invoice as pending follow-up
+    Prefer approved PDF templates for all customers; otherwise invite a reply
+    before sending a freeform PDF inside the customer's messaging window.
 
     This ensures consistent behavior whether invoices are created from:
     - Dashboard (via NotificationService)
@@ -135,7 +135,7 @@ class WhatsAppChannel:
                 recipient_phone,
                 pdf_url,
                 f"Invoice_{invoice.invoice_id}.pdf",
-                f"Invoice {invoice.invoice_id} - ₦{invoice.amount:,.2f}",
+                f"Invoice {invoice.invoice_id} - {fmt_money_full(invoice.amount, invoice.currency, convert=False)}",
             )
             if not document_sent:
                 logger.warning("[WHATSAPP] Invoice document rejected for %s", invoice.invoice_id)
@@ -167,7 +167,7 @@ class WhatsAppChannel:
             return False
 
         customer_name = invoice.customer.name if invoice.customer else "valued customer"
-        amount_text = f"₦{invoice.amount:,.2f}"
+        amount_text = fmt_money_full(invoice.amount, invoice.currency, convert=False)
 
         # Build items text
         items_text = self._build_items_text(invoice)
@@ -216,7 +216,7 @@ class WhatsAppChannel:
         payment_link. No bank number — the customer pays via the link.
         """
         customer_name = invoice.customer.name if invoice.customer else "valued customer"
-        amount_text = f"₦{invoice.amount:,.2f}"
+        amount_text = fmt_money_full(invoice.amount, invoice.currency, convert=False)
         items_text = self._build_items_text(invoice)
         issuer = getattr(invoice, "issuer", None)
         business_name = getattr(issuer, "business_name", None) or getattr(issuer, "name", None) or "your business"
@@ -260,7 +260,7 @@ class WhatsAppChannel:
         message = (
             f"📄 New Invoice from {business_name}\n\n"
             f"Invoice ID: {invoice.invoice_id}\n"
-            f"Amount: ₦{invoice.amount:,.2f}\n"
+            f"Amount: {fmt_money_full(invoice.amount, invoice.currency, convert=False)}\n"
             f"Status: {invoice.status.upper()}\n"
         )
 
@@ -348,7 +348,7 @@ class WhatsAppChannel:
             if template_name and has_pdf:
                 # Use payment_receipt template
                 customer_name = invoice.customer.name if invoice.customer else "valued customer"
-                amount_text = f"₦{invoice.amount:,.2f}"
+                amount_text = fmt_money_full(invoice.amount, invoice.currency, convert=False)
                 date_text = dt.datetime.now().strftime("%b %d, %Y")
 
                 components: list[dict] = []
@@ -407,7 +407,7 @@ class WhatsAppChannel:
                 "🎉 Payment Received!\n\n"
                 "Thank you for your payment!\n\n"
                 f"📄 Invoice: {invoice.invoice_id}\n"
-                f"💰 Amount Paid: ₦{invoice.amount:,.2f}\n"
+                f"💰 Amount Paid: {fmt_money_full(invoice.amount, invoice.currency, convert=False)}\n"
                 "✅ Status: PAID\n\n"
                 "Your receipt is attached below."
             )
@@ -419,7 +419,7 @@ class WhatsAppChannel:
                     recipient_phone,
                     pdf_url,
                     f"Receipt_{invoice.invoice_id}.pdf",
-                    f"Payment Receipt - ₦{invoice.amount:,.2f}",
+                    f"Payment Receipt - {fmt_money_full(invoice.amount, invoice.currency, convert=False)}",
                 )
 
             return True

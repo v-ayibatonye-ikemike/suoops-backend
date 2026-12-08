@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -294,3 +295,52 @@ def test_postgres_delivery_migration_preserves_legacy_rows_and_guards_downgrade(
     with sessions() as db:
         assert db.query(Invoice).one().id == invoice_id
         assert db.query(WhatsAppOutbound).one().inbound_key == "legacy"
+
+
+def test_postgres_concurrent_receipts_cannot_regress_read_status(postgres):
+    sessions, engine = postgres
+    with sessions() as db:
+        db.add(
+            WhatsAppOutbound(
+                key="receipt-race",
+                purpose="invoice.customer",
+                payload={"to": "2348111000002"},
+                provider_id="wamid.race",
+                state="sent",
+            )
+        )
+        db.commit()
+
+    def wait_for_blocked_callbacks(expected):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with engine.connect() as observer:
+                waiting = observer.execute(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+                        "AND wait_event_type='Lock' AND query LIKE '%whatsapp_outbound%'"
+                    )
+                ).scalar_one()
+            if waiting >= expected:
+                return
+            time.sleep(0.01)
+        pytest.fail("Receipt callbacks did not reach the controlled database lock")
+
+    with engine.connect() as gate:
+        transaction = gate.begin()
+        gate.execute(text("SELECT key FROM whatsapp_outbound WHERE key='receipt-race' FOR UPDATE"))
+        pool = ThreadPoolExecutor(max_workers=2)
+        try:
+            first = pool.submit(delivery.reconcile_receipt, {"id": "wamid.race", "status": "read"})
+            wait_for_blocked_callbacks(1)
+            second = pool.submit(delivery.reconcile_receipt, {"id": "wamid.race", "status": "delivered"})
+            wait_for_blocked_callbacks(2)
+            transaction.commit()
+            first.result(timeout=5)
+            second.result(timeout=5)
+        finally:
+            if transaction.is_active:
+                transaction.rollback()
+            pool.shutdown(wait=True)
+    with sessions() as db:
+        assert db.get(WhatsAppOutbound, "receipt-race").state == "read"

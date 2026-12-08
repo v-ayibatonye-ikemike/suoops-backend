@@ -49,6 +49,7 @@ def _last_text(client) -> str:
 def _fake_invoice(**overrides):
     """A lightweight stand-in for a persisted Invoice ORM object."""
     defaults = dict(
+        id=1,
         invoice_id="INV-abc123def456",
         amount=Decimal("5000"),
         currency="NGN",

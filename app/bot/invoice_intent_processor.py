@@ -13,7 +13,13 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.bot.draft_store import delete_draft, encode_draft, load_draft, save_draft
-from app.bot.message_delivery import current_message_key, customer_delivery_status, reply_purpose, set_invoice_key
+from app.bot.message_delivery import (
+    current_message_key,
+    customer_delivery_status,
+    invoice_delivery_context,
+    reply_purpose,
+    set_invoice_key,
+)
 from app.bot.whatsapp_client import WhatsAppClient
 from app.core.config import settings
 from app.core.exceptions import InvoiceBalanceExhaustedError, MissingBankDetailsError
@@ -320,7 +326,7 @@ class InvoiceIntentProcessor:
         set_invoice_key(invoice.source_message_key)
         data = {"customer_phone": invoice.customer.phone if invoice.customer else None}
         service = build_invoice_service(self.db, user_id=invoice.issuer_id)
-        with reply_purpose("invoice.customer"):
+        with invoice_delivery_context(invoice.id):
             pending = self._notify_customer(invoice, data, invoice.issuer_id) if data["customer_phone"] else False
         with reply_purpose("invoice.receipt"):
             self._notify_business(
@@ -606,7 +612,7 @@ class InvoiceIntentProcessor:
             except Exception as exc:
                 logger.error("Failed to send invoice email: %s", exc)
 
-        with reply_purpose("invoice.customer"):
+        with invoice_delivery_context(invoice.id):
             whatsapp_pending = self._notify_customer(invoice, data, issuer_id) if customer_phone else False
         with reply_purpose("invoice.receipt"):
             self._notify_business(
@@ -980,7 +986,7 @@ class InvoiceIntentProcessor:
         # via template that the customer is replying "OK" to
         recent_invoices_query = self.db.query(models.Invoice).filter(
             models.Invoice.customer_id.in_(customer_ids),
-            models.Invoice.status.in_(["pending", "awaiting_confirmation"]),
+            models.Invoice.status.in_(["pending", "awaiting_confirmation", "paid"]),
             models.Invoice.whatsapp_delivery_pending == True,  # noqa: E712
         )
 
@@ -996,7 +1002,7 @@ class InvoiceIntentProcessor:
         )
 
         if not recent_invoices:
-            logger.info("[OPTIN] No recent unpaid invoices for customer %s", mask_phone(customer_phone))
+            logger.info("[OPTIN] No invoices awaiting PDF reply for customer %s", mask_phone(customer_phone))
 
             # issuer_id already resolved above
             if issuer_id is not None:
@@ -1020,33 +1026,32 @@ class InvoiceIntentProcessor:
 
         logger.info("[OPTIN] Sending PDF for invoice %s", invoice.invoice_id)
 
-        # Send PDF with caption (single API call instead of text + document)
+        queued_pdf = False
         if invoice.pdf_url and invoice.pdf_url.startswith("http"):
             tip_suffix = (
                 "\n\n💡 You're also a registered business! Type *help* to create your own invoices."
                 if issuer_id is not None
                 else ""
             )
-            self.client.send_document(
-                customer_phone,
-                invoice.pdf_url,
-                f"Invoice_{invoice.invoice_id}.pdf",
-                f"📄 Here's your invoice ({amount_text}){tip_suffix}",
-            )
-        else:
-            # No PDF available - just acknowledge
-            tip_suffix = (
-                "\n\n💡 You're also a registered business! Type *help* to create your own invoices."
-                if issuer_id is not None
-                else ""
-            )
+            with invoice_delivery_context(invoice.id):
+                queued_pdf = self.client.send_document(
+                    customer_phone,
+                    invoice.pdf_url,
+                    f"Invoice_{invoice.invoice_id}.pdf",
+                    f"📄 Here's your invoice ({amount_text}){tip_suffix}",
+                )
+        if not queued_pdf:
+            logger.warning("Invoice %s PDF was not queued after customer reply", invoice.invoice_id)
+            payment_link = f"{settings.FRONTEND_URL.rstrip('/')}/pay/{invoice.invoice_id}"
             self.client.send_text(
                 customer_phone,
-                f"✅ Thanks! Invoice {invoice.invoice_id} for {amount_text} is ready.\n\n"
-                f"Use the payment link above to pay.{tip_suffix}",
+                f"The PDF for invoice {invoice.invoice_id} is not available to send yet.\n\n"
+                f"View your saved invoice here: {payment_link}\n"
+                "You can reply again later for the PDF.",
             )
+            return True
 
-        # Mark as delivered
+        # A queued PDF ends the reply wait; provider receipts confirm delivery separately.
         invoice.whatsapp_delivery_pending = False
         self.db.commit()
 
