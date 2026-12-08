@@ -8,10 +8,11 @@ wallet_credit_kobo so the Paystack webhook credits the prepaid wallet.
 import secrets
 from unittest.mock import AsyncMock, Mock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.main import app
-from app.models.payment_models import PaymentTransaction
+from app.models.payment_models import PaymentStatus, PaymentTransaction
 from app.services.otp_service import _SHARED_STORE, OTPRecord
 
 
@@ -74,3 +75,49 @@ def test_wallet_topup_rejects_non_tier_amount():
     headers = _auth_headers(client)
     r = client.post("/invoices/purchase-pack", params={"amount": 999}, headers=headers)
     assert r.status_code == 400
+
+
+@pytest.mark.parametrize("status", list(PaymentStatus))
+def test_wallet_topup_status_reports_persisted_status(db_session, status):
+    client = TestClient(app)
+    headers = _auth_headers(client)
+    response = Mock()
+    response.json.return_value = {
+        "status": True,
+        "data": {"authorization_url": "https://checkout.paystack.com/test"},
+    }
+    with patch("httpx.AsyncClient") as mock_client:
+        mock_client.return_value.__aenter__.return_value.post = AsyncMock(return_value=response)
+        initialized = client.post("/invoices/purchase-pack", headers=headers)
+    assert initialized.status_code == 200
+    reference = initialized.json()["reference"]
+    transaction = db_session.query(PaymentTransaction).filter_by(reference=reference).one()
+    transaction.status = status
+    db_session.commit()
+
+    result = client.get(f"/invoices/purchase-pack/{reference}/status", headers=headers)
+    assert result.status_code == 200, result.text
+    assert result.json() == {"reference": reference, "status": status.value}
+    assert db_session.query(PaymentTransaction).filter_by(reference=reference).one().status == status
+
+
+def test_wallet_topup_status_requires_authentication():
+    result = TestClient(app).get("/invoices/purchase-pack/INVPACK-private/status")
+    assert result.status_code == 401
+
+
+def test_wallet_topup_status_does_not_expose_another_users_payment(db_session):
+    client = TestClient(app)
+    owner_headers = _auth_headers(client)
+    response = Mock()
+    response.json.return_value = {
+        "status": True,
+        "data": {"authorization_url": "https://checkout.paystack.com/test"},
+    }
+    with patch("httpx.AsyncClient") as mock_client:
+        mock_client.return_value.__aenter__.return_value.post = AsyncMock(return_value=response)
+        initialized = client.post("/invoices/purchase-pack", headers=owner_headers)
+    reference = initialized.json()["reference"]
+    stranger_headers = _auth_headers(client)
+    result = client.get(f"/invoices/purchase-pack/{reference}/status", headers=stranger_headers)
+    assert result.status_code == 404

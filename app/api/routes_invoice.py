@@ -180,7 +180,8 @@ async def create_invoice(
         )
 
         delivery_status: dict[str, Literal["accepted", "failed", "not_requested", "awaiting_reply"]] = {
-            "email": "not_requested", "whatsapp": "not_requested",
+            "email": "not_requested",
+            "whatsapp": "not_requested",
         }
         # Send notifications via available channels (Email, WhatsApp) - ONLY for revenue invoices
         # Note: WhatsApp uses centralized opt-in logic - new customers get template, opted-in get full invoice
@@ -213,8 +214,11 @@ async def create_invoice(
                 delivery_status["email"] = "accepted" if results["email"] else "failed"
             if data.customer_phone:
                 delivery_status["whatsapp"] = (
-                    "awaiting_reply" if results["whatsapp"] and invoice.whatsapp_delivery_pending
-                    else "accepted" if results["whatsapp"] else "failed"
+                    "awaiting_reply"
+                    if results["whatsapp"] and invoice.whatsapp_delivery_pending
+                    else "accepted"
+                    if results["whatsapp"]
+                    else "failed"
                 )
 
             # Commit any changes made during notification (e.g., whatsapp_delivery_pending flag)
@@ -684,6 +688,32 @@ def _fulfilment(escrow) -> tuple[str | None, str | None]:
     if getattr(escrow, "seller_dispatched_at", None):
         return "sent", "Sent out — on the way to the buyer"
     return "preparing", "Paid — the seller is preparing your order"
+
+
+class WalletTopupStatusOut(BaseModel):
+    reference: str
+    status: Literal["pending", "success", "failed", "cancelled", "refunded"]
+
+
+@router.get("/purchase-pack/{reference}/status", response_model=WalletTopupStatusOut)
+def get_wallet_topup_status(reference: str, current_user_id: CurrentUserDep, db: DbDep):
+    """Report durable settlement status, never assume a checkout redirect is payment."""
+    from app.models.payment_models import PaymentProvider, PaymentTransaction
+
+    if not reference.startswith("INVPACK-") or len(reference) > 100:
+        raise HTTPException(status_code=404, detail="Wallet top-up not found")
+    transaction = (
+        db.query(PaymentTransaction)
+        .filter(
+            PaymentTransaction.reference == reference,
+            PaymentTransaction.user_id == current_user_id,
+            PaymentTransaction.provider == PaymentProvider.PAYSTACK,
+        )
+        .one_or_none()
+    )
+    if transaction is None:
+        raise HTTPException(status_code=404, detail="Wallet top-up not found")
+    return {"reference": transaction.reference, "status": transaction.status.value}
 
 
 @router.post("/purchase-pack", response_model=schemas.InvoicePackPurchaseInitOut)
