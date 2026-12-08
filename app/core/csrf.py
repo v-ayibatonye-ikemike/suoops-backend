@@ -11,8 +11,8 @@ This prevents CSRF attacks while working with SPA/API architecture.
 import logging
 import secrets
 
-from fastapi import HTTPException, Request, status
-from fastapi.responses import Response
+from fastapi import Request, status
+from fastapi.responses import JSONResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.types import ASGIApp
 
@@ -116,6 +116,7 @@ class CSRFMiddleware(BaseHTTPMiddleware):
 
     Validates CSRF tokens on state-changing requests (POST, PUT, DELETE, PATCH).
     Automatically generates and sets CSRF tokens on successful auth responses.
+    Missing or invalid tokens receive a JSON 403 without reaching the endpoint.
     """
 
     def __init__(self, app: ASGIApp, enabled: bool = True) -> None:
@@ -147,9 +148,9 @@ class CSRFMiddleware(BaseHTTPMiddleware):
                 request.method,
                 request.client.host if request.client else "unknown",
             )
-            raise HTTPException(
+            return JSONResponse(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="CSRF validation failed. Missing or invalid CSRF token.",
+                content={"detail": "CSRF validation failed. Missing or invalid CSRF token."},
             )
 
         # Token valid, proceed with request
