@@ -7,19 +7,22 @@ from email.mime.text import MIMEText
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, ConfigDict, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import desc, func
 from sqlalchemy.orm import Session
 
 from app.api.rate_limit import limiter
 from app.api.routes_admin_auth import get_current_admin
+from app.api.routes_support_customer import router as customer_router
 from app.core.config import settings
 from app.db.session import get_db
 from app.models import models
 from app.models.admin_models import AdminUser
 from app.models.support_models import SupportTicket, TicketCategory, TicketPriority, TicketStatus
+from app.services.support_incidents import lock_support_identity
 
 router = APIRouter(prefix="/support", tags=["support"])
+router.include_router(customer_router)
 logger = logging.getLogger(__name__)
 
 
@@ -31,11 +34,11 @@ logger = logging.getLogger(__name__)
 class ContactRequest(BaseModel):
     """Contact form request schema."""
 
-    name: str
+    name: str = Field(min_length=1, max_length=200)
     email: EmailStr
     category: str
-    subject: str
-    message: str
+    subject: str = Field(min_length=1, max_length=500)
+    message: str = Field(min_length=1, max_length=10000)
 
 
 class ContactResponse(BaseModel):
@@ -312,6 +315,16 @@ def submit_contact_form(
         category = TicketCategory.OTHER
 
     # Create ticket in database
+    lock_support_identity(db, f"support-public:{contact.email.lower()}")
+    existing = db.query(SupportTicket).filter(
+        SupportTicket.owner_user_id.is_(None),
+        SupportTicket.email == contact.email.lower(),
+        SupportTicket.subject == contact.subject.strip(),
+        SupportTicket.message == contact.message.strip(),
+        SupportTicket.created_at >= datetime.now(timezone.utc) - timedelta(minutes=10),
+    ).first()
+    if existing:
+        return ContactResponse(success=True, message="Your request is recorded.", ticket_id=existing.id)
     ticket = SupportTicket(
         name=contact.name.strip(),
         email=contact.email.lower(),

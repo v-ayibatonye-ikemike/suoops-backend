@@ -11,6 +11,7 @@ from app.api.routes_auth import get_current_user_id
 from app.bot import message_delivery as delivery
 from app.core.config import settings
 from app.models.models import Invoice, User
+from app.models.support_models import SupportTicket
 from app.models.whatsapp_models import WhatsAppInbound, WhatsAppOutbound
 from app.services.invoice_whatsapp import invoice_delivery_evidence
 from app.services.notification.service import NotificationService
@@ -273,6 +274,47 @@ def test_real_transport_keeps_provider_evidence_and_never_resends_ambiguous_resu
     assert message.provider_id == ("wamid.provider" if provider_status == 200 else None)
     delivery.flush_replies(invoice_id=invoice.id)
     assert post.call_count == 1
+    tickets = db_session.query(SupportTicket).all()
+    if expected in {"failed", "uncertain"}:
+        assert len(tickets) == 1
+        assert tickets[0].owner_user_id == invoice.issuer_id
+        assert "invoice notification" in tickets[0].subject
+        assert str(invoice.customer.phone) not in tickets[0].message
+        assert invoice.pdf_url not in tickets[0].message
+    else:
+        assert tickets == []
+
+
+def test_failed_receipts_create_one_safe_owner_ticket(db_session, web_delivery):
+    seller, client, _ = web_delivery
+    create_invoice(client)
+    invoice = db_session.query(Invoice).one()
+    delivery.flush_replies(invoice_id=invoice.id)
+    message = db_session.query(WhatsAppOutbound).filter(WhatsAppOutbound.purpose == "invoice.customer").one()
+    for _ in range(2):
+        delivery.reconcile_receipt({"biz_opaque_callback_data": message.key, "status": "failed"})
+    ticket = db_session.query(SupportTicket).one()
+    assert ticket.owner_user_id == seller.id
+    assert ticket.occurrences == 1
+    assert invoice.customer.phone not in ticket.message + ticket.internal_notes
+    delivery.reconcile_receipt({"biz_opaque_callback_data": message.key, "status": "read"})
+    delivery.reconcile_receipt({"biz_opaque_callback_data": message.key, "status": "failed"})
+    assert db_session.query(SupportTicket).count() == 1
+
+
+def test_interrupted_customer_sender_opens_ticket_without_resend(db_session, web_delivery):
+    _, client, _ = web_delivery
+    create_invoice(client)
+    invoice = db_session.query(Invoice).one()
+    delivery.flush_replies(invoice_id=invoice.id)
+    message = db_session.query(WhatsAppOutbound).filter(WhatsAppOutbound.purpose == "invoice.customer").one()
+    message.state = "sending"
+    message.available_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=1)
+    db_session.commit()
+    delivery.flush_replies(invoice_id=invoice.id)
+    db_session.refresh(message)
+    assert message.state == "uncertain"
+    assert db_session.query(SupportTicket).one().owner_user_id == invoice.issuer_id
 
 
 def test_basic_template_receipt_never_claims_the_pdf_was_delivered(db_session, web_delivery, monkeypatch):

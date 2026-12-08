@@ -81,7 +81,11 @@ def prepare_invoice_delivery(key: str) -> bool:
         db.commit()
         if not accepted:
             logger.error("Invoice WhatsApp preparation failed for invoice %s", invoice.invoice_id)
-        return accepted
+    if not accepted:
+        from app.services.support_incidents import capture_outbound_incident
+
+        capture_outbound_incident(key)
+    return accepted
 
 
 def invoice_delivery_evidence(db: Session, invoice: Invoice) -> InvoiceDeliveryEvidence:

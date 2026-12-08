@@ -53,6 +53,9 @@ jobs:
           tests/test_invoice_natural_language.py
           tests/test_guided_draft_edits.py
           tests/test_pending_price_flow.py
+          tests/test_smart_support.py
+          tests/test_support_postgres.py
+          tests/test_web_assistant.py
       - name: Validate deployment scripts
         run: |
           bash -n deploy/automation/github-deploy.sh deploy/automation/install-runner.sh
