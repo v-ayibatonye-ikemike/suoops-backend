@@ -204,7 +204,12 @@ def reconcile_receipt(receipt: dict[str, Any]) -> None:
             row.error = None
         if row.state == status and (row.status_at is None or previous_state != status):
             row.status_at = dt.datetime.now(dt.timezone.utc)
+        failed_key = row.key if row.state == "failed" and previous_state != "failed" else None
         db.commit()
+    if failed_key:
+        from app.services.support_incidents import capture_outbound_incident
+
+        capture_outbound_incident(failed_key)
 
 
 def deliver_reply(key: str) -> None:
@@ -325,6 +330,10 @@ def deliver_reply(key: str) -> None:
         db.commit()
     if error:
         logger.warning("WhatsApp outbox %s: %s (%s)", key, state, error)
+        if state in {"failed", "uncertain"}:
+            from app.services.support_incidents import capture_outbound_incident
+
+            capture_outbound_incident(key)
 
 
 def flush_replies(inbound_key: str | None = None, limit: int = 10, *, invoice_id: int | None = None) -> None:
@@ -339,10 +348,12 @@ def flush_replies(inbound_key: str | None = None, limit: int = 10, *, invoice_id
             {WhatsAppOutbound.state: "pending", WhatsAppOutbound.error: "preparation_interrupted"},
             synchronize_session=False,
         )
-        db.query(WhatsAppOutbound).filter(
+        interrupted = db.query(WhatsAppOutbound).filter(
             WhatsAppOutbound.state == "sending",
             WhatsAppOutbound.available_at < now,
-        ).update(
+        )
+        interrupted_keys = [row.key for row in interrupted.all() if row.invoice_id is not None]
+        interrupted.update(
             {
                 WhatsAppOutbound.state: "uncertain",
                 WhatsAppOutbound.error: "sender_interrupted",
@@ -359,5 +370,10 @@ def flush_replies(inbound_key: str | None = None, limit: int = 10, *, invoice_id
         if invoice_id is not None:
             query = query.filter(WhatsAppOutbound.invoice_id == invoice_id)
         keys = [row[0] for row in query.order_by(WhatsAppOutbound.created_at, WhatsAppOutbound.key).limit(limit)]
+    if interrupted_keys:
+        from app.services.support_incidents import capture_outbound_incident
+
+        for key in interrupted_keys:
+            capture_outbound_incident(key)
     for key in keys:
         deliver_reply(key)

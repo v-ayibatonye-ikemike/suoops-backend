@@ -62,3 +62,6 @@ class WebAssistantOut(BaseModel):
     ai_assisted: bool = False
     notice: str | None = None
     auto_action_id: str | None = None
+    support_url: str | None = None
+    support_reference: str | None = None
+    sources: list[str] = Field(default_factory=list)

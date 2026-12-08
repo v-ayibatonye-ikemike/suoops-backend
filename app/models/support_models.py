@@ -52,6 +52,10 @@ class SupportTicket(Base):
     __tablename__ = "support_tickets"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    occurrences: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
+    correlation_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     # Submitter info (may not be a registered user)
     name: Mapped[str] = mapped_column(String(200))
