@@ -85,7 +85,10 @@ async def test_send_invoice_notification(monkeypatch, sample_invoice):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text_sent,document_sent", [(False, False), (True, False)])
 async def test_returning_customer_failure_is_not_reported_as_success(
-    monkeypatch, sample_invoice, text_sent, document_sent,
+    monkeypatch,
+    sample_invoice,
+    text_sent,
+    document_sent,
 ):
     from app.bot.whatsapp_client import WhatsAppClient
     from app.core.config import settings
@@ -154,3 +157,47 @@ async def test_send_receipt_notification(monkeypatch, sample_invoice, db_session
 
     assert result == {"email": True, "whatsapp": True}
     assert calls == {"email": 1, "whatsapp": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("currency,expected", [("NGN", "₦1,000.00"), ("USD", "$1,000.00")])
+@pytest.mark.parametrize("document_template", [True, False])
+async def test_invoice_templates_use_invoice_currency_without_conversion(
+    monkeypatch,
+    sample_invoice,
+    currency,
+    expected,
+    document_template,
+):
+    from app.bot.whatsapp_client import WhatsAppClient
+    from app.core.config import settings
+
+    sample_invoice.currency = currency
+    service = NotificationService()
+    service.whatsapp_key = "test-key"
+    service.whatsapp_phone_number_id = "test-phone"
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_INVOICE_PAYMENT", "invoice_pdf" if document_template else None)
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_INVOICE", "invoice_basic")
+    send = Mock(return_value=True)
+    monkeypatch.setattr(WhatsAppClient, "send_template", send)
+    assert await service.send_invoice_whatsapp(sample_invoice, sample_invoice.customer.phone, sample_invoice.pdf_url)
+    components = send.call_args.kwargs["components"]
+    body = next(component for component in components if component["type"] == "body")
+    assert body["parameters"][3 if document_template else 2]["text"] == expected
+
+
+@pytest.mark.asyncio
+async def test_receipt_template_preserves_usd_invoice_amount(monkeypatch, sample_invoice):
+    from app.bot.whatsapp_client import WhatsAppClient
+    from app.core.config import settings
+
+    sample_invoice.currency = "USD"
+    service = NotificationService()
+    service.whatsapp_key = "test-key"
+    service.whatsapp_phone_number_id = "test-phone"
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_RECEIPT", "payment_receipt")
+    send = Mock(return_value=True)
+    monkeypatch.setattr(WhatsAppClient, "send_template", send)
+    assert await service.send_receipt_whatsapp(sample_invoice, sample_invoice.customer.phone, sample_invoice.pdf_url)
+    body = next(component for component in send.call_args.kwargs["components"] if component["type"] == "body")
+    assert body["parameters"][2]["text"] == "$1,000.00"
