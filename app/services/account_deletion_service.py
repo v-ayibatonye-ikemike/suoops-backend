@@ -11,10 +11,18 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import log_audit_event
+from app.models.ai_models import (
+    AICollectionDraft,
+    AICopilotBriefing,
+    AIFeedback,
+    AIProposedAction,
+    AITenantPreference,
+    AIUsageEvent,
+)
 from app.models.expense import Expense
 from app.models.models import Invoice, InvoiceLine, User
 from app.models.referral_models import Referral, ReferralCode, ReferralReward
@@ -24,8 +32,7 @@ logger = logging.getLogger(__name__)
 
 
 class AccountDeletionBlockedError(Exception):
-    """Raised when an account can't be deleted yet because it still has buyer
-    money in escrow (held/disputed). Callers should surface this as 409."""
+    """Protected escrow or shared-business records prevent deletion; surface as 409."""
 
 
 class AccountDeletionService:
@@ -50,7 +57,7 @@ class AccountDeletionService:
             ValueError: If user not found
             AccountDeletionBlockedError: If the seller has money still in escrow
         """
-        user = self.db.query(User).filter(User.id == user_id).one_or_none()
+        user = self.db.query(User).filter(User.id == user_id).with_for_update().one_or_none()
         if not user:
             raise ValueError("User not found")
 
@@ -91,6 +98,80 @@ class AccountDeletionService:
         }
 
         try:
+            for model in (AITenantPreference, AICopilotBriefing):
+                removed = self.db.execute(delete(model).where(model.data_owner_id == user_id)).rowcount
+                deletion_summary["deleted_items"][model.__tablename__] = removed
+            for model, draft_state in ((AICollectionDraft, "draft"), (AIProposedAction, "proposed")):
+                removed = self.db.execute(
+                    delete(model).where(model.data_owner_id == user_id, model.status == draft_state)
+                ).rowcount
+                deletion_summary["deleted_items"][model.__tablename__] = removed
+            self.db.execute(
+                update(AIUsageEvent)
+                .where(AIUsageEvent.data_owner_id == user_id)
+                .values(
+                    data_owner_id=None,
+                    actor_user_id=None,
+                    actor_admin_user_id=None,
+                    details=None,
+                )
+            )
+            self.db.execute(
+                update(AIFeedback)
+                .where(AIFeedback.data_owner_id == user_id)
+                .values(
+                    data_owner_id=None,
+                    actor_user_id=None,
+                    comment=None,
+                    context_id=None,
+                )
+            )
+            self.db.execute(
+                update(AIProposedAction)
+                .where(AIProposedAction.data_owner_id == user_id)
+                .values(
+                    data_owner_id=None,
+                    proposed_by_user_id=None,
+                    decided_by_user_id=None,
+                    title="Deleted account action",
+                    reason="Private narrative removed after account deletion.",
+                    action_url="/dashboard",
+                    payload={},
+                    dedupe_key=AIProposedAction.public_id,
+                )
+            )
+            self.db.execute(
+                update(AICollectionDraft)
+                .where(AICollectionDraft.data_owner_id == user_id)
+                .values(
+                    data_owner_id=None,
+                    created_by_user_id=None,
+                    invoice_id=None,
+                    recipient_masked="[removed]",
+                    subject=None,
+                    message="[removed]",
+                    explanation="[removed]",
+                    reason_codes=[],
+                    failure_reason=None,
+                    dedupe_key=AICollectionDraft.public_id,
+                )
+            )
+            for model, actor_column in (
+                (AICollectionDraft, AICollectionDraft.created_by_user_id),
+                (AIProposedAction, AIProposedAction.proposed_by_user_id),
+                (AIFeedback, AIFeedback.actor_user_id),
+                (AITenantPreference, AITenantPreference.updated_by_user_id),
+            ):
+                self.db.execute(update(model).where(actor_column == user_id).values({actor_column: None}))
+            self.db.execute(
+                update(AIUsageEvent).where(AIUsageEvent.actor_user_id == user_id).values(actor_user_id=None)
+            )
+            self.db.execute(
+                update(AIProposedAction)
+                .where(AIProposedAction.decided_by_user_id == user_id)
+                .values(decided_by_user_id=None)
+            )
+
             # 1. Delete invoice lines (child of invoices)
             invoice_ids = [inv.id for inv in self.db.query(Invoice.id).filter(Invoice.issuer_id == user_id).all()]
             if invoice_ids:
@@ -132,12 +213,8 @@ class AccountDeletionService:
             deletion_summary["deleted_items"]["teams_owned"] = teams_deleted
 
             # 6. Delete expenses (legacy table, explicit for safety)
-            try:
-                expenses_deleted = self.db.execute(delete(Expense).where(Expense.user_id == user_id)).rowcount
-                deletion_summary["deleted_items"]["expenses"] = expenses_deleted
-            except Exception as e:
-                # Expense table might not exist in some environments
-                logger.debug("Expense table deletion skipped: %s", e)
+            expenses_deleted = self.db.execute(delete(Expense).where(Expense.user_id == user_id)).rowcount
+            deletion_summary["deleted_items"]["expenses"] = expenses_deleted
 
             # 7. The following are cascade deleted via User relationships:
             # - OAuth tokens

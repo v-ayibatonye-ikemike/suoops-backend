@@ -46,6 +46,8 @@ jobs:
           tests/test_gmv_bloat_guard.py
           tests/test_invoice_delivery_status.py
           tests/test_invoice_whatsapp_outbox.py
+          tests/test_account_deletion_ai.py
+          tests/test_account_deletion_escrow_guard.py
           tests/test_notification_facade.py
           tests/test_production_cors.py
           tests/test_whatsapp_reliability.py
