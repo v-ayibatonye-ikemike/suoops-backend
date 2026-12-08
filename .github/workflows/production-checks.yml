@@ -48,6 +48,7 @@ jobs:
           tests/test_invoice_whatsapp_outbox.py
           tests/test_notification_facade.py
           tests/test_production_cors.py
+          tests/test_csrf_middleware.py
           tests/test_whatsapp_reliability.py
           tests/test_whatsapp_postgres.py
           tests/test_invoice_natural_language.py
