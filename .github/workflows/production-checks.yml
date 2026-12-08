@@ -41,6 +41,8 @@ jobs:
           python -m pytest -q
           tests/test_manual_invoice_fees.py
           tests/test_manual_fee_refund.py
+          tests/test_wallet_topup.py
+          tests/test_paystack_webhook.py
           tests/test_gmv_bloat_guard.py
           tests/test_invoice_delivery_status.py
           tests/test_notification_facade.py

@@ -1,5 +1,40 @@
 # Payment Link Testing Guide
 
+## Prepaid wallet top-ups (December 2026)
+
+- `POST /invoices/purchase-pack?amount=1250` initializes checkout; it does not
+  mean the wallet was credited.
+- The signed Paystack webhook commits the wallet credit and transaction status.
+- `GET /invoices/purchase-pack/{reference}/status` requires authentication and
+  returns only the current user's stored top-up reference and payment status.
+  It does not initiate a charge or credit a wallet.
+- The dashboard checks this durable status instead of declaring success after
+  a timer. Pending, failed, cancelled, refunded, missing and inaccessible
+  references must never show a successful top-up. A failed status check retries
+  the same reference, not a new purchase.
+
+### Production connectivity
+
+The VPS connects directly to Paystack from its allowlisted public IPv4.
+`PAYSTACK_PROXY` must remain unset unless a working, intentionally managed
+forward proxy is required. Deleting a proxy droplet without removing this
+setting breaks checkout initialization and other provider calls.
+
+When replacing the VPS, allowlist its actual outbound IPv4 in Paystack before
+switching traffic. A DigitalOcean Reserved IP does not automatically become the
+outbound source address. Never remove IP restrictions as a connectivity fix.
+
+After configuration changes, recreate the API, worker and beat services under
+the deployment lock and check authenticated, read-only provider connectivity
+through `paystack_client`, followed by API readiness. Do not print API keys,
+balances or customer records. Production uses raw env-file values: quoted empty
+strings can become literal proxy URLs, so remove an unused proxy key entirely.
+Preserve service logs before container recreation.
+
+Targeted regressions: `tests/test_wallet_topup.py`,
+`tests/test_paystack_webhook.py`, and frontend
+`src/api/__tests__/billing-success.test.tsx`.
+
 ## 🎉 NEW: Payment URL in API Response (Oct 22, 2025)
 
 **The `payment_url` field is now returned in all invoice API responses!**
