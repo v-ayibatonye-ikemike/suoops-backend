@@ -177,6 +177,8 @@ class InventoryService:
         unit_price,
         invoice_line_id: int | None = None,
         reference_id: str | None = None,
+        *,
+        commit: bool = True,
     ) -> StockMovement | None:
         """Record a sale and deduct stock."""
         return self._stock.record_sale(
@@ -185,6 +187,7 @@ class InventoryService:
             unit_price=unit_price,
             invoice_line_id=invoice_line_id,
             reference_id=reference_id,
+            commit=commit,
         )
 
     def record_purchase(

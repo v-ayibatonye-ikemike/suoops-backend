@@ -7,6 +7,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
@@ -22,6 +23,7 @@ from app.bot.whatsapp_adapter import WhatsAppHandler
 from app.bot.whatsapp_client import WhatsAppClient
 from app.core.exceptions import InvoiceBalanceExhaustedError
 from app.db.base_class import Base
+from app.models.inventory_models import Product, StockMovement
 from app.models.models import Invoice, User
 from app.models.whatsapp_models import WhatsAppConversation, WhatsAppInbound, WhatsAppOutbound
 from app.services.invoice_service import InvoiceService
@@ -127,6 +129,54 @@ def test_postgres_distinct_concurrent_sales_cannot_overdraw(postgres):
     with sessions() as db:
         assert db.query(Invoice).count() == 1
         assert db.get(User, merchant_id).wallet_balance_kobo == 0
+
+
+@pytest.mark.parametrize("same_operation", [True, False])
+def test_postgres_paid_sales_serialize_stock_and_idempotent_wallet_charges(postgres, monkeypatch, same_operation):
+    sessions, _ = postgres
+    fee = platform_fee_kobo(6000, channel="manual")
+    owner_id = merchant(sessions, fee if same_operation else fee * 8)
+    with sessions() as db:
+        product = Product(
+            user_id=owner_id, sku="STOCK-SALE", name="Stock sale",
+            selling_price=Decimal("3000"), quantity_in_stock=5, track_stock=True,
+        )
+        db.add(product)
+        db.commit()
+        product_id = product.id
+    monkeypatch.setattr(InvoiceService, "_complete_paid_invoice", Mock())
+    barrier = Barrier(8)
+
+    def attempt(number):
+        barrier.wait(timeout=20)
+        with sessions() as db:
+            try:
+                invoice = InvoiceService(db, Mock()).create_invoice(
+                    owner_id,
+                    {
+                        "source_message_key": f"quick-sale:{0 if same_operation else number}",
+                        "channel": "quick_sale", "payment_method": "cash",
+                        "customer_name": "Walk-in Customer", "amount": 6000, "currency": "NGN",
+                        "lines": [{"product_id": product_id, "description": "Stock sale",
+                                   "quantity": 2, "unit_price": 3000}],
+                    },
+                    settle_paid=True,
+                )
+                return invoice.id
+            except ValueError as exc:
+                assert "Insufficient stock" in str(exc)
+                return None
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(attempt, range(8)))
+    with sessions() as db:
+        count = 1 if same_operation else 2
+        assert len({result for result in results if result is not None}) == count
+        assert sum(result is not None for result in results) == (8 if same_operation else 2)
+        assert db.query(Invoice).filter_by(status="paid").count() == count
+        assert db.query(StockMovement).count() == count
+        assert db.get(Product, product_id).quantity_in_stock == 5 - count * 2
+        assert db.get(User, owner_id).wallet_balance_kobo == (0 if same_operation else fee * 6)
 
 
 def test_postgres_parallel_callbacks_and_claims_are_unique(postgres):

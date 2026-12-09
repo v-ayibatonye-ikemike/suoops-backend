@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from decimal import Decimal
 from typing import Any, Generic, Literal, TypeVar
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
@@ -64,6 +65,12 @@ class InvoiceCreate(BaseModel):
         return self
 
 
+class QuickSaleLine(InvoiceLineIn):
+    description: str = Field(min_length=1, max_length=200)
+    unit_price: Decimal = Field(gt=0, decimal_places=2, max_digits=15)
+    product_id: int | None = Field(default=None, gt=0)
+
+
 class QuickSaleCreate(BaseModel):
     """A walk-in / in-person sale: no customer required, paid immediately.
 
@@ -73,7 +80,9 @@ class QuickSaleCreate(BaseModel):
     marked paid in a single call.
     """
 
-    amount: Decimal = Field(..., gt=0, description="Amount must be greater than 0")
+    amount: Decimal = Field(..., gt=0, decimal_places=2, max_digits=15)
+    operation_id: UUID | None = None
+    lines: list[QuickSaleLine] | None = Field(default=None, min_length=1, max_length=100)
     currency: Literal["NGN", "USD"] = "NGN"
     description: str | None = Field(default=None, max_length=200)
     payment_method: Literal["cash", "transfer", "card", "other"] = "cash"
@@ -81,6 +90,14 @@ class QuickSaleCreate(BaseModel):
     # sale is still recorded and marked paid immediately; this only helps the
     # business recognise the entry later (e.g. a regular customer paying cash).
     customer_name: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_line_total(self) -> QuickSaleCreate:
+        if self.lines is not None:
+            total = sum((line.unit_price * line.quantity for line in self.lines), Decimal(0))
+            if total != self.amount:
+                raise ValueError("Sale amount must equal the total of its items")
+        return self
 
 
 class CustomerOut(BaseModel):

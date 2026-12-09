@@ -6,11 +6,11 @@ import datetime as dt
 import logging
 from decimal import Decimal
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
 
 from app import metrics
-from app.core.exceptions import MissingBankDetailsError
+from app.core.exceptions import MissingBankDetailsError, SaleOperationConflictError, SuoOpsException
 from app.models import models
 from app.services.fiscalization_service import VATCalculator
 from app.utils.id_generator import generate_id
@@ -110,8 +110,12 @@ class InvoiceCreationMixin:
         async_pdf: bool = False,
         created_by_user_id: int | None = None,
         consume_balance: bool = True,
+        *,
+        settle_paid: bool = False,
     ) -> models.Invoice:
         invoice_type = data.get("invoice_type", "revenue")
+        if settle_paid and (invoice_type != "revenue" or data.get("channel") != "quick_sale"):
+            raise ValueError("Immediate settlement is only supported for quick sales")
         source_message_key: str | None = None
         if data.get("source_message_key") is not None:
             raw_source_key = data["source_message_key"]
@@ -129,6 +133,8 @@ class InvoiceCreationMixin:
                 .one_or_none()
             )
             if existing is not None:
+                if settle_paid:
+                    self._validate_sale_replay(existing, data)
                 return existing
 
         # Idempotency safety net. A double-submit — a fast double-tap (the button's
@@ -276,6 +282,8 @@ class InvoiceCreationMixin:
         self.db.add(invoice)
         invoice.source_message_key = source_message_key
         try:
+            if settle_paid:
+                self._prepare_paid_sale(invoice, created_by_user_id or issuer_id)
             if invoice_type == "revenue" and consume_balance:
                 self.deduct_invoice_balance(issuer_id, amount=invoice.amount, commit=False)
             if invoice_type == "revenue" and data.get("queue_whatsapp_delivery") and customer.phone:
@@ -296,7 +304,12 @@ class InvoiceCreationMixin:
                     .one_or_none()
                 )
                 if existing is not None:
+                    if settle_paid:
+                        self._validate_sale_replay(existing, data)
                     return existing
+            raise
+        except (ValueError, SQLAlchemyError, SuoOpsException):
+            self.db.rollback()
             raise
         self.db.refresh(invoice)
 
@@ -391,7 +404,29 @@ class InvoiceCreationMixin:
         if self.cache:
             self.cache.invalidate_user_invoices(issuer_id)
 
+        if settle_paid:
+            self._complete_paid_invoice(invoice)
         return invoice
+
+    @staticmethod
+    def _validate_sale_replay(invoice: models.Invoice, data: dict[str, object]) -> None:
+        saved_lines = [
+            (line.product_id, line.description, line.quantity, line.unit_price)
+            for line in sorted(invoice.lines, key=lambda line: line.id)
+        ]
+        requested_lines = [
+            (line.get("product_id"), line["description"].strip(), line["quantity"], Decimal(str(line["unit_price"])))
+            for line in data["lines"]
+        ]
+        if (
+            invoice.channel != "quick_sale"
+            or invoice.amount != Decimal(str(data["amount"]))
+            or invoice.currency != data["currency"]
+            or invoice.payment_method != data["payment_method"]
+            or invoice.customer.name != data["customer_name"]
+            or saved_lines != requested_lines
+        ):
+            raise SaleOperationConflictError(invoice.invoice_id)
 
     def _queue_pdf_generation(self, invoice: models.Invoice, invoice_type: str, user: models.User) -> None:
         from app.storage.s3_client import s3_client

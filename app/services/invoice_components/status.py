@@ -185,6 +185,51 @@ class InvoiceStatusMixin:
             self.db.commit()
 
         if status == "paid" and previous_status != "paid":
+            self._complete_paid_invoice(invoice, via_online=via_online)
+
+        if self.cache:
+            self.cache.invalidate_invoice(invoice_id)
+            self.cache.invalidate_user_invoices(issuer_id)
+
+        return self.get_invoice(issuer_id, invoice_id)
+
+    def _prepare_paid_sale(self, invoice: models.Invoice, updated_by_user_id: int) -> None:
+        from app.models.inventory_models import Product
+        from app.services.inventory import InventoryService
+
+        product_ids = sorted({line.product_id for line in invoice.lines if line.product_id is not None})
+        with self.db.no_autoflush:
+            products = (
+                self.db.query(Product)
+                .filter(Product.user_id == invoice.issuer_id, Product.id.in_(product_ids))
+                .order_by(Product.id)
+                .populate_existing()
+                .with_for_update()
+                .all()
+            ) if product_ids else []
+        if len(products) != len(product_ids) or any(not product.is_active for product in products):
+            raise ValueError("Choose active products from this business's catalogue")
+
+        if review_reason := _manual_confirm_review_reason(self.db, invoice):
+            invoice.payment_review_status = "pending"
+            invoice.payment_review_reason = review_reason
+        invoice.status = "paid"
+        invoice.paid_at = dt.datetime.now(dt.timezone.utc)
+        invoice.status_updated_at = invoice.paid_at
+        invoice.status_updated_by_user_id = updated_by_user_id
+        self.db.flush()
+        inventory = InventoryService(self.db, invoice.issuer_id)
+        for line in invoice.lines:
+            if line.product_id is not None:
+                inventory.record_sale(
+                    product_id=line.product_id, quantity=line.quantity,
+                    unit_price=line.unit_price, invoice_line_id=line.id,
+                    reference_id=invoice.invoice_id, commit=False,
+                )
+
+    def _complete_paid_invoice(self, invoice: models.Invoice, via_online: bool = False) -> None:
+        invoice_id = invoice.invoice_id
+        if invoice.status == "paid":
             # Refresh invoice to load updated relationships (created_by, status_updated_by)
             self.db.refresh(invoice)
             # Explicitly load the status_updated_by relationship if we just set it
@@ -218,12 +263,6 @@ class InvoiceStatusMixin:
                     "Failed to enqueue first-paid referral nudge for issuer %s",
                     invoice.issuer_id,
                 )
-
-        if self.cache:
-            self.cache.invalidate_invoice(invoice_id)
-            self.cache.invalidate_user_invoices(issuer_id)
-
-        return self.get_invoice(issuer_id, invoice_id)
 
     def review_payment(
         self,

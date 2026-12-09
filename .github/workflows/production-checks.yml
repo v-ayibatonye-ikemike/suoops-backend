@@ -40,6 +40,10 @@ jobs:
         run: >-
           python -m pytest -q
           tests/test_manual_invoice_fees.py
+          tests/test_quick_sale.py
+          tests/test_stock_linked_quick_sale.py
+          tests/test_stock_movement_consistency.py
+          tests/test_stock_movement_costs.py
           tests/test_manual_fee_refund.py
           tests/test_wallet_topup.py
           tests/test_paystack_webhook.py
