@@ -70,6 +70,16 @@ class InvoiceError(SuoOpsException):
     pass
 
 
+class SaleOperationConflictError(InvoiceError):
+    def __init__(self, invoice_id: str):
+        super().__init__(
+            message="This sale was already saved with different details. Open the saved sale before recording another.",
+            code="INV006",
+            status_code=409,
+            details={"invoice_id": invoice_id},
+        )
+
+
 class InvoiceNotFoundError(InvoiceError):
     """Invoice does not exist or user doesn't have access."""
 

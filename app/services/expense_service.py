@@ -60,6 +60,8 @@ def record_expense_invoice(
     receipt_text: str | None = None,
     notes: str | None = None,
     created_by_user_id: int | None = None,
+    source_message_key: str | None = None,
+    purchase_order_id: int | None = None,
 ) -> models.Invoice:
     """Record a business expense as a paid expense-invoice and return it.
 
@@ -80,6 +82,29 @@ def record_expense_invoice(
 
     desc = (description or category or "Expense").strip() or "Expense"
     normalized_category = category or "other"
+    if source_message_key:
+        db.query(models.User).filter(models.User.id == user_id).with_for_update().one()
+        existing = db.query(models.Invoice).filter(
+            models.Invoice.issuer_id == user_id,
+            models.Invoice.source_message_key == source_message_key,
+        ).one_or_none()
+        if existing:
+            if (
+                existing.invoice_type != "expense" or existing.amount != amt
+                or existing.category != normalized_category
+                or (existing.merchant or "") != (merchant or "")
+                or (existing.due_date or existing.created_at).date() != due.date()
+                or (existing.lines[0].description if existing.lines else "") != desc
+                or (existing.notes or "") != (notes or "")
+            ):
+                from app.core.exceptions import InvoiceError
+
+                raise InvoiceError(
+                    "This purchase already has a saved expense with different details. "
+                    "Review it before recording another.",
+                    code="INV006", status_code=409, details={"invoice_id": existing.invoice_id},
+                )
+            return existing
     duplicate = _find_possible_duplicate(
         db,
         user_id=user_id,
@@ -91,6 +116,8 @@ def record_expense_invoice(
 
     data: dict[str, object] = {
         "invoice_type": "expense",
+        "source_message_key": source_message_key,
+        "purchase_order_id": purchase_order_id,
         "amount": amt,
         "due_date": due,
         "category": normalized_category,

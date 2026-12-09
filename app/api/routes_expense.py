@@ -24,7 +24,8 @@ from app.models.expense_schemas import (
     ExpenseSummary,
     ExpenseUpdate,
 )
-from app.models.models import Invoice
+from app.models.inventory_models import PurchaseOrder
+from app.models.models import Invoice, User
 from app.services.expense_service import expense_invoice_to_out, record_expense_invoice
 from app.services.tax_reporting.period_utils import calculate_period_range
 
@@ -249,7 +250,8 @@ def delete_expense(
     data_owner_id: DataOwnerDep,
     db: DbDep,
 ):
-    """Delete an expense"""
+    """Delete an expense and unlink its purchase without changing received stock."""
+    db.query(User).filter(User.id == data_owner_id).with_for_update().one()
     invoice = (
         db.query(Invoice)
         .filter(
@@ -271,6 +273,9 @@ def delete_expense(
         "documented": bool(invoice.receipt_url),
         "flag_reason": invoice.expense_flag_reason,
     }
+    db.query(PurchaseOrder).filter(
+        PurchaseOrder.user_id == data_owner_id, PurchaseOrder.expense_invoice_id == invoice.id,
+    ).update({PurchaseOrder.expense_invoice_id: None})
     db.delete(invoice)
     db.commit()
     log_audit_event(

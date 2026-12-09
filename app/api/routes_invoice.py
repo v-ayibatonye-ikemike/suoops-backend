@@ -300,9 +300,13 @@ async def create_quick_sale(
     pipeline as any other invoice (inventory deduction, receipt generation,
     fraud-review gate on large self-confirmed amounts), so it behaves
     identically to a business manually marking an invoice paid.
-    """
-    check_invoice_limit(db, data_owner_id)
 
+    Catalogue lines must total the amount. Stock, fee and paid status commit
+    atomically; an unavailable/inactive/foreign product rejects the whole sale.
+    Reuse operation_id on retries, including after an uncertain network result.
+    A replay returns the saved sale without charging again; changed details
+    under the same operation return 409. Amount-only clients remain supported.
+    """
     svc = get_invoice_service_for_user(data_owner_id, db)
     sale_data = {
         "amount": data.amount,
@@ -310,10 +314,11 @@ async def create_quick_sale(
         "invoice_type": "revenue",
         "channel": "quick_sale",
         "payment_method": data.payment_method,
-        "customer_name": data.customer_name or "Walk-in Customer",
-        "lines": [
+        "customer_name": (data.customer_name or "").strip() or "Walk-in Customer",
+        "source_message_key": f"quick-sale:{data.operation_id}" if data.operation_id else None,
+        "lines": [line.model_dump() for line in data.lines] if data.lines is not None else [
             {
-                "description": data.description or "Walk-in sale",
+                "description": (data.description or "").strip() or "Walk-in sale",
                 "quantity": 1,
                 "unit_price": data.amount,
             }
@@ -325,15 +330,7 @@ async def create_quick_sale(
             data=sale_data,
             async_pdf=True,
             created_by_user_id=current_user_id,
-        )
-        # A walk-in sale with no customer contact is created as
-        # "awaiting_confirmation" (see InvoiceCreationMixin.create_invoice) —
-        # flip it straight to "paid" since the money was already collected.
-        invoice = svc.update_status(
-            data_owner_id,
-            invoice.invoice_id,
-            "paid",
-            updated_by_user_id=current_user_id,
+            settle_paid=True,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

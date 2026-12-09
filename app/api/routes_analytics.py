@@ -290,6 +290,7 @@ class CustomerInsightItem(BaseModel):
     id: int
     name: str
     phone: str | None = None
+    email: str | None = None
     total_spent: float
     invoice_count: int
     paid_count: int
@@ -303,6 +304,9 @@ class CustomerInsightsOut(BaseModel):
     summary: dict[str, int]
     dormant_customers: list[CustomerInsightItem]
     total_analyzed: int
+    total_customers: int = 0
+    offset: int = 0
+    has_more: bool = False
 
 
 @router.get("/customer-insights", response_model=CustomerInsightsOut)
@@ -311,6 +315,8 @@ def get_customer_insights(
     data_owner_id: DataOwnerDep,
     db: DbDep,
     limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    search: str | None = Query(None, max_length=200),
 ):
     """Customer value, payment behaviour, and dormancy insights.
 
@@ -318,7 +324,7 @@ def get_customer_insights(
     business knows who to nurture and who to re-engage.
     """
     require_plan_feature(db, current_user_id, "customer_insights", "Customer Insights")
-    return calculate_customer_insights(db, data_owner_id, limit)
+    return calculate_customer_insights(db, data_owner_id, limit, search=search, offset=offset)
 
 
 # ── Professionalism Score ────────────────────────────────────────────
