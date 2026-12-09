@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.models.inventory_models import Supplier
 from app.models.inventory_schemas import SupplierCreate, SupplierUpdate
+from app.models.models import User
 
 from .base import InventoryServiceBase
 
@@ -26,10 +27,20 @@ class SupplierService(InventoryServiceBase):
     def __init__(self, db: Session, user_id: int):
         super().__init__(db, user_id)
 
-    def create(self, data: SupplierCreate) -> Supplier:
+    def create(self, data: SupplierCreate, *, source_message_key: str | None = None) -> Supplier:
         """Create a new supplier."""
+        if source_message_key:
+            self._db.query(User).filter(User.id == self._user_id).with_for_update().one()
+            existing = self._db.query(Supplier).filter(
+                Supplier.user_id == self._user_id, Supplier.source_message_key == source_message_key,
+            ).one_or_none()
+            if existing is not None:
+                if any(getattr(existing, key) != value for key, value in data.model_dump().items()):
+                    raise ValueError("This supplier was already saved with different details. Review it in Inventory.")
+                return existing
         supplier = Supplier(
             user_id=self._user_id,
+            source_message_key=source_message_key,
             name=data.name,
             contact_name=data.contact_name,
             email=data.email,

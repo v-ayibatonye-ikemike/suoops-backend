@@ -23,6 +23,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
@@ -334,12 +335,16 @@ class Supplier(Base):
     """
 
     __tablename__ = "supplier"
-    __table_args__ = (Index("ix_supplier_user_name", "user_id", "name"),)
+    __table_args__ = (
+        Index("ix_supplier_user_name", "user_id", "name"),
+        UniqueConstraint("user_id", "source_message_key", name="uq_supplier_source_message"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), nullable=False, index=True)
 
     name: Mapped[str] = mapped_column(String(200), nullable=False)
+    source_message_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     contact_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     email: Mapped[str | None] = mapped_column(String(255), nullable=True)
     phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
@@ -385,7 +390,10 @@ class PurchaseOrder(Base):
     """
 
     __tablename__ = "purchase_order"
-    __table_args__ = (Index("ix_purchase_order_user_status", "user_id", "status"),)
+    __table_args__ = (
+        Index("ix_purchase_order_user_status", "user_id", "status"),
+        UniqueConstraint("user_id", "source_message_key", name="uq_purchase_order_source_message"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), nullable=False, index=True)
@@ -393,6 +401,7 @@ class PurchaseOrder(Base):
     expense_invoice_id: Mapped[int | None] = mapped_column(
         ForeignKey("invoice.id", ondelete="SET NULL"), nullable=True, unique=True,
     )
+    source_message_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     # Order identification
     order_number: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)

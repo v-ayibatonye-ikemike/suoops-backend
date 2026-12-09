@@ -4,6 +4,53 @@
 
 Send text or voice messages to the Suopay WhatsApp Bot to instantly create and send invoices to your customers. No need to log into the dashboard - just send a message!
 
+## Connected Seller Workspace
+
+Type `business` for the connected workflow guide. These commands use the same
+catalogue, purchase orders, stock, expense records and customer history as the
+dashboard:
+
+| Command | Action |
+|---|---|
+| `purchases` / `purchases 2` | Browse purchase orders, with stable numeric IDs |
+| `purchase 3 Soap, 2 Cream` | Review a purchase draft using saved unit-cost estimates |
+| `suppliers` / `suppliers 2` | Browse saved suppliers |
+| `supplier Ada Supplies \| 08012345678` | Review a new supplier; phone is optional |
+| `assign 12 supplier 4` | Review assigning supplier #4 to purchase #12 |
+| `receive 12` | Review receiving all outstanding goods on purchase #12 |
+| `purchase expense 12 20000 2026-12-09` | Review money already paid for purchase #12 |
+| `link expense 52 purchase 12` | Associate existing expense #52 without adding spending |
+| `customers Joy` | Search saved customer history by name, phone or email |
+| `next customers` | Continue the same customer search |
+| `repeat invoice 42` | Start a guided invoice with customer #42's saved contact details |
+| `paid sale cash 2 Soap` | Review an already-paid catalogue sale, its total and wallet fee |
+
+Use exact product names, SKUs or `#product_id`; separate items with commas.
+Paid-sale methods are `cash`, `transfer`, `card`, and `other`; catalogue paid-sale
+amounts are recorded in NGN. A review supports up to 20 items.
+
+Writes require the exact `confirm CODE` shown in a 15-minute review. A bare
+`yes` does not write anything. `continue` resumes the review; `cancel draft`
+discards it. Existing invoice drafts are not overwritten. Read commands do not
+silently advance a pending action.
+
+Receiving changes stock, not payments. Only confirm a purchase expense after
+the supplier was paid; if that spending already exists, link it instead.
+Neither action adds stock a second time. Paid-sale confirmation records stock,
+the existing wallet fee, paid state and payment-review safeguards through the
+same atomic service as the dashboard. Retrying an uncertain confirmation uses
+the original operation and does not create another supplier, purchase or sale.
+A saved sale may have a receipt still being prepared; do not recreate it.
+
+Members can read their business's records and create sales/invoices attributed
+to them using the owner's workspace and wallet. Purchasing writes remain
+owner/admin-only and are checked again at confirmation. Repeat-customer drafts
+retain saved phone and email; a separate explicit send is still required.
+Searching customers does not message them or grant marketing consent.
+
+Deployment requires Alembic revision `20261209_bot_workflow_keys` after
+`20261209_purchase_expense`, before releasing the updated bot.
+
 **Your Centralized Bot Number:** Connected via Phone ID `817255254808254`
 
 ---

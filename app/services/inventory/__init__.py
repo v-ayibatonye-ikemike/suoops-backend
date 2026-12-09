@@ -247,9 +247,9 @@ class InventoryService:
     # Supplier Operations (delegated to SupplierService)
     # ========================================================================
 
-    def create_supplier(self, data: SupplierCreate) -> Supplier:
+    def create_supplier(self, data: SupplierCreate, *, source_message_key: str | None = None) -> Supplier:
         """Create a new supplier."""
-        return self._suppliers.create(data)
+        return self._suppliers.create(data, source_message_key=source_message_key)
 
     def get_supplier(self, supplier_id: int) -> Supplier | None:
         """Get a supplier by ID."""
@@ -290,6 +290,7 @@ class InventoryService:
         *,
         quantities: dict[int, int] | None = None,
         notes: str | None = None,
+        source_message_key: str | None = None,
     ) -> PurchaseOrder | None:
         """Generate a draft purchase order for low-stock products."""
         return self._purchase_orders.generate_draft(
@@ -297,6 +298,7 @@ class InventoryService:
             trigger_invoice_id=trigger_invoice_id,
             quantities=quantities,
             notes=notes,
+            source_message_key=source_message_key,
         )
 
     def receive_purchase_order(self, order_id: int) -> PurchaseOrder:

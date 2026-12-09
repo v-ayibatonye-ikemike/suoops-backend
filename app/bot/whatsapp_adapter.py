@@ -10,6 +10,8 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_data_owner_id
+from app.bot.business_workflows import KIND as BUSINESS_ACTION_KIND
+from app.bot.business_workflows import BusinessWorkflows
 from app.bot.conversation_commands import command_text, match_command
 from app.bot.conversation_window import mark_conversation_active
 from app.bot.draft_store import DraftStorageError, delete_draft, get_draft_message_key, load_draft
@@ -88,6 +90,9 @@ class WhatsAppHandler:
         self.expense_processor = ExpenseIntentProcessor(db=db, client=client)
         self.support_handler = SupportHandler(db=db, client=client)
         self.product_flow = ProductInvoiceFlow(db=db, client=client)
+        self.business_flow = BusinessWorkflows(
+            db, client, lambda sender: self.invoice_processor._resolve_issuer_id(sender),
+        )
         self.voice_processor = VoiceMessageProcessor(
             client=client,
             nlp=nlp,
@@ -125,6 +130,11 @@ class WhatsAppHandler:
         return False
 
     def _send_draft_guidance(self, sender: str) -> bool:
+        from app.bot.business_workflows import current_action
+
+        business = current_action(sender)
+        if business and business.result is None:
+            return self.business_flow.resume(sender)
         onboarding = get_onboarding_session(sender)
         cart = get_cart(sender)
         pending = get_pending_price_session(sender)
@@ -158,6 +168,8 @@ class WhatsAppHandler:
         return True
 
     def _resume_applied_draft(self, sender: str, message_key: str) -> bool:
+        if get_draft_message_key(BUSINESS_ACTION_KIND, sender) == message_key:
+            return self.business_flow.resume(sender)
         onboarding = get_onboarding_session(sender)
         cart = get_cart(sender)
         if onboarding and onboarding.last_message_key == message_key:
@@ -278,10 +290,11 @@ class WhatsAppHandler:
                     .one_or_none()
                 )
                 if existing is not None:
-                    if self.invoice_processor._resolve_issuer_id(sender) != existing.issuer_id:
+                    actor_id = self.invoice_processor._resolve_issuer_id(sender)
+                    if actor_id is None or get_data_owner_id(actor_id, self.db) != existing.issuer_id:
                         raise ValueError("WhatsApp invoice operation ownership mismatch")
                     self.invoice_processor.resume_created_invoice(sender, existing)
-                    self._clear_completed_drafts(sender, existing.issuer_id)
+                    self._clear_completed_drafts(sender, actor_id)
                     return
                 if self._resume_applied_draft(sender, source_key):
                     return
@@ -501,6 +514,9 @@ class WhatsAppHandler:
                 )
                 return
 
+        if self.business_flow.try_handle(sender, text):
+            return
+
         if self._handle_read_command(sender, command or text_lower):
             return
 
@@ -525,13 +541,14 @@ class WhatsAppHandler:
                 )
             return
         if command == "cancel draft":
+            delete_draft(BUSINESS_ACTION_KIND, sender)
             clear_onboarding(sender)
             clear_cart(sender)
             clear_pending_price_session(sender)
             delete_draft("clarification", sender)
             self.client.send_text(
                 sender,
-                "Drafts cleared. Your existing invoices have not been changed.\n"
+                "Drafts cleared. Your existing invoices, purchases, stock and expenses have not been changed.\n"
                 "Type *invoice* to start again or *help* for options.",
             )
             return
@@ -812,12 +829,11 @@ class WhatsAppHandler:
                     issuer_id = self.invoice_processor._resolve_issuer_id(sender)
                     if issuer_id:
                         invoice_service = build_invoice_service(self.db, user_id=issuer_id)
-                        if self.invoice_processor._enforce_quota(invoice_service, issuer_id, sender):
-                            invoice = await self.invoice_processor._create_invoice(
-                                invoice_service, issuer_id, sender, invoice_data, {}
-                            )
-                            if invoice is not None:
-                                clear_cart(sender)
+                        invoice = await self.invoice_processor._create_invoice(
+                            invoice_service, issuer_id, sender, invoice_data, {}
+                        )
+                        if invoice is not None:
+                            clear_cart(sender)
                 return
 
         # ── Pending-price session (qty-only items needing prices) ──
@@ -1159,8 +1175,6 @@ class WhatsAppHandler:
         if not issuer_id:
             return
         invoice_service = build_invoice_service(self.db, user_id=issuer_id)
-        if not self.invoice_processor._enforce_quota(invoice_service, issuer_id, sender):
-            return
         invoice = await self.invoice_processor._create_invoice(
             invoice_service,
             issuer_id,
@@ -2093,6 +2107,7 @@ class WhatsAppHandler:
             "*What would you like to do?*\n\n"
             "*invoice* - create an invoice step by step\n"
             "*products* - invoice from your stock\n"
+            "*business* - purchases, suppliers, receiving, expenses, customers and paid sales\n"
             "*add product* - open the guided product form\n"
             "*owed* - see unpaid invoices and choose a follow-up\n"
             "*status* - cash today and outstanding balances\n"
@@ -2128,6 +2143,7 @@ class WhatsAppHandler:
             "📦 *INVOICE FROM INVENTORY*\n"
             "━━━━━━━━━━━━━━━━━━━━━\n\n"
             "• Type *products* — browse & pick from your stock\n"
+            "• Type *business* — purchases, receiving, expense links, customer search and paid sales\n"
             "• Type *orders* — paid storefront orders and what to do next\n"
             "• Type *search wig* — find a specific product\n"
             "• Select items, set quantities, send invoice!\n\n"
@@ -2285,6 +2301,10 @@ class WhatsAppHandler:
 
     async def _handle_image_message(self, sender: str, message: dict[str, Any]) -> None:
         """Handle image messages (receipt photos)"""
+        draft = load_draft("business_action", sender)
+        if draft and draft.get("result") is None:
+            self.business_flow.resume(sender)
+            return
         parse = {}  # Empty parse for images
         await self.expense_processor.handle(sender, parse, message)
 
