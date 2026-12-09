@@ -237,6 +237,8 @@ class InvoiceIntentProcessor:
                 due_date=data.get("due_date"),
                 db=self.db,
                 currency=data.get("currency", "NGN"),
+                owner_id=data.get("expected_owner_id"),
+                customer_email=data.get("customer_email") or "",
             )
             delete_draft("clarification", sender)
             return True
@@ -403,16 +405,28 @@ class InvoiceIntentProcessor:
         data: dict[str, Any],
         payload: dict[str, Any],
     ) -> models.Invoice | None:
+        from app.api.dependencies import get_data_owner_id
+        from app.services.invoice_service import build_invoice_service
+
+        actor_id = issuer_id
+        owner_id = get_data_owner_id(actor_id, self.db)
+        expected_owner = data.get("expected_owner_id", owner_id)
+        if expected_owner != owner_id:
+            self.client.send_text(sender, "Your business account changed. Cancel this draft before starting again.")
+            return None
+        if owner_id != issuer_id:
+            invoice_service = build_invoice_service(self.db, user_id=owner_id)
         source_key = data.get("source_message_key") or current_message_key()
         if source_key is None and data.get("clarification"):
             source_key = secrets.token_hex(32)
         set_invoice_key(source_key)
         data = dict(data)
+        data["expected_owner_id"] = owner_id
         if source_key:
             existing = (
                 self.db.query(models.Invoice)
                 .filter(
-                    models.Invoice.issuer_id == issuer_id,
+                    models.Invoice.issuer_id == owner_id,
                     models.Invoice.source_message_key == source_key,
                 )
                 .one_or_none()
@@ -467,6 +481,8 @@ class InvoiceIntentProcessor:
                 description=self._best_description(data),
                 db=self.db,
                 currency=data.get("currency", "NGN"),
+                owner_id=owner_id,
+                customer_email=data.get("customer_email") or "",
             )
             return
 
@@ -483,7 +499,7 @@ class InvoiceIntentProcessor:
                     "💡 *TIP:* Type *naira* to switch back to Naira",
                 )
             else:
-                currency = get_user_currency(self.db, issuer_id)
+                currency = get_user_currency(self.db, owner_id)
                 self.client.send_text(
                     sender,
                     f"⚠️ Amount {fmt_money(amount, currency)} seems too low.\n\n"
@@ -509,6 +525,8 @@ class InvoiceIntentProcessor:
                 due_date=data.get("due_date"),
                 db=self.db,
                 currency=inv_currency,
+                owner_id=owner_id,
+                customer_email=data.get("customer_email") or "",
             )
             return
 
@@ -557,14 +575,16 @@ class InvoiceIntentProcessor:
             self.send_clarification(sender, data)
             return
 
-        if not self._enforce_quota(invoice_service, issuer_id, sender):
+        if not self._enforce_quota(invoice_service, owner_id, sender):
             return None
         try:
             if isinstance(data.get("due_date"), str):
                 due_date = dt.datetime.fromisoformat(data["due_date"])
                 data["due_date"] = due_date.replace(tzinfo=due_date.tzinfo or dt.timezone.utc)
             data["channel"] = "whatsapp"
-            invoice = invoice_service.create_invoice(issuer_id=issuer_id, data=data)
+            invoice = invoice_service.create_invoice(
+                issuer_id=owner_id, data=data, created_by_user_id=actor_id,
+            )
         except InvoiceBalanceExhaustedError as exc:
             # Invoice balance exhausted - caught by exception type
             logger.warning("Invoice balance exhausted for user %s: %s", issuer_id, exc)
@@ -618,10 +638,10 @@ class InvoiceIntentProcessor:
                 logger.error("Failed to send invoice email: %s", exc)
 
         with invoice_delivery_context(invoice.id):
-            whatsapp_pending = self._notify_customer(invoice, data, issuer_id) if customer_phone else False
+            whatsapp_pending = self._notify_customer(invoice, data, owner_id) if customer_phone else False
         with reply_purpose("invoice.receipt"):
             self._notify_business(
-                sender, invoice, invoice_service, issuer_id, customer_email, results, whatsapp_pending, no_contact_info
+                sender, invoice, invoice_service, owner_id, customer_email, results, whatsapp_pending, no_contact_info
             )
         return invoice
 
@@ -1318,11 +1338,13 @@ class InvoiceIntentProcessor:
         """
         from decimal import Decimal
 
+        from app.api.dependencies import get_data_owner_id
         from app.bot.product_invoice_flow import _fuzzy_match_product
         from app.services.inventory.product_service import ProductService
 
+        owner_id = get_data_owner_id(issuer_id, self.db)
         try:
-            product_svc = ProductService(self.db, issuer_id)
+            product_svc = ProductService(self.db, owner_id)
             products, _ = product_svc.list_products(page=1, page_size=50)
         except Exception:
             logger.warning("Could not load products for user %s", issuer_id)
@@ -1490,10 +1512,9 @@ class InvoiceIntentProcessor:
 
         issuer_id = session.user_id
         invoice_service = build_invoice_service(self.db, user_id=issuer_id)
-        if self._enforce_quota(invoice_service, issuer_id, sender):
-            invoice = await self._create_invoice(invoice_service, issuer_id, sender, data, {})
-            if invoice is not None:
-                clear_pending_price_session(sender)
+        invoice = await self._create_invoice(invoice_service, issuer_id, sender, data, {})
+        if invoice is not None:
+            clear_pending_price_session(sender)
 
         return True
 

@@ -24,6 +24,7 @@ from app.models.inventory_models import (
     PurchaseOrderStatus,
     Supplier,
 )
+from app.models.models import User
 from app.utils.id_generator import generate_id
 
 from .base import InventoryServiceBase
@@ -53,6 +54,7 @@ class PurchaseOrderService(InventoryServiceBase):
         *,
         quantities: dict[int, int] | None = None,
         notes: str | None = None,
+        source_message_key: str | None = None,
     ) -> PurchaseOrder | None:
         """
         Generate a draft purchase order for low-stock products.
@@ -63,11 +65,29 @@ class PurchaseOrderService(InventoryServiceBase):
         if not product_ids:
             return None
 
+        if source_message_key:
+            self._db.query(User).filter(User.id == self._user_id).with_for_update().one()
+            existing = self._db.query(PurchaseOrder).filter(
+                PurchaseOrder.user_id == self._user_id, PurchaseOrder.source_message_key == source_message_key,
+            ).one_or_none()
+            if existing is not None:
+                if {line.product_id for line in existing.lines} != set(product_ids) or (
+                    quantities is not None and any(
+                        quantities.get(line.product_id) != line.quantity for line in existing.lines
+                    )
+                ):
+                    raise ValueError("This purchase draft was already saved with different quantities.")
+                return existing
         products = self._get_valid_products(product_ids)
+        if source_message_key and (
+            len(products) != len(set(product_ids)) or any(not product.track_stock for product in products)
+        ):
+            raise ValueError("Selected products are no longer available for restocking. Review Inventory.")
         if not products:
             return None
 
         po = self._create_purchase_order(trigger_invoice_id, notes=notes)
+        po.source_message_key = source_message_key
         self._add_line_items(po, products, quantities=quantities)
 
         self._db.add(po)
@@ -172,6 +192,8 @@ class PurchaseOrderService(InventoryServiceBase):
 
     def assign_supplier(self, order_id: int, supplier_id: int | None) -> PurchaseOrder:
         po = self._get_purchase_order(order_id)
+        if po.supplier_id == supplier_id:
+            return po
         if po.status in (PurchaseOrderStatus.RECEIVED, PurchaseOrderStatus.CANCELLED):
             raise ValueError("The supplier cannot be changed after receiving or cancelling an order")
         if supplier_id is not None:

@@ -28,6 +28,7 @@ from typing import Any
 from pydantic import TypeAdapter
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import get_data_owner_id
 from app.bot.draft_store import DraftStorageError
 from app.bot.message_delivery import current_message_key
 from app.bot.whatsapp_client import WhatsAppClient
@@ -296,7 +297,8 @@ class ProductInvoiceFlow:
         if not self._require_pro(phone, user_id):
             return
 
-        product_svc = ProductService(self.db, user_id)
+        owner_id = get_data_owner_id(user_id, self.db)
+        product_svc = ProductService(self.db, owner_id)
         products, total = product_svc.list_products(
             page=1,
             page_size=10,
@@ -330,7 +332,7 @@ class ProductInvoiceFlow:
         save_cart(phone, session)
 
         # Resolve user's preferred display currency
-        currency = get_user_currency(self.db, user_id)
+        currency = get_user_currency(self.db, owner_id)
 
         # Build readable product list
         product_lines = []
@@ -375,7 +377,7 @@ class ProductInvoiceFlow:
         products = (
             self.db.query(Product)
             .filter(
-                Product.user_id == session.user_id,
+                Product.user_id == get_data_owner_id(session.user_id, self.db),
                 Product.id.in_(session.product_ids),
                 Product.is_active.is_(True),
             )
@@ -449,7 +451,7 @@ class ProductInvoiceFlow:
                 session.items.append(new_item)
 
         # Resolve user's preferred display currency
-        currency = get_user_currency(self.db, session.user_id)
+        currency = get_user_currency(self.db, get_data_owner_id(session.user_id, self.db))
 
         # Build response
         added_lines = []
@@ -503,7 +505,7 @@ class ProductInvoiceFlow:
             product = (
                 self.db.query(Product)
                 .filter(
-                    Product.user_id == session.user_id,
+                    Product.user_id == get_data_owner_id(session.user_id, self.db),
                     Product.id == item.product_id,
                     Product.is_active.is_(True),
                 )
@@ -515,7 +517,7 @@ class ProductInvoiceFlow:
                 return None
             item.quantity = quantity
             save_cart(phone, session)
-            currency = get_user_currency(self.db, session.user_id)
+            currency = get_user_currency(self.db, get_data_owner_id(session.user_id, self.db))
             self.client.send_text(
                 phone,
                 f"{session.cart_summary_fmt(currency)}\n\n"
@@ -551,7 +553,7 @@ class ProductInvoiceFlow:
             p.id: p
             for p in self.db.query(Product)
             .filter(
-                Product.user_id == session.user_id,
+                Product.user_id == get_data_owner_id(session.user_id, self.db),
                 Product.id.in_([item.product_id for item in session.items]),
                 Product.is_active.is_(True),
             )
@@ -578,7 +580,7 @@ class ProductInvoiceFlow:
                 changed_price = True
         if changed_price:
             save_cart(phone, session)
-            currency = get_user_currency(self.db, session.user_id)
+            currency = get_user_currency(self.db, get_data_owner_id(session.user_id, self.db))
             self.client.send_text(
                 phone,
                 "Prices changed since you selected these items. Please review:\n\n"
@@ -627,7 +629,7 @@ class ProductInvoiceFlow:
             "customer_phone": customer_phone,
             "customer_email": customer_email,
             "amount": session.total,
-            "currency": get_user_currency(self.db, session.user_id),
+            "currency": get_user_currency(self.db, get_data_owner_id(session.user_id, self.db)),
             "lines": lines,
             # due_date omitted — no due date is set (no auto-default), so this
             # invoice won't trigger overdue reminders.

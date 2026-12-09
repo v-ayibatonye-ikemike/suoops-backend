@@ -34,6 +34,14 @@ and release the backend before its matching frontend. Pricing, wallet fees and
 ordinary expense-entry behavior are unchanged. This is not a new accrual ledger
 or an external bank/accounting integration.
 
+The [WhatsApp business guide](whatsapp-business-guide.md#connected-seller-workspace)
+documents the matching confirmed bot commands for purchases, suppliers, receiving,
+paid purchase expenses, existing-expense linking, customer search/repeat drafts
+and atomic already-paid catalogue sales. Bot actions use the same services and
+role checks as the dashboard, with expiring review codes and durable operation
+keys for safe retries. Apply the additive `20261209_bot_workflow_keys` migration
+before deploying the updated bot.
+
 ## Deployment to Public URL
 
 ### Option 1: GitHub Pages (Lightweight Public Hosting)

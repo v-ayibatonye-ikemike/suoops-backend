@@ -47,6 +47,8 @@ class ExpenseOCRService:
         user_id: int,
         image_bytes: bytes,
         channel: str = "whatsapp",
+        *,
+        created_by_user_id: int | None = None,
     ) -> "models.Invoice":
         """
         Process receipt photo and create an expense invoice.
@@ -88,6 +90,7 @@ class ExpenseOCRService:
             invoice = record_expense_invoice(
                 self.db,
                 user_id=user_id,
+                created_by_user_id=created_by_user_id,
                 amount=receipt_data["amount"],
                 category=receipt_data["category"],
                 description=receipt_data["description"],

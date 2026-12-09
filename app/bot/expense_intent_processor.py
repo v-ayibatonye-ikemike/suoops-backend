@@ -9,6 +9,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import get_data_owner_id
 from app.bot.whatsapp_client import WhatsAppClient
 from app.models import models
 from app.services.expense_nlp_service import ExpenseNLPService
@@ -211,7 +212,8 @@ class ExpenseIntentProcessor:
         # Record as a unified expense-invoice so it shows on the dashboard too.
         invoice = record_expense_invoice(
             self.db,
-            user_id=user_id,
+            user_id=get_data_owner_id(user_id, self.db),
+            created_by_user_id=user_id,
             amount=expense_data["amount"],
             category=expense_data["category"],
             description=expense_data["description"],
@@ -247,7 +249,8 @@ class ExpenseIntentProcessor:
         # Check monthly OCR quota before downloading/processing
         from app.services.ocr_service import check_ocr_quota, record_ocr_use
 
-        if not check_ocr_quota(user_id):
+        owner_id = get_data_owner_id(user_id, self.db)
+        if not check_ocr_quota(owner_id):
             self.client.send_text(
                 sender,
                 "📸 You've reached your monthly scan limit (10 receipts/month).\n\n"
@@ -271,11 +274,12 @@ class ExpenseIntentProcessor:
         # Process receipt with OCR
         try:
             expense = await self.ocr_service.process_receipt(
-                user_id=user_id,
+                user_id=owner_id,
+                created_by_user_id=user_id,
                 image_bytes=image_bytes,
                 channel="whatsapp",
             )
-            record_ocr_use(user_id)
+            record_ocr_use(owner_id)
 
             # Send confirmation
             await self._send_confirmation(sender, expense, is_photo=True)

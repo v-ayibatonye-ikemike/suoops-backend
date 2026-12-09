@@ -44,6 +44,8 @@ class OnboardingSession:
     amount: float = 0
     description: str = ""
     customer_phone: str = ""
+    customer_email: str = ""
+    owner_id: int | None = None
     currency: str = "NGN"
     due_date: str | None = None
     # Multi-line items captured at the amount step (e.g. "5000 shoe, 4000 belt").
@@ -281,6 +283,8 @@ def start_guided_invoice(
     *,
     customer_name: str | None = None,
     customer_phone: str | None = None,
+    customer_email: str | None = None,
+    owner_id: int | None = None,
     amount: float | None = None,
     description: str | None = None,
     lines: list[dict[str, Any]] | None = None,
@@ -301,6 +305,8 @@ def start_guided_invoice(
         session.customer_name = customer_name
     if customer_phone:
         session.customer_phone = customer_phone
+    session.customer_email = customer_email or ""
+    session.owner_id = owner_id
     if amount and amount > 0:
         session.amount = float(amount)
     if description:
@@ -536,6 +542,8 @@ def _handle_correction(session, client, phone: str, text: str) -> bool:
         if len(value) < 2 or not any(c.isalpha() for c in value):
             client.send_text(phone, "Please enter the customer's name.")
             return True
+        if value != session.customer_name:
+            session.customer_email = ""
         session.customer_name = value
     elif target == "phone":
         digits = re.sub(r"\D", "", value)
@@ -606,13 +614,15 @@ def _handle_customer_name(
         )
         return None
 
+    if name != session.customer_name:
+        session.customer_email = ""
     session.customer_name = name
     session.step = "amount"
 
     # Customer auto-complete: if we already invoiced this customer,
     # remember their phone so we can skip the phone step.
     if not session.customer_phone:
-        existing = _lookup_customer_phone(db, session.user_id, name)
+        existing = _lookup_customer_phone(db, session.owner_id or session.user_id, name)
         if existing:
             session.customer_phone = existing
     if session.amount:
@@ -900,6 +910,10 @@ def _handle_review(
         }
         if session.due_date:
             invoice_data["due_date"] = session.due_date
+        if session.customer_email:
+            invoice_data["customer_email"] = session.customer_email
+        if session.owner_id is not None:
+            invoice_data["expected_owner_id"] = session.owner_id
         return invoice_data
 
     # Anything else — re-show the review with a gentle nudge.

@@ -6,9 +6,9 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field, PositiveInt
 
 from app.models.expense_schemas import ExpenseCreate, ExpenseOut
-from app.models.inventory_models import PurchaseOrder, PurchaseOrderStatus
-from app.models.models import Invoice, User
-from app.services.expense_service import expense_invoice_to_out, record_expense_invoice
+from app.models.inventory_models import PurchaseOrder
+from app.services.expense_service import expense_invoice_to_out
+from app.services.purchase_expense_service import link_purchase_expense, record_purchase_expense
 
 from .dependencies import (
     DataOwnerDep,
@@ -124,30 +124,13 @@ def cancel_purchase_order(order_id: int, service: InventoryServiceAdminDep):
 
 
 @router.post("/purchase-orders/{order_id}/expense", response_model=ExpenseOut, status_code=201)
-def record_purchase_expense(
-    order_id: int, data: ExpenseCreate, service: InventoryServiceAdminDep,
+def create_purchase_expense(
+    order_id: int, data: ExpenseCreate,
     db: DbDep, data_owner_id: DataOwnerDep, current_user_id: InventoryAdminDep,
 ):
     """Explicitly record money already paid; retries cannot create a second expense."""
-    order = service.get_purchase_order(order_id)
-    if order is None:
-        raise HTTPException(404, "Purchase order not found")
-    if order.status != PurchaseOrderStatus.RECEIVED:
-        raise HTTPException(400, "Receive the goods before recording this purchase expense")
-    if order.expense_invoice_id is not None:
-        existing = db.get(Invoice, order.expense_invoice_id)
-        if existing and existing.source_message_key != f"po-expense:{order.id}":
-            raise HTTPException(
-                409, "This purchase already has a linked expense. Open it instead of recording another.",
-            )
     try:
-        invoice = record_expense_invoice(
-            db, user_id=data_owner_id, amount=data.amount, category=data.category,
-            description=data.description, merchant=data.merchant,
-            expense_date=data.expense_date, notes=data.notes,
-            created_by_user_id=current_user_id, source_message_key=f"po-expense:{order.id}",
-            purchase_order_id=order.id,
-        )
+        invoice = record_purchase_expense(db, data_owner_id, current_user_id, order_id, data)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return expense_invoice_to_out(invoice)
@@ -159,26 +142,4 @@ def link_existing_expense(
     db: DbDep, data_owner_id: DataOwnerDep,
 ):
     """Associate existing spending; never charge, create an expense, or change stock."""
-    db.query(User).filter(User.id == data_owner_id).with_for_update().one()
-    order = db.query(PurchaseOrder).filter(
-        PurchaseOrder.id == order_id, PurchaseOrder.user_id == data_owner_id,
-    ).populate_existing().with_for_update().one_or_none()
-    if order is None:
-        raise HTTPException(404, "Purchase order not found")
-    if order.status != PurchaseOrderStatus.RECEIVED:
-        raise HTTPException(400, "Receive the goods before linking a purchase expense")
-    expense = db.query(Invoice).filter(
-        Invoice.id == data.expense_id, Invoice.issuer_id == data_owner_id,
-        Invoice.invoice_type == "expense",
-    ).one_or_none()
-    if expense is None:
-        raise HTTPException(404, "Expense not found")
-    linked = db.query(PurchaseOrder).filter(PurchaseOrder.expense_invoice_id == expense.id).one_or_none()
-    if (linked and linked.id != order.id) or (
-        order.expense_invoice_id is not None and order.expense_invoice_id != expense.id
-    ):
-        raise HTTPException(409, "This order or expense is already linked. Review the existing record.")
-    order.expense_invoice_id = expense.id
-    db.commit()
-    db.refresh(order)
-    return _out(order)
+    return _out(link_purchase_expense(db, data_owner_id, order_id, data.expense_id))

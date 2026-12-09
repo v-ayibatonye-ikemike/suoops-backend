@@ -13,7 +13,8 @@ from test_whatsapp_postgres import postgres as postgres
 
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from app.models.inventory_models import Product, PurchaseOrder, PurchaseOrderStatus, StockMovement
+from app.models.inventory_models import Product, PurchaseOrder, PurchaseOrderStatus, StockMovement, Supplier
+from app.models.inventory_schemas import SupplierCreate
 from app.models.models import Invoice, User
 from app.services.expense_service import record_expense_invoice
 from app.services.inventory import InventoryService
@@ -143,3 +144,80 @@ def test_stale_order_cannot_overwrite_an_expense_link_from_another_transaction(r
     with sessions() as db:
         assert db.query(Invoice).count() == 1
         assert db.get(PurchaseOrder, order_id).expense_invoice_id == expense_id
+
+
+@pytest.mark.parametrize("kind", ["purchase", "supplier"])
+def test_concurrent_bot_confirmations_create_one_record(request, kind):
+    sessions, _ = request.getfixturevalue("postgres")
+    owner = merchant(sessions, 0)
+    with sessions() as db:
+        product = Product(
+            user_id=owner, name="Soap", sku="SOAP", selling_price=2500, cost_price=1000,
+            quantity_in_stock=0, reorder_quantity=2, track_stock=True,
+        )
+        db.add(product)
+        db.commit()
+        product_id = product.id
+    barrier = Barrier(8)
+
+    def save(_):
+        barrier.wait(timeout=20)
+        with sessions() as db:
+            service = InventoryService(db, owner)
+            if kind == "supplier":
+                return service.create_supplier(
+                    SupplierCreate(name="Wholesaler"), source_message_key="bot-action:same-confirmation",
+                ).id
+            return service.generate_draft_purchase_order(
+                [product_id], quantities={product_id: 3}, source_message_key="bot-action:same-confirmation",
+            ).id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ids = list(pool.map(save, range(8)))
+    assert len(set(ids)) == 1
+    with sessions() as db:
+        assert db.query(Supplier if kind == "supplier" else PurchaseOrder).count() == 1
+        assert db.query(StockMovement).count() == db.query(Invoice).count() == 0
+        service = InventoryService(db, owner)
+        if kind == "supplier":
+            another = service.create_supplier(
+                SupplierCreate(name="Wholesaler"), source_message_key="bot-action:another-confirmation",
+            )
+        else:
+            assert db.query(PurchaseOrder).one().lines[0].quantity == 3
+            another = service.generate_draft_purchase_order(
+                [product_id], quantities={product_id: 3}, source_message_key="bot-action:another-confirmation",
+            )
+        assert another.id not in ids
+
+
+def test_bot_idempotency_migration_preserves_rows_and_has_owner_scoped_unique_keys(request):
+    sessions, engine = request.getfixturevalue("postgres")
+    owner = merchant(sessions, 0)
+    with sessions() as db:
+        db.add_all([
+            Supplier(user_id=owner, name="Existing supplier"),
+            PurchaseOrder(user_id=owner, order_number="PO-EXISTING"),
+        ])
+        db.commit()
+    path = Path(__file__).parents[1] / "alembic/versions/20261209_bot_workflow_keys.py"
+    spec = importlib.util.spec_from_file_location("bot_keys_migration", path)
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    with engine.begin() as conn:
+        for table in ("supplier", "purchase_order"):
+            conn.execute(text(f"ALTER TABLE {table} DROP COLUMN source_message_key CASCADE"))
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+        for table in ("supplier", "purchase_order"):
+            assert any(
+                constraint["column_names"] == ["user_id", "source_message_key"]
+                for constraint in inspect(conn).get_unique_constraints(table)
+            )
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.downgrade()
+            migration.upgrade()
+    with sessions() as db:
+        assert db.query(Supplier).one().source_message_key is None
+        assert db.query(PurchaseOrder).one().source_message_key is None

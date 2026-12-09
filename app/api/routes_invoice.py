@@ -307,30 +307,11 @@ async def create_quick_sale(
     A replay returns the saved sale without charging again; changed details
     under the same operation return 409. Amount-only clients remain supported.
     """
-    svc = get_invoice_service_for_user(data_owner_id, db)
-    sale_data = {
-        "amount": data.amount,
-        "currency": data.currency,
-        "invoice_type": "revenue",
-        "channel": "quick_sale",
-        "payment_method": data.payment_method,
-        "customer_name": (data.customer_name or "").strip() or "Walk-in Customer",
-        "source_message_key": f"quick-sale:{data.operation_id}" if data.operation_id else None,
-        "lines": [line.model_dump() for line in data.lines] if data.lines is not None else [
-            {
-                "description": (data.description or "").strip() or "Walk-in sale",
-                "quantity": 1,
-                "unit_price": data.amount,
-            }
-        ],
-    }
+    from app.services.quick_sale_service import record_quick_sale
+
     try:
-        invoice = svc.create_invoice(
-            issuer_id=data_owner_id,
-            data=sale_data,
-            async_pdf=True,
-            created_by_user_id=current_user_id,
-            settle_paid=True,
+        invoice = record_quick_sale(
+            get_invoice_service_for_user(data_owner_id, db), data_owner_id, current_user_id, data,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
