@@ -14,13 +14,15 @@ import logging
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.models.inventory_models import (
     Product,
     PurchaseOrder,
     PurchaseOrderLine,
     PurchaseOrderStatus,
+    Supplier,
 )
 from app.utils.id_generator import generate_id
 
@@ -91,11 +93,28 @@ class PurchaseOrderService(InventoryServiceBase):
         if po.status == PurchaseOrderStatus.RECEIVED:
             return po  # Already received
 
-        self._process_received_lines(po)
-        self._update_status_to_received(po)
-
-        self._db.commit()
+        try:
+            product_ids = {line.product_id for line in po.lines}
+            products = (
+                self._db.query(Product)
+                .filter(Product.user_id == self._user_id, Product.id.in_(product_ids))
+                .order_by(Product.id).populate_existing().with_for_update().all()
+            )
+            if not po.lines or len(products) != len(product_ids) or any(
+                not product.is_active or not product.track_stock for product in products
+            ):
+                raise ValueError("The order must contain active stock-tracked products from this business")
+            before = {product.id: product.quantity_in_stock for product in products}
+            self._process_received_lines(po)
+            self._update_status_to_received(po)
+            self._db.commit()
+        except (ValueError, SQLAlchemyError):
+            self._db.rollback()
+            raise
         self._db.refresh(po)
+        if self._stock_service:
+            for product in products:
+                self._stock_service._maybe_notify_restock(product, before[product.id], product.quantity_in_stock)
 
         logger.info("Purchase order %s received, inventory updated", po.order_number)
         return po
@@ -104,6 +123,8 @@ class PurchaseOrderService(InventoryServiceBase):
         """Get a purchase order by ID."""
         return (
             self._db.query(PurchaseOrder)
+            .options(selectinload(PurchaseOrder.lines).joinedload(PurchaseOrderLine.product),
+                     joinedload(PurchaseOrder.supplier))
             .filter(
                 PurchaseOrder.id == order_id,
                 PurchaseOrder.user_id == self._user_id,
@@ -120,7 +141,8 @@ class PurchaseOrderService(InventoryServiceBase):
         """List purchase orders with pagination."""
         query = self._db.query(PurchaseOrder).filter(
             PurchaseOrder.user_id == self._user_id,
-        )
+        ).options(selectinload(PurchaseOrder.lines).joinedload(PurchaseOrderLine.product),
+                  joinedload(PurchaseOrder.supplier))
 
         if status:
             query = query.filter(PurchaseOrder.status == status)
@@ -146,6 +168,21 @@ class PurchaseOrderService(InventoryServiceBase):
         self._db.refresh(po)
 
         logger.info("Purchase order %s cancelled", po.order_number)
+        return po
+
+    def assign_supplier(self, order_id: int, supplier_id: int | None) -> PurchaseOrder:
+        po = self._get_purchase_order(order_id)
+        if po.status in (PurchaseOrderStatus.RECEIVED, PurchaseOrderStatus.CANCELLED):
+            raise ValueError("The supplier cannot be changed after receiving or cancelling an order")
+        if supplier_id is not None:
+            supplier = self._db.query(Supplier).filter(
+                Supplier.id == supplier_id, Supplier.user_id == self._user_id, Supplier.is_active.is_(True),
+            ).first()
+            if supplier is None:
+                raise ValueError("Choose an active supplier from this business")
+        po.supplier_id = supplier_id
+        self._db.commit()
+        self._db.refresh(po)
         return po
 
     # ========================================================================
@@ -214,7 +251,11 @@ class PurchaseOrderService(InventoryServiceBase):
 
     def _get_purchase_order(self, order_id: int) -> PurchaseOrder:
         """Get purchase order or raise ValueError."""
-        po = self.get(order_id)
+        po = (
+            self._db.query(PurchaseOrder)
+            .filter(PurchaseOrder.id == order_id, PurchaseOrder.user_id == self._user_id)
+            .populate_existing().with_for_update().one_or_none()
+        )
         if not po:
             raise ValueError(f"Purchase order {order_id} not found")
         return po
@@ -230,11 +271,19 @@ class PurchaseOrderService(InventoryServiceBase):
             raise RuntimeError("Stock service not configured for PurchaseOrderService")
 
         for line in po.lines:
+            remaining = line.quantity - (line.quantity_received or 0)
+            if remaining < 0 or line.quantity <= 0:
+                raise ValueError("Invalid received quantity on purchase order")
+            if remaining == 0:
+                continue
             self._stock_service.record_purchase(
                 product_id=line.product_id,
-                quantity=line.quantity,
+                quantity=remaining,
                 unit_cost=line.unit_cost or Decimal(0),
                 reference_id=po.order_number,
+                supplier_id=po.supplier_id,
+                reference_type="purchase_order",
+                commit=False,
             )
             line.quantity_received = line.quantity
 

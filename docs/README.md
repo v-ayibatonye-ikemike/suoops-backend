@@ -7,6 +7,33 @@ This directory contains public-facing documentation for SuoOps platform features
 1. **api-documentation.html** - Complete API reference with authentication, endpoints, rate limits, error handling
 2. **service-level-agreement.html** - SLA commitments covering uptime, performance, security, support
 
+## Connected Seller Workflow
+
+The dashboard Inventory page connects existing suppliers and purchase orders to
+stock receiving and the shared Expenses records used by dashboard, WhatsApp and
+receipt capture. Inventory Adviser drafts open the same purchase-order panel.
+
+- Create a draft with explicit quantities, assign a supplier, then confirm receipt.
+  Receiving adds only outstanding quantities, atomically, and retrying does not
+  receive goods twice. Stock movements reference the purchase order and supplier.
+- Receiving is not payment. After paying a supplier, explicitly record the expense,
+  or link an existing expense by the ID shown in Expenses. Linking preserves its
+  original channel/source key and does not add spending. One expense links to one
+  purchase order; deleting it removes the association without undoing received stock.
+- Inventory writes remain owner/admin-only; members can inspect their business's orders.
+  Confirmed writes refresh connected inventory, expense, cash, analytics and tax queries.
+- Customer activity searches the owner's full saved directory by name, phone or email
+  with server-side pagination. Repeat-invoice drafts retain saved phone and email.
+  Customer segments keep their existing definitions; page summaries are not global totals.
+
+The API is under `/inventory/purchase-orders`: list/create, supplier assignment via
+`PATCH /{id}`, and `POST /{id}/receive`, `/cancel`, `/expense`, `/expense/link`.
+Customer search uses `/analytics/customer-insights?search=...&offset=0&limit=20`.
+Apply Alembic revision `20261209_purchase_expense` before releasing these API changes,
+and release the backend before its matching frontend. Pricing, wallet fees and
+ordinary expense-entry behavior are unchanged. This is not a new accrual ledger
+or an external bank/accounting integration.
+
 ## Deployment to Public URL
 
 ### Option 1: GitHub Pages (Lightweight Public Hosting)

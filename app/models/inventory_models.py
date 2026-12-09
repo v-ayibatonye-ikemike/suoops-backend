@@ -390,6 +390,9 @@ class PurchaseOrder(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), nullable=False, index=True)
     supplier_id: Mapped[int | None] = mapped_column(ForeignKey("supplier.id"), nullable=True, index=True)
+    expense_invoice_id: Mapped[int | None] = mapped_column(
+        ForeignKey("invoice.id", ondelete="SET NULL"), nullable=True, unique=True,
+    )
 
     # Order identification
     order_number: Mapped[str] = mapped_column(String(50), unique=True, nullable=False, index=True)

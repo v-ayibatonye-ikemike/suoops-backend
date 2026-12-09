@@ -320,6 +320,9 @@ class InventoryService:
         """Cancel a purchase order."""
         return self._purchase_orders.cancel(order_id)
 
+    def assign_purchase_order_supplier(self, order_id: int, supplier_id: int | None) -> PurchaseOrder:
+        return self._purchase_orders.assign_supplier(order_id, supplier_id)
+
 
 def build_inventory_service(db: Session, user_id: int) -> InventoryService:
     """Factory function to create an InventoryService instance."""

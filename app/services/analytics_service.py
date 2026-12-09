@@ -783,6 +783,9 @@ def calculate_customer_insights(
     db: Session,
     user_id: int,
     limit: int = 20,
+    *,
+    search: str | None = None,
+    offset: int = 0,
 ) -> dict:
     """Customer value, payment speed, dormancy insights.
 
@@ -791,11 +794,12 @@ def calculate_customer_insights(
     """
     today = date.today()
 
-    customer_stats = (
+    query = (
         db.query(
             models.Customer.id,
             models.Customer.name,
             models.Customer.phone,
+            models.Customer.email,
             func.sum(models.Invoice.amount).label("total_spent"),
             func.count(models.Invoice.id).label("invoice_count"),
             func.max(models.Invoice.created_at).label("last_invoice_date"),
@@ -806,11 +810,19 @@ def calculate_customer_insights(
             models.Invoice.issuer_id == user_id,
             models.Invoice.invoice_type == "revenue",
         )
-        .group_by(models.Customer.id, models.Customer.name, models.Customer.phone)
-        .order_by(func.sum(models.Invoice.amount).desc())
-        .limit(limit)
-        .all()
+        .group_by(models.Customer.id, models.Customer.name, models.Customer.phone, models.Customer.email)
     )
+    if search and search.strip():
+        term = search.strip().lower()
+        query = query.filter(or_(
+            func.lower(models.Customer.name).contains(term, autoescape=True),
+            models.Customer.phone.contains(term, autoescape=True),
+            func.lower(models.Customer.email).contains(term, autoescape=True),
+        ))
+    total_customers = query.count()
+    customer_stats = query.order_by(
+        func.sum(models.Invoice.amount).desc(), models.Customer.id,
+    ).offset(offset).limit(limit).all()
 
     customers = []
     for row in customer_stats:
@@ -840,6 +852,7 @@ def calculate_customer_insights(
                 "id": row.id,
                 "name": row.name,
                 "phone": row.phone,
+                "email": row.email,
                 "total_spent": total,
                 "invoice_count": count,
                 "paid_count": paid,
@@ -860,6 +873,9 @@ def calculate_customer_insights(
         "summary": status_counts,
         "dormant_customers": dormant,
         "total_analyzed": len(customers),
+        "total_customers": total_customers,
+        "offset": offset,
+        "has_more": offset + len(customers) < total_customers,
     }
 
 

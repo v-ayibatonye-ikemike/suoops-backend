@@ -282,6 +282,17 @@ class InvoiceCreationMixin:
         self.db.add(invoice)
         invoice.source_message_key = source_message_key
         try:
+            if invoice_type == "expense" and data.get("purchase_order_id") is not None:
+                from app.models.inventory_models import PurchaseOrder, PurchaseOrderStatus
+
+                order = self.db.query(PurchaseOrder).filter(
+                    PurchaseOrder.id == data["purchase_order_id"], PurchaseOrder.user_id == issuer_id,
+                ).populate_existing().with_for_update().one_or_none()
+                if (order is None or order.status != PurchaseOrderStatus.RECEIVED
+                        or order.expense_invoice_id is not None):
+                    raise ValueError("Choose a received purchase order without a linked expense")
+                self.db.flush()
+                order.expense_invoice_id = invoice.id
             if settle_paid:
                 self._prepare_paid_sale(invoice, created_by_user_id or issuer_id)
             if invoice_type == "revenue" and consume_balance:

@@ -153,6 +153,9 @@ class StockMovementService(InventoryServiceBase):
         expense_id: int | None = None,
         reference_id: str | None = None,
         supplier_id: int | None = None,
+        *,
+        commit: bool = True,
+        reference_type: str | None = None,
     ) -> StockMovement | None:
         """
         Record a purchase and add stock.
@@ -177,15 +180,17 @@ class StockMovementService(InventoryServiceBase):
             quantity_before=quantity_before,
             quantity_after=quantity_after,
             unit_cost=unit_cost,
-            reference_type="expense" if expense_id else "manual",
+            reference_type=reference_type or ("expense" if expense_id else "manual"),
             reference_id=reference_id,
             supplier_id=supplier_id,
             reason="Expense purchase" if expense_id else "Manual purchase",
             created_by="system",
+            commit=commit,
         )
 
         logger.info("Purchase recorded for %s: %s -> %s", product.name, quantity_before, quantity_after)
-        self._maybe_notify_restock(product, quantity_before, quantity_after)
+        if commit:
+            self._maybe_notify_restock(product, quantity_before, quantity_after)
         return movement
 
     def _maybe_notify_restock(self, product, before: int, after: int) -> None:
