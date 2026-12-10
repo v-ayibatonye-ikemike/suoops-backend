@@ -33,8 +33,8 @@ class AIUsageEvent(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     operation_id: Mapped[str] = mapped_column(String(36), unique=True, index=True, nullable=False)
-    data_owner_id: Mapped[int] = mapped_column(ForeignKey("user.id"), index=True, nullable=False)
-    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id"), index=True, nullable=True)
+    data_owner_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"), index=True)
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"), index=True)
     actor_admin_user_id: Mapped[int | None] = mapped_column(
         ForeignKey("admin_users.id"),
         index=True,
@@ -107,7 +107,7 @@ class AITenantPreference(Base):
     )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true", nullable=False)
     feature_overrides: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
-    updated_by_user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), nullable=False)
+    updated_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"))
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: dt.datetime.now(dt.timezone.utc),
@@ -127,8 +127,8 @@ class AIFeedback(Base):
     __table_args__ = (Index("ix_ai_feedback_feature_created", "feature", "created_at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    data_owner_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"), index=True, nullable=False)
-    actor_user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), index=True, nullable=False)
+    data_owner_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"), index=True)
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"), index=True)
     feature: Mapped[str] = mapped_column(String(80), nullable=False)
     sentiment: Mapped[str] = mapped_column(String(10), nullable=False)
     reason_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
@@ -172,8 +172,8 @@ class AIProposedAction(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     public_id: Mapped[str] = mapped_column(String(36), unique=True, index=True, nullable=False)
-    data_owner_id: Mapped[int] = mapped_column(ForeignKey("user.id"), index=True, nullable=False)
-    proposed_by_user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), nullable=False)
+    data_owner_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"), index=True)
+    proposed_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"))
     action_type: Mapped[str] = mapped_column(String(60), index=True, nullable=False)
     title: Mapped[str] = mapped_column(String(180), nullable=False)
     reason: Mapped[str] = mapped_column(String(500), nullable=False)
@@ -185,7 +185,7 @@ class AIProposedAction(Base):
         DateTime(timezone=True), default=lambda: dt.datetime.now(dt.timezone.utc), server_default=func.now()
     )
     decided_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    decided_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id"), nullable=True)
+    decided_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"))
 
 
 class AICollectionDraft(Base):
@@ -199,9 +199,9 @@ class AICollectionDraft(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     public_id: Mapped[str] = mapped_column(String(36), unique=True, index=True, nullable=False)
-    data_owner_id: Mapped[int] = mapped_column(ForeignKey("user.id"), index=True, nullable=False)
-    created_by_user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), nullable=False)
-    invoice_id: Mapped[int] = mapped_column(ForeignKey("invoice.id", ondelete="CASCADE"), index=True, nullable=False)
+    data_owner_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"), index=True)
+    created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"))
+    invoice_id: Mapped[int | None] = mapped_column(ForeignKey("invoice.id", ondelete="CASCADE"), index=True)
     channel: Mapped[str] = mapped_column(String(20), nullable=False)
     recipient_masked: Mapped[str] = mapped_column(String(255), nullable=False)
     subject: Mapped[str | None] = mapped_column(String(180), nullable=True)
