@@ -49,6 +49,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
     currency = getattr(invoice, "currency", "NGN") or "NGN"
     flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
+    from app.services.merchant_payment_policy import merchant_cards_available
 
     online_enabled = bool(
         (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
@@ -79,11 +80,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "account_name": None if only_online else getattr(issuer, "account_name", None),
         "online_payments_enabled": online_enabled,
         "international_cards_available": bool(
-            online_enabled and (not only_online or flutterwave)
-            and (not flutterwave or not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY) and (
-                settings.FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED
-                if flutterwave else settings.PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED
-            )
+            online_enabled and (not only_online or flutterwave) and merchant_cards_available(issuer)
         ),
         "online_only": only_online,
         "pdf_url": pdf_url,

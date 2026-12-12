@@ -132,8 +132,9 @@ class FlutterwaveCollectionProvider(CollectionProvider):
         # Buyer-protection holds are collected by BANK TRANSFER ONLY — NIP transfers
         # are irreversible, so a fraudster can't pay with a stolen card then charge
         # back. (payment_options "banktransfer" = pay to a temporary virtual account.)
+        cards_allowed = metadata.get("cards_allowed") is True and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY
+        payload["payment_options"] = "card,banktransfer" if cards_allowed else "banktransfer"
         if subaccount_code:
-            payload["payment_options"] = "card,banktransfer"
             payload["subaccounts"] = [
                 {
                     "id": subaccount_code,
@@ -141,10 +142,6 @@ class FlutterwaveCollectionProvider(CollectionProvider):
                     "transaction_charge": commission_kobo / 100,
                 }
             ]
-        elif settings.ESCROW_HOLD_BANK_TRANSFER_ONLY:
-            payload["payment_options"] = "banktransfer"
-        else:
-            payload["payment_options"] = "card,banktransfer"
         try:
             with flutterwave_client(timeout=15) as client:
                 resp = client.post(f"{self._base()}/v3/payments", headers=self._headers(), json=payload)

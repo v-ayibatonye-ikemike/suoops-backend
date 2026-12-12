@@ -47,6 +47,9 @@ jobs:
           tests/test_purchasing_postgres.py
           tests/test_fastcac_service.py
           tests/test_fastcac_postgres.py
+          tests/test_merchant_verification.py
+          tests/test_merchant_verification_api.py
+          tests/test_merchant_verification_postgres.py
           tests/test_invoice_payment_service.py
           tests/test_online_payments_activation.py
           tests/test_activation_state.py

@@ -258,6 +258,11 @@ class BaseAppSettings(BaseSettings):
     FASTCAC_ENABLED: bool = False
     FASTCAC_API_KEY: str | None = None
     FASTCAC_CAC_COST_KOBO: int = Field(default=5000, ge=1)
+    NINJA_ENABLED: bool = False
+    NINJA_API_KEY: str | None = None
+    NINJA_FLOW_ID: str | None = None
+    NINJA_WEBHOOK_SECRET: str | None = None
+    NINJA_IDENTITY_FEE_KOBO: int = Field(default=30000, ge=1)
     # Meta Graph API — posts to SuoOps's own Facebook Page + connected
     # Instagram Business account (auto-promoting opted-in storefront products,
     # see app.services.social_marketing). Distinct from WhatsApp Business

@@ -55,7 +55,7 @@ def test_enabled_card_checkout_is_explicit_and_never_uses_subaccounts(monkeypatc
             customer_name=None,
             callback_url="https://suoops.com/pay/fixture",
             narration="Invoice",
-            metadata={},
+            metadata={"cards_allowed": True},
         )
     payload = post.call_args.kwargs["json"]
     assert payload["payment_options"] == "card,banktransfer"

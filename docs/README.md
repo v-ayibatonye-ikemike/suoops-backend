@@ -84,6 +84,51 @@ HTTP transports, not provider acceptance or paid live calls.
 
 ### International Collections: Integration Boundaries
 
+#### Merchant identity and business eligibility
+
+Apply additive migration `20261212_merchant_verification` before the matching
+dashboard and support-console release. CAC checks remain NGN 50 per exact match;
+there is no new monthly verification subscription.
+
+- Payment settings expose `/merchant-verification`: CAC lookup, an explicitly
+  consented NGN 300 hosted Ninja NIN/selfie/liveness check, authoritative refresh,
+  resume and cancellation. SuoOps does not collect/store NIN numbers or selfies.
+  The identity fee is **reserved**, not charged, at link creation; ID submission
+  makes it billable, including no-match. Unused cancelled/expired links release
+  the reservation only after authoritative provider confirmation.
+- Keep `NINJA_ENABLED=false` until SuoOps has live provider approval, a live
+  `sk_` key, approved `vf_` flow, and a per-flow signing secret of at least
+  32 characters. The flow must require NIN, exact business-sourced legal names,
+  age 18+, mandatory face/liveness thresholds of at least 85/90, and no paid AML
+  add-ons. Revalidate the actual flow on each operation. Configure the provider's
+  signed callback to `/webhooks/ninja`.
+- A provisional registry `outcome=verified` is **not** completed identity.
+  Require a completed live session, completion timestamp, matching names and
+  actual passing face/liveness scores. Then a platform super-admin must review
+  current active CAC registration, the person's authority and payout ownership,
+  with an auditable supporting-ticket reference. The support console's Merchant
+  Verification page has no override for missing biometric proof.
+- Stored names and pending link tokens are encrypted; production rejects
+  plaintext fallback. New card collections require current, unexpired approval
+  matching business/CAC/bank details and an unflagged account. Approval does not
+  override global/provider card controls. Dashboard, WhatsApp and storefronts
+  use the same initializer/policy. Local bank transfers do not acquire this
+  extra identity requirement, and historical untagged payouts are unchanged.
+- Link-creation timeouts retain a durable reservation, never an automatic retry
+  or duplicate debit. After two minutes, cancellation can reconcile by reference.
+  If still unconfirmed, support must obtain provider no-session/no-charge proof.
+  Only a platform super-admin may then release that unconfirmed reservation,
+  using `/admin/merchant-verifications/{id}/release-reservation`; the operation
+  is audited and idempotent and never approves the merchant.
+- Activation still requires an authorised end-to-end live biometric check and
+  signed webhook acceptance. Resolve hosted-page analytics forwarding of link
+  tokens with the provider before real merchant identities. Sandbox tests alone
+  do not satisfy these requirements. No live identity capability is implied by
+  shipping this disabled-by-default integration.
+- Crypto remains unavailable. Do not enable Bitcoin/stablecoins, advertise
+  automatic crypto-to-NGN conversion or switch the collector to Paystack until
+  the separate provider, attribution, protected-settlement and refund checks pass.
+
 Paystack supports foreign cards paying NGN-priced transactions, with NGN
 settlement net of international fees, subject to international-payment approval.
 The customer's issuing bank performs the conversion; this is not USD invoicing

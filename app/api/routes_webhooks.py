@@ -709,6 +709,13 @@ def _handle_paystack_invoice_payment(payload: dict, db: Session, signature: str 
         )
         return {"status": "error", "message": "amount or currency mismatch"}
 
+    meta = (transaction.payment_metadata or {}) if transaction else {}
+    if (
+        meta.get("requires_merchant_verification")
+        and ((status.raw or {}).get("data") or {}).get("channel") == "bank_transfer"
+    ):
+        transaction.payment_metadata = {**meta, "requires_merchant_verification": False}
+
     # Confirmed genuine — record dedup (only now) then finalize.
     if _record_webhook(db, "paystack:invoice_payment", reference, signature) and _invoice_payment_completed(
         db, invoice_id, transaction

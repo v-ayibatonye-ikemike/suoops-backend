@@ -480,6 +480,12 @@ class User(Base):
         return bool(self.storefront_enabled and self.store_status == "active")
 
     # Tax and compliance relationships
+    merchant_verifications: Mapped[list[MerchantVerification]] = relationship(
+        "MerchantVerification",
+        back_populates="user",
+        order_by="MerchantVerification.id.desc()",
+        cascade="all, delete-orphan",
+    )
     tax_profile: Mapped[TaxProfile | None] = relationship(
         "TaxProfile",
         back_populates="user",
@@ -560,6 +566,34 @@ class User(Base):
         back_populates="user",
         cascade="all, delete-orphan",
     )  # type: ignore
+
+
+class MerchantVerification(Base):
+    __tablename__ = "merchant_verifications"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id"), index=True)
+    reference: Mapped[str] = mapped_column(String(64), unique=True)
+    status: Mapped[str] = mapped_column(String(24), default="initializing")
+    provider_id: Mapped[str | None] = mapped_column(String(100), unique=True)
+    flow_id: Mapped[str] = mapped_column(String(100))
+    encrypted_name: Mapped[str] = mapped_column(Text)
+    encrypted_url: Mapped[str | None] = mapped_column(Text)
+    business_rc: Mapped[str] = mapped_column(String(20))
+    business_name: Mapped[str] = mapped_column(String(200))
+    payout_fingerprint: Mapped[str] = mapped_column(String(64))
+    consent_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    fee_reserved_kobo: Mapped[int] = mapped_column(default=0)
+    fee_charged_kobo: Mapped[int] = mapped_column(default=0)
+    provider_status: Mapped[str | None] = mapped_column(String(24))
+    provider_outcome: Mapped[str | None] = mapped_column(String(32))
+    provider_updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    identity_verified_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    reviewed_by: Mapped[int | None] = mapped_column(ForeignKey("admin_users.id"))
+    review_reference: Mapped[str | None] = mapped_column(String(200))
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    user: Mapped[User] = relationship("User", back_populates="merchant_verifications")
 
 
 class WebhookEvent(Base):

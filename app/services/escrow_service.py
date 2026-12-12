@@ -549,6 +549,15 @@ def _provider_settlement_cleared(db: Session, escrow, cache: dict | None = None)
         logger.error("Cannot confirm settlement for escrow=%s: collection record missing", escrow.id)
         return False
     meta = (transaction.payment_metadata or {}) if transaction else {}
+    if meta.get("requires_merchant_verification") and (
+        meta.get("collector") != "flutterwave" or meta.get("requires_provider_settlement")
+    ):
+        from app.services.merchant_payment_policy import merchant_verified
+
+        seller = db.query(models.User).filter_by(id=escrow.seller_id).one_or_none()
+        if seller is None or not merchant_verified(seller):
+            logger.warning("Card payout remains held: merchant verification is not current escrow=%s", escrow.id)
+            return False
     if not meta.get("requires_provider_settlement") or meta.get("provider_settlement_confirmed"):
         return True
     provider_id = meta.get("provider_transaction_id")

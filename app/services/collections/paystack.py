@@ -63,8 +63,8 @@ class PaystackCollectionProvider(CollectionProvider):
                 }
                 # Buyer-protection holds: BANK TRANSFER ONLY (irreversible NIP) so a
                 # stolen-card payment can't later be charged back.
-                if settings.ESCROW_HOLD_BANK_TRANSFER_ONLY:
-                    init_body["channels"] = ["bank_transfer"]
+                cards_allowed = metadata.get("cards_allowed") is True and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY
+                init_body["channels"] = ["card", "bank_transfer"] if cards_allowed else ["bank_transfer"]
                 resp = client.post(
                     f"{_PAYSTACK_BASE}/transaction/initialize",
                     headers=_headers(),
