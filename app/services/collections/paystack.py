@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 
 from app.core.config import settings
+from app.services.payment_activation import international_activation
 from app.services.payouts.paystack import paystack_refund
 from app.services.paystack_http import paystack_client
 
@@ -63,7 +64,7 @@ class PaystackCollectionProvider(CollectionProvider):
                 }
                 # Buyer-protection holds: BANK TRANSFER ONLY (irreversible NIP) so a
                 # stolen-card payment can't later be charged back.
-                cards_allowed = metadata.get("cards_allowed") is True and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY
+                cards_allowed = metadata.get("cards_allowed") is True and international_activation()["ready"]
                 init_body["channels"] = ["card", "bank_transfer"] if cards_allowed else ["bank_transfer"]
                 resp = client.post(
                     f"{_PAYSTACK_BASE}/transaction/initialize",

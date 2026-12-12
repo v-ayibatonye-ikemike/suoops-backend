@@ -24,6 +24,7 @@ from app.services.ninja_identity import (
     VerificationError,
     configured,
 )
+from app.services.payment_activation import international_activation, live_identity_ready
 
 logger = logging.getLogger(__name__)
 _TERMINAL = {"approved", "rejected", "cancelled", "expired"}
@@ -46,8 +47,11 @@ def latest_attempt(db: Session, user_id: int) -> MerchantVerification | None:
 def verification_status(db: Session, user: User) -> dict:
     attempt = latest_attempt(db, user.id)
     profile = user.tax_profile
+    available = live_identity_ready()
+    eligible = merchant_verified(user)
+    activation = international_activation()
     return {
-        "available": configured(),
+        "available": available,
         "cac_available": verification_options()["cac"]["available"],
         "business_verified": bool(profile and profile.cac_verified),
         "registered_name": profile.cac_registered_name if profile and profile.cac_verified else None,
@@ -55,7 +59,11 @@ def verification_status(db: Session, user: User) -> dict:
         "identity_fee_kobo": settings.NINJA_IDENTITY_FEE_KOBO,
         "status": attempt.status if attempt else "not_started",
         "reference": attempt.reference if attempt else None,
-        "eligible": merchant_verified(user),
+        "eligible": eligible,
+        "international_payments": {
+            **activation,
+            "available": bool(activation["ready"] and eligible and user.online_payments_active),
+        },
         "crypto_available": False,
         "reserved_kobo": attempt.fee_reserved_kobo if attempt else 0,
         "charged_kobo": attempt.fee_charged_kobo if attempt else 0,
@@ -67,7 +75,7 @@ def verification_status(db: Session, user: User) -> dict:
         ),
         "message": (
             "Identity checks require provider activation before any fee is reserved."
-            if not configured() else
+            if not available else
             "The identity fee is reserved upfront and applies once you submit your ID, including a no-match. "
             "Unused cancelled links release the reservation. Business authority and payout ownership are reviewed "
             "before card access; crypto needs separate provider approval."

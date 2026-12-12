@@ -50,6 +50,23 @@ def test_status_is_authenticated_and_does_not_infer_approval_from_cac(client, db
     assert result.json()["identity_fee_kobo"] == 30000
     assert result.json()["reserved_kobo"] == 0
     assert result.json()["verification_url"] is None
+    assert result.json()["international_payments"]["ready"]
+    assert not result.json()["international_payments"]["available"]
+    assert not result.json()["crypto_available"]
+
+
+def test_status_checks_cannot_charge_and_disabled_identity_blocks_activation(client, merchant, monkeypatch):
+    auth = {"Authorization": "Bearer " + create_access_token(str(merchant.user.id))}
+    monkeypatch.setattr(settings, "NINJA_ENABLED", False)
+    with patch.object(NinjaIdentityClient, "_request") as provider:
+        result = client.get("/merchant-verification", headers=auth)
+    assert result.status_code == 200
+    assert not result.json()["available"]
+    assert result.json()["international_payments"]["state"] == "identity_activation_required"
+    assert not result.json()["international_payments"]["available"]
+    assert result.json()["reserved_kobo"] == result.json()["charged_kobo"] == 0
+    assert merchant.user.wallet_balance_kobo == 100000
+    provider.assert_not_called()
 
 
 @pytest.mark.parametrize("signature", [None, "hmac-sha256=wrong"])

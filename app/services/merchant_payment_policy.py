@@ -6,8 +6,8 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from app.core.config import settings
 from app.models.models import User
+from app.services.payment_activation import international_activation
 
 
 def utc(value: datetime) -> datetime:
@@ -45,9 +45,4 @@ def merchant_verified(user: User) -> bool:
 
 
 def merchant_cards_available(user: User) -> bool:
-    approved = (
-        settings.FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED
-        if settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
-        else settings.PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED
-    )
-    return bool(not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY and approved and merchant_verified(user))
+    return bool(merchant_verified(user) and international_activation()["ready"])

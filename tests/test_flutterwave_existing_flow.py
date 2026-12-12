@@ -37,6 +37,9 @@ async def test_online_invoice_uses_existing_flutterwave_balance_and_payout(db_se
 def test_enabled_card_checkout_is_explicit_and_never_uses_subaccounts(monkeypatch):
     monkeypatch.setattr(settings, "ESCROW_HOLD_BANK_TRANSFER_ONLY", False)
     monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "flutterwave")
+    monkeypatch.setattr(settings, "FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED", True)
+    monkeypatch.setattr("app.services.payment_activation.live_identity_ready", lambda: True)
     with patch("httpx.Client") as client:
         post = client.return_value.__enter__.return_value.post
         post.return_value = Mock(
