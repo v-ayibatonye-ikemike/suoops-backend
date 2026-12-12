@@ -1,0 +1,391 @@
+"""Paid identity attempts, reviewed business authority and fail-closed eligibility."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.audit import log_audit_event
+from app.core.config import settings
+from app.core.encryption import decrypt_value, encrypt_value
+from app.models.models import MerchantVerification, User
+from app.services.fastcac_service import verification_options
+from app.services.merchant_payment_policy import merchant_verified, payout_fingerprint, utc
+from app.services.ninja_identity import (
+    IdentityFlow,
+    IdentitySnapshot,
+    NinjaIdentityClient,
+    VerificationError,
+    configured,
+)
+
+logger = logging.getLogger(__name__)
+_TERMINAL = {"approved", "rejected", "cancelled", "expired"}
+
+
+def _private(value: str) -> str:
+    encrypted = encrypt_value(value)
+    if not encrypted or (settings.ENV.lower() in {"prod", "production"} and encrypted == value):
+        raise VerificationError("Secure identity storage is not configured.", 503)
+    return encrypted
+
+
+def latest_attempt(db: Session, user_id: int) -> MerchantVerification | None:
+    return (
+        db.query(MerchantVerification).filter_by(user_id=user_id)
+        .order_by(MerchantVerification.id.desc()).first()
+    )
+
+
+def verification_status(db: Session, user: User) -> dict:
+    attempt = latest_attempt(db, user.id)
+    profile = user.tax_profile
+    return {
+        "available": configured(),
+        "cac_available": verification_options()["cac"]["available"],
+        "business_verified": bool(profile and profile.cac_verified),
+        "registered_name": profile.cac_registered_name if profile and profile.cac_verified else None,
+        "cac_fee_kobo": settings.FASTCAC_CAC_COST_KOBO,
+        "identity_fee_kobo": settings.NINJA_IDENTITY_FEE_KOBO,
+        "status": attempt.status if attempt else "not_started",
+        "reference": attempt.reference if attempt else None,
+        "eligible": merchant_verified(user),
+        "crypto_available": False,
+        "reserved_kobo": attempt.fee_reserved_kobo if attempt else 0,
+        "charged_kobo": attempt.fee_charged_kobo if attempt else 0,
+        "verification_url": (
+            decrypt_value(attempt.encrypted_url)
+            if attempt and attempt.status == "pending" and attempt.encrypted_url
+            and attempt.expires_at and utc(attempt.expires_at) > datetime.now(timezone.utc)
+            else None
+        ),
+        "message": (
+            "Identity checks require provider activation before any fee is reserved."
+            if not configured() else
+            "The identity fee is reserved upfront and applies once you submit your ID, including a no-match. "
+            "Unused cancelled links release the reservation. Business authority and payout ownership are reviewed "
+            "before card access; crypto needs separate provider approval."
+        ),
+    }
+
+
+def start_verification(
+    db: Session, user_id: int, *, first_name: str, last_name: str,
+    reference: str, consent: bool, expected_fee_kobo: int,
+    verified_payout_fingerprint: str,
+    client: NinjaIdentityClient | None = None,
+) -> MerchantVerification:
+    if consent is not True:
+        raise VerificationError("Consent and authority to represent this business are required.", 400)
+    if not configured():
+        raise VerificationError("Identity verification is awaiting provider activation. No charge was made.", 503)
+    if expected_fee_kobo != settings.NINJA_IDENTITY_FEE_KOBO:
+        raise VerificationError("The fee changed. Refresh and review the current quote.", 409)
+    names = [first_name.strip(), last_name.strip()]
+    if any(not name or len(name) > 100 or any(ord(char) < 32 for char in name) for name in names):
+        raise VerificationError("Enter your legal first and last names.", 400)
+    try:
+        reference = str(uuid.UUID(reference))
+    except ValueError as exc:
+        raise VerificationError("A valid verification request reference is required.", 400) from exc
+    gateway = client or NinjaIdentityClient()
+    gateway.validate_flow(settings.NINJA_FLOW_ID or "")
+    user = db.query(User).filter_by(id=user_id).populate_existing().with_for_update().one()
+    collision = db.query(MerchantVerification).filter_by(reference=reference).one_or_none()
+    if collision and collision.user_id != user_id:
+        db.rollback()
+        raise VerificationError("That request reference is already used. Start a new verification request.", 409)
+    previous = latest_attempt(db, user_id)
+    if previous and previous.reference == reference:
+        db.rollback()
+        return previous
+    if previous and merchant_verified(user):
+        db.rollback()
+        return previous
+    if previous and (previous.status not in _TERMINAL or previous.fee_reserved_kobo):
+        db.rollback()
+        raise VerificationError("Refresh or finish your existing verification before starting another.", 409)
+    profile = user.tax_profile
+    if not profile or not profile.cac_verified or not profile.rc_number or not profile.cac_registered_name:
+        db.rollback()
+        raise VerificationError("Verify the business CAC registration first.", 409)
+    if not (user.bank_name and user.account_number and user.account_name):
+        db.rollback()
+        raise VerificationError("Save your business payout account before verification.", 409)
+    if verified_payout_fingerprint != payout_fingerprint(user):
+        db.rollback()
+        raise VerificationError("Your business or payout account changed. Verify the current details again.", 409)
+    fee = settings.NINJA_IDENTITY_FEE_KOBO
+    if int(user.wallet_balance_kobo or 0) < fee:
+        db.rollback()
+        raise VerificationError("Top up your wallet to cover the quoted identity fee.", 402)
+    attempt = MerchantVerification(
+        user_id=user_id, reference=reference, status="initializing",
+        flow_id=settings.NINJA_FLOW_ID,
+        encrypted_name=_private(json.dumps(names)),
+        business_rc=profile.rc_number,
+        business_name=profile.cac_registered_name,
+        payout_fingerprint=payout_fingerprint(user),
+        fee_reserved_kobo=fee,
+        fee_charged_kobo=0,
+    )
+    user.wallet_balance_kobo -= fee
+    db.add(attempt)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        if db.query(MerchantVerification).filter_by(reference=reference).first():
+            raise VerificationError(
+                "That request reference is already used. Refresh verification status.", 409,
+            ) from exc
+        raise
+    # Keep an uncertain request durable. Retrying must reconcile this reference,
+    # not mint another billable link or debit the merchant again.
+    link = gateway.create_link(reference, *names)
+    db.query(User).filter_by(id=user_id).populate_existing().with_for_update().one()
+    attempt = db.query(MerchantVerification).filter_by(id=attempt.id).populate_existing().with_for_update().one()
+    if attempt.status != "initializing" or attempt.fee_reserved_kobo != fee:
+        db.rollback()
+        raise VerificationError("The reservation changed during link creation. Contact support before proceeding.", 409)
+    attempt.provider_id = link.id
+    attempt.encrypted_url = _private(link.url)
+    attempt.expires_at = link.expires_at
+    attempt.status = "pending"
+    db.commit()
+    log_audit_event("merchant.identity_started", user_id=user_id, reference=reference, reserved_kobo=fee)
+    return attempt
+
+
+def apply_snapshot(
+    db: Session, attempt_id: int, snapshot: IdentitySnapshot, flow: IdentityFlow,
+) -> MerchantVerification:
+    existing = db.get(MerchantVerification, attempt_id)
+    if existing is None:
+        raise VerificationError("Identity verification was not found.", 404)
+    user = db.query(User).filter_by(id=existing.user_id).populate_existing().with_for_update().one()
+    attempt = db.query(MerchantVerification).filter_by(id=attempt_id).populate_existing().with_for_update().one()
+    if (
+        snapshot.sandbox or snapshot.id != attempt.provider_id or snapshot.flow_id != attempt.flow_id
+        or snapshot.customer_ref != attempt.reference or flow.id != attempt.flow_id
+    ):
+        db.rollback()
+        raise VerificationError("The provider result does not belong to this live merchant verification.", 409)
+    flow.require_live_biometrics()
+    if attempt.provider_updated_at and utc(snapshot.updated_at) < utc(attempt.provider_updated_at):
+        db.rollback()
+        logger.info("Ignored older merchant identity result attempt_id=%s", attempt_id)
+        return attempt
+    if snapshot.submitted and not attempt.fee_reserved_kobo and not attempt.fee_charged_kobo:
+        attempt.status = "rejected" if attempt.reviewed_by is not None else "review"
+        attempt.identity_verified_at = None
+        attempt.provider_status = snapshot.status
+        attempt.provider_outcome = snapshot.outcome
+        attempt.provider_updated_at = snapshot.updated_at
+        db.commit()
+        logger.error("Identity submission reported after reservation release attempt_id=%s", attempt.id)
+        raise VerificationError(
+            "The provider reported submission after an unused-link refund. Support must reconcile this result.", 409,
+        )
+    if snapshot.submitted and attempt.fee_reserved_kobo:
+        attempt.fee_charged_kobo += attempt.fee_reserved_kobo
+        attempt.fee_reserved_kobo = 0
+    terminal_unused = bool(
+        snapshot.status in {"cancelled", "expired"} and not snapshot.submitted
+        and "consent_at" in snapshot.model_fields_set and snapshot.consent_at is None
+    )
+    if terminal_unused and attempt.fee_reserved_kobo:
+        user.wallet_balance_kobo = int(user.wallet_balance_kobo or 0) + attempt.fee_reserved_kobo
+        attempt.fee_reserved_kobo = 0
+    attempt.provider_status = snapshot.status
+    attempt.provider_outcome = snapshot.outcome
+    attempt.provider_updated_at = snapshot.updated_at
+    fields = {field.field: field for field in snapshot.fields}
+    complete = bool(
+        snapshot.status == "completed" and snapshot.completed_at and snapshot.outcome == "verified"
+        and snapshot.face_score is not None and snapshot.face_score >= flow.selfie_threshold
+        and snapshot.liveness_score is not None and snapshot.liveness_score >= flow.liveness_threshold
+        and all(
+            name in fields and fields[name].match in {"exact", "exact_swapped"} and fields[name].score == 1
+            for name in ("first_name", "last_name")
+        )
+    )
+    if complete:
+        attempt.identity_verified_at = snapshot.completed_at
+        attempt.expires_at = utc(snapshot.completed_at) + timedelta(days=365)
+        if attempt.status != "approved" and not (attempt.status == "rejected" and attempt.reviewed_by is not None):
+            attempt.status = "review"
+    elif snapshot.status in {"failed", "cancelled", "expired"}:
+        attempt.status = "rejected" if snapshot.status == "failed" else snapshot.status
+        attempt.identity_verified_at = None
+        attempt.reviewed_by = None
+    elif snapshot.status == "completed":
+        attempt.status = "review"
+        attempt.identity_verified_at = None
+        attempt.reviewed_by = None
+    if attempt.payout_fingerprint != payout_fingerprint(user) and attempt.status != "rejected":
+        attempt.status = "review"
+        attempt.reviewed_by = None
+    db.commit()
+    log_audit_event(
+        "merchant.identity_reconciled", user_id=user.id, attempt_id=attempt.id,
+        status=attempt.status, provider_status=snapshot.status, charged_kobo=attempt.fee_charged_kobo,
+    )
+    return attempt
+
+
+def refresh_verification(
+    db: Session, user_id: int, client: NinjaIdentityClient | None = None,
+) -> MerchantVerification:
+    attempt = latest_attempt(db, user_id)
+    if not attempt:
+        raise VerificationError("Start an identity verification first.", 404)
+    if not attempt.provider_id:
+        raise VerificationError(
+            "The provider has not confirmed your link. The fee remains reserved, not charged. Contact support "
+            "with the verification reference so it can be reconciled without a duplicate charge.", 409,
+        )
+    gateway = client or NinjaIdentityClient()
+    snapshot = gateway.snapshot(attempt.provider_id)
+    flow = gateway.validate_flow(attempt.flow_id)
+    return apply_snapshot(db, attempt.id, snapshot, flow)
+
+
+def cancel_verification(
+    db: Session, user_id: int, client: NinjaIdentityClient | None = None,
+) -> MerchantVerification:
+    attempt = latest_attempt(db, user_id)
+    if not attempt or attempt.status not in {"initializing", "pending"}:
+        raise VerificationError("There is no unfinished identity link to cancel.", 409)
+    gateway = client or NinjaIdentityClient()
+    if not attempt.provider_id:
+        if utc(attempt.created_at) > datetime.now(timezone.utc) - timedelta(minutes=2):
+            raise VerificationError("The provider request is still being confirmed. Try again in two minutes.", 409)
+        recovered = gateway.find_reference(attempt.reference)
+        if recovered is None:
+            raise VerificationError(
+                "The provider has not confirmed whether a session exists. Contact support to release the "
+                "reservation after confirming no check was billed.", 409,
+            )
+        if recovered.sandbox or recovered.flow_id != attempt.flow_id:
+            raise VerificationError("The recovered session does not match the live verification.", 409)
+        db.query(User).filter_by(id=user_id).populate_existing().with_for_update().one()
+        attempt = db.query(MerchantVerification).filter_by(id=attempt.id).populate_existing().with_for_update().one()
+        attempt.provider_id = recovered.id
+        db.commit()
+    gateway.cancel(attempt.provider_id)
+    return apply_snapshot(
+        db, attempt.id, gateway.snapshot(attempt.provider_id), gateway.validate_flow(attempt.flow_id),
+    )
+
+
+async def verify_payout_bank(db: Session, user: User, legal_name: str) -> str:
+    from app.services.paystack_subaccount_service import PaystackSubaccountService, SubaccountError
+
+    profile = user.tax_profile
+    if not profile or not profile.cac_verified or not profile.cac_registered_name or not profile.rc_number:
+        raise VerificationError("Verify the business CAC registration first.", 409)
+    if not (user.bank_name and user.account_number and user.account_name):
+        raise VerificationError("Save your payout account first.", 409)
+    fingerprint = payout_fingerprint(user)
+    try:
+        service = PaystackSubaccountService(db)
+        bank_code = await service.resolve_bank_code(user.bank_name)
+        resolved = await service.resolve_account(user.account_number, bank_code)
+    except SubaccountError as exc:
+        raise VerificationError(
+            "Payout account ownership could not be confirmed. No new identity fee was reserved.", 409,
+        ) from exc
+
+    def normalized(value: str) -> list[str]:
+        aliases = {"LIMITED": "LTD", "COMPANY": "CO"}
+        return [aliases.get(word, word) for word in re.findall(r"[A-Z0-9]+", value.upper())]
+
+    account = normalized(resolved)
+    business = normalized(profile.cac_registered_name)
+    person = normalized(legal_name)
+    is_sole_trader = profile.rc_number.upper().startswith("BN")
+    if (
+        not account or account != normalized(user.account_name)
+        or (account != business and not (is_sole_trader and sorted(account) == sorted(person)))
+    ):
+        raise VerificationError(
+            "The payout account must belong to the registered business or its verified sole proprietor.", 409,
+        )
+    return fingerprint
+
+
+def review_verification(
+    db: Session, attempt_id: int, *, admin_id: int, approve: bool,
+    evidence_reference: str,
+) -> MerchantVerification:
+    if not re.fullmatch(r"[A-Za-z0-9:/._ -]{10,200}", evidence_reference):
+        raise VerificationError("Enter an auditable business-authority and bank-review evidence reference.", 400)
+    attempt = db.get(MerchantVerification, attempt_id)
+    if not attempt:
+        raise VerificationError("Merchant verification was not found.", 404)
+    user = db.query(User).filter_by(id=attempt.user_id).populate_existing().with_for_update().one()
+    attempt = db.query(MerchantVerification).filter_by(id=attempt_id).populate_existing().with_for_update().one()
+    if latest_attempt(db, user.id).id != attempt.id:
+        db.rollback()
+        raise VerificationError("This is not the merchant's current verification.", 409)
+    if approve and (
+        attempt.status != "review" or not attempt.identity_verified_at
+        or not attempt.expires_at or utc(attempt.expires_at) <= datetime.now(timezone.utc)
+        or attempt.fee_reserved_kobo or attempt.payout_fingerprint != payout_fingerprint(user)
+        or not user.tax_profile or not user.tax_profile.cac_verified or user.flagged_for_review
+    ):
+        db.rollback()
+        raise VerificationError(
+            "Completed live identity, unchanged business/bank details and current evidence are required.", 409,
+        )
+    attempt.status = "approved" if approve else "rejected"
+    attempt.reviewed_by = admin_id
+    attempt.review_reference = evidence_reference
+    db.commit()
+    log_audit_event(
+        "admin.merchant_verification_reviewed", user_id=admin_id,
+        merchant_id=user.id, attempt_id=attempt.id, approved=approve, evidence_reference=evidence_reference,
+    )
+    return attempt
+
+
+def release_unconfirmed_reservation(
+    db: Session, attempt_id: int, *, admin_id: int, evidence_reference: str,
+) -> MerchantVerification:
+    if not re.fullmatch(r"[A-Za-z0-9:/._ -]{10,200}", evidence_reference):
+        raise VerificationError("Enter the provider's auditable no-charge confirmation reference.", 400)
+    attempt = db.get(MerchantVerification, attempt_id)
+    if not attempt:
+        raise VerificationError("Merchant verification was not found.", 404)
+    user = db.query(User).filter_by(id=attempt.user_id).populate_existing().with_for_update().one()
+    attempt = db.query(MerchantVerification).filter_by(id=attempt_id).populate_existing().with_for_update().one()
+    if attempt.status == "rejected" and attempt.fee_reserved_kobo == 0 and attempt.fee_charged_kobo == 0:
+        db.rollback()
+        return attempt
+    if attempt.status not in {"initializing", "rejected", "cancelled", "expired"} or attempt.fee_charged_kobo:
+        db.rollback()
+        raise VerificationError(
+            "Only an unconfirmed or closed, unbilled link reservation can be released this way.", 409,
+        )
+    if datetime.now(timezone.utc) - utc(attempt.created_at) < timedelta(minutes=2):
+        db.rollback()
+        raise VerificationError("Link creation may still be in progress. Reconcile it before releasing funds.", 409)
+    user.wallet_balance_kobo = int(user.wallet_balance_kobo or 0) + attempt.fee_reserved_kobo
+    released = attempt.fee_reserved_kobo
+    attempt.fee_reserved_kobo = 0
+    attempt.status = "rejected"
+    attempt.reviewed_by = admin_id
+    attempt.review_reference = evidence_reference
+    db.commit()
+    log_audit_event(
+        "admin.merchant_identity_reservation_released", user_id=admin_id, merchant_id=user.id,
+        attempt_id=attempt.id, released_kobo=released, evidence_reference=evidence_reference,
+    )
+    return attempt

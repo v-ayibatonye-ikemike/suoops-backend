@@ -257,7 +257,8 @@ def test_foreign_card_claim_follows_flutterwave_not_paystack(db_session, monkeyp
     monkeypatch.setattr(settings, "PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED", not approved)
     result = _public_invoice_payload(invoice, issuer)
     assert result["online_payments_enabled"]
-    assert result["international_cards_available"] is approved
+    # Provider approval never substitutes for the merchant's identity/business review.
+    assert result["international_cards_available"] is False
 
 
 @pytest.mark.parametrize("valid_split", [False, True])

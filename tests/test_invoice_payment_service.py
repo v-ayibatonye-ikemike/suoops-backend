@@ -111,6 +111,8 @@ def test_invoice_options_keep_bank_transfer_and_gate_international_claims(
     inv.currency = currency
     inv.channel = channel
     monkeypatch.setattr(settings, "PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED", approved)
+    monkeypatch.setattr("app.services.merchant_payment_policy.merchant_verified", lambda _: True)
+    monkeypatch.setattr(settings, "ESCROW_HOLD_BANK_TRANSFER_ONLY", False)
     result = _public_invoice_payload(inv, issuer)
     assert result["online_payments_enabled"] is online
     assert result["international_cards_available"] is international

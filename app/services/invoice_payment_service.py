@@ -21,6 +21,7 @@ from app.models.payment_models import (
     PaymentStatus,
     PaymentTransaction,
 )
+from app.services.merchant_payment_policy import merchant_cards_available
 from app.services.paystack_http import paystack_async_client
 
 logger = logging.getLogger(__name__)
@@ -123,6 +124,7 @@ async def start_invoice_payment(
     )
 
     flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
+    cards_allowed = merchant_cards_available(issuer)
     if not (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET):
         raise PaymentInitError("Online payments are not configured", 503)
 
@@ -195,7 +197,8 @@ async def start_invoice_payment(
         collector = get_collection_provider()
         meta = dict(transaction.payment_metadata or {})
         meta["collector"] = collector.name
-        meta["requires_provider_settlement"] = flutterwave and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY
+        meta["requires_provider_settlement"] = flutterwave and cards_allowed
+        meta["requires_merchant_verification"] = cards_allowed
         transaction.payment_metadata = meta
         db.commit()
         try:
@@ -214,6 +217,7 @@ async def start_invoice_payment(
                     "issuer_id": issuer.id,
                     "escrow_hold": True,
                     "collector": collector.name,
+                    "cards_allowed": cards_allowed,
                 },
             )
         except CollectionError as exc:
@@ -246,6 +250,7 @@ async def start_invoice_payment(
                 "subaccount": issuer.paystack_subaccount_code,
                 "bearer": "subaccount",
                 "transaction_charge": commission_kobo,
+                "channels": ["card", "bank_transfer"] if cards_allowed else ["bank_transfer"],
             }
             resp = await client.post(
                 "https://api.paystack.co/transaction/initialize",

@@ -999,6 +999,7 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
 
     from app.services.collections.flutterwave import international_cards_available
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
+    from app.services.merchant_payment_policy import merchant_cards_available
 
     return {
         "slug": slug.lower(),
@@ -1008,7 +1009,8 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         "storefront_cover_url": _presign(owner.storefront_cover_url, expires_in=_PUBLIC_ASSET_TTL),
         "online_payments_enabled": owner.online_payments_active,
         "international_cards_available": bool(
-            owner.online_payments_active and not split_settlement_frozen(owner) and international_cards_available()
+            owner.online_payments_active and not split_settlement_frozen(owner)
+            and international_cards_available() and merchant_cards_available(owner)
         ),
         "whatsapp_url": _wa_url(owner),
         "announcement": owner.storefront_announcement,
