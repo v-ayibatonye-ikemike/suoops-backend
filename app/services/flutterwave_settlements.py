@@ -53,7 +53,7 @@ def settled_charges(start: dt.date, end: dt.date) -> dict[tuple[str, str], int]:
                     if (
                         detail.get("status") != "completed"
                         or detail.get("currency") != "NGN"
-                        or detail.get("destination") != "autowallet"
+                        or detail.get("destination") not in {"wallet", "autowallet"}
                     ):
                         continue
                     transactions = detail.get("transactions")

@@ -140,7 +140,7 @@ international processing fees; fees and bank FX rates still apply.
 Card-enabled collections record their provider identity from authoritative
 verification, never webhook assertions. The existing card-risk and buyer-
 protection controls remain in force. Both individual and batched payouts require
-the exact transaction ID and reference in a completed NGN `autowallet`
+the exact transaction ID and reference in a completed NGN `wallet`/`autowallet`
 settlement before paying out card or unknown-method collections. Missing evidence,
 provider failures, pending settlements, foreign balances and bank settlements
 do not authorize a payout. There is no T+1 assumption for foreign cards:

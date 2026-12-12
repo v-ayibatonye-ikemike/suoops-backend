@@ -20,8 +20,10 @@ def _response(body):
     "change,expected",
     [
         ({}, True),
+        ({"destination": "wallet"}, True),
         ({"status": "pending"}, False),
         ({"destination": "bank"}, False),
+        ({"destination": None}, False),
         ({"currency": "USD"}, False),
     ],
 )
@@ -66,6 +68,60 @@ def test_settlement_transport_failure_is_explicit_and_never_retries_direct(monke
         with pytest.raises(CollectionError, match="unavailable"):
             settled_charges(dt.date(2026, 12, 1), dt.date(2026, 12, 12))
     client.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [None, {}, {"page_info": None}, {"page_info": {"total_pages": "2"}}, {"page_info": {"total_pages": 51}}],
+)
+def test_settlement_rejects_unconfirmed_pagination(monkeypatch, meta):
+    monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
+    with patch("httpx.Client") as client:
+        client.return_value.__enter__.return_value.get.return_value = _response(
+            {"status": "success", "meta": meta, "data": []}
+        )
+        with pytest.raises(CollectionError, match="pagination"):
+            settled_charges(dt.date(2026, 12, 1), dt.date(2026, 12, 12))
+
+
+def test_settlement_reads_every_declared_page(monkeypatch):
+    monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
+    pages = [
+        _response({"status": "success", "meta": {"page_info": {"total_pages": 2}}, "data": []}),
+        _response(
+            {
+                "status": "success",
+                "meta": {"page_info": {"total_pages": 2}},
+                "data": [{"id": 11, "status": "completed", "currency": "NGN"}],
+            }
+        ),
+        _response(
+            {
+                "status": "success",
+                "data": {
+                    "id": 11,
+                    "status": "completed",
+                    "currency": "NGN",
+                    "destination": "autowallet",
+                    "transactions": [
+                        {
+                            "id": 17,
+                            "tx_ref": "INVPAY-page-two",
+                            "status": "successful",
+                            "currency": "NGN",
+                            "subaccount_settlement": 0,
+                        }
+                    ],
+                },
+            }
+        ),
+    ]
+    with patch("httpx.Client") as client:
+        get = client.return_value.__enter__.return_value.get
+        get.side_effect = pages
+        result = settled_charges(dt.date(2026, 12, 1), dt.date(2026, 12, 12))
+    assert result == {("INVPAY-page-two", "17"): 11}
+    assert [call.kwargs["params"]["page"] for call in get.call_args_list[:2]] == [1, 2]
 
 
 @pytest.mark.parametrize("batch", [False, True])

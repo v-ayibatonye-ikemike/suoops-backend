@@ -952,9 +952,6 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
     # shared link degrades to a friendly message instead of a dead 404.
     if not owner.storefront_enabled or owner.store_status != "active":
         reason = owner.store_status if owner.store_status in ("suspended", "delisted") else "disabled"
-        from app.services.collections.flutterwave import international_cards_available
-        from app.services.flutterwave_subaccount_service import split_settlement_frozen
-
         return {
             "slug": slug.lower(),
             "business_name": owner.business_name or owner.name,
@@ -999,6 +996,9 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
 
     address_parts = [owner.storefront_address, owner.storefront_city, owner.storefront_state]
     full_address = ", ".join(p for p in address_parts if p) or None
+
+    from app.services.collections.flutterwave import international_cards_available
+    from app.services.flutterwave_subaccount_service import split_settlement_frozen
 
     return {
         "slug": slug.lower(),
