@@ -1157,7 +1157,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
     # being unregistered is NOT penalised — only evidence of active
     # tracking (a generated tax report, or VAT registration) is rewarded;
     # everyone else gets a neutral baseline rather than a penalty.
-    # A Mono-verified TIN/CAC is a stronger signal than any of the above —
+    # An independently verified TIN/CAC is a stronger signal than any of the above —
     # it's independently confirmed by an external registry, not self-declared
     # — so it earns full marks on its own, same ceiling as the others (this
     # score doesn't stack extra credit for having both; it rewards having

@@ -80,13 +80,12 @@ class TaxProfile(Base):
     vat_registered = Column(Boolean, default=False)
     vat_registration_number = Column(String(20), nullable=True)
 
-    # CAC (Corporate Affairs Commission) registration — verified via Mono
-    # Lookup. Distinct from tin_verified: this confirms the business is a
+    # CAC registration. Distinct from tin_verified: this confirms the business is a
     # formally registered legal entity, which is itself a meaningful signal
     # even for businesses too small to be VAT-registered.
     rc_number = Column(String(20), nullable=True, index=True)
     cac_verified = Column(Boolean, default=False)
-    cac_registered_name = Column(String(200), nullable=True)  # name Mono returned
+    cac_registered_name = Column(String(200), nullable=True)
     cac_verified_at = Column(DateTime, nullable=True)
 
     # Business type (for reporting clarity only, not enforcement)

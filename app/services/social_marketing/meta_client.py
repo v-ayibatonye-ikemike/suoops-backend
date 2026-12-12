@@ -2,10 +2,8 @@
 Instagram Business account.
 
 Endpoints used are Meta's long-stable, extensively-documented Graph API
-surface for Page photo posts and the Instagram Content Publishing API (in
-contrast to Mono's Lookup API, which couldn't be verified while building
-that integration — these have been stable public Meta developer docs for
-years). What still needs confirming on YOUR side: the connected Meta
+surface for Page photo posts and the Instagram Content Publishing API.
+What still needs confirming on YOUR side: the connected Meta
 Business App must have the `pages_manage_posts` and
 `instagram_content_publish` permissions granted (Meta App Dashboard) —
 having WhatsApp Business Platform access does not automatically include

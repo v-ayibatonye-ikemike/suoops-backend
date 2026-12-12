@@ -112,7 +112,7 @@ def test_tax_profile_invalid_tin_vat_validation():
     # Invalid TIN length
     r1 = client.post("/tax/profile", json={"tin": "123"}, headers=headers)
     assert r1.status_code == 422
-    assert "exactly 10" in r1.text
+    assert "13-digit Tax ID" in r1.text
     # Invalid TIN non-numeric
     r2 = client.post("/tax/profile", json={"tin": "ABCDEFGHIJ"}, headers=headers)
     assert r2.status_code == 422

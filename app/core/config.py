@@ -4,7 +4,7 @@ import os
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -252,28 +252,18 @@ class BaseAppSettings(BaseSettings):
     # Flutterwave echoes it in the `verif-hash` header; we reject any webhook whose
     # header doesn't match. Required for the Flutterwave collection webhook.
     FLUTTERWAVE_WEBHOOK_HASH: str | None = None
-    # Mono (mono.co) Lookup API — TIN/CAC/BVN identity & registry verification.
-    # Charged per-call to the business's own wallet (see mono_lookup_service),
-    # never billed to SuoOps in bulk. Unset = feature disabled (ConfigurationError).
-    #
-    # BLOCKED (2026-09-23): going live on Mono's dashboard requires an NDPR
-    # certificate AND a regulatory "Operating License" per product enabled —
-    # SuoOps holds neither today. This is a compliance/licensing gate, not a
-    # missing API key, so do NOT set this in production until that's resolved
-    # (either SuoOps obtains the licensing, or this is swapped for a licensed
-    # KYC/verification aggregator that doesn't require SuoOps to hold its own
-    # license). The mono_lookup_service.MonoLookupClient class isolates the
-    # actual HTTP calls, so swapping providers later shouldn't require
-    # touching the wallet-charging, DB, or UI code built around it.
-    MONO_SECRET_KEY: str | None = None
-    MONO_BASE_URL: str = "https://api.mono.co"
+    # Enable only after production onboarding, contract checks and price approval.
+    YOUVERIFY_ENABLED: bool = False
+    YOUVERIFY_API_KEY: str | None = None
+    YOUVERIFY_TIN_COST_KOBO: int | None = Field(default=None, ge=1)
+    YOUVERIFY_CAC_COST_KOBO: int | None = Field(default=None, ge=1)
     # Meta Graph API — posts to SuoOps's own Facebook Page + connected
     # Instagram Business account (auto-promoting opted-in storefront products,
     # see app.services.social_marketing). Distinct from WhatsApp Business
     # Platform access — having WHATSAPP_API_KEY does NOT imply these are
     # already granted; the same Meta Business App needs `pages_manage_posts`
     # + `instagram_content_publish` permissions (self-serve via the Meta App
-    # Dashboard, no external licensing body involved, unlike Mono).
+    # Dashboard).
     FACEBOOK_PAGE_ID: str | None = None
     FACEBOOK_PAGE_ACCESS_TOKEN: str | None = None
     INSTAGRAM_BUSINESS_ACCOUNT_ID: str | None = None

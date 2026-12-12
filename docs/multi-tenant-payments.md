@@ -54,7 +54,7 @@ SuoPay → Sends receipt (WhatsApp + PDF if available)
    - Allow operators to upload proof-of-payment snapshots for internal auditing.
 
 3. **Reconciliation Ideas (FUTURE)**
-   - Optional integrations with bank statement providers (Mono, Okra, Stitch) for semi-automatic matching.
+   - Optional bank statement integrations for semi-automatic matching, separate from business identity verification.
    - Optional Paystack invoice mode (opt-in) if a business explicitly wants gateway collection in addition to bank transfers.
 
 ## Testing Checklist
