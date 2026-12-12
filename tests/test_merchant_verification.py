@@ -47,12 +47,8 @@ def merchant(db_session, monkeypatch, flow):
         "ESCROW_COLLECTOR_PROVIDER": "flutterwave",
         "FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED": True,
         "ESCROW_HOLD_BANK_TRANSFER_ONLY": False,
-        "FLUTTERWAVE_SECRET": "fixture-not-a-secret",
     }.items():
         monkeypatch.setattr(settings, key, value)
-    monkeypatch.setattr(
-        "app.services.payment_activation.get_redis_client", lambda: Mock(get=Mock(return_value="ready")),
-    )
     user, invoice = _seed(db_session)
     user.wallet_balance_kobo = 100000
     user.account_name = "OWNER BIZ"

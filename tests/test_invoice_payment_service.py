@@ -111,8 +111,6 @@ def test_invoice_options_keep_bank_transfer_and_gate_international_claims(
     inv.currency = currency
     inv.channel = channel
     monkeypatch.setattr(settings, "PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED", approved)
-    monkeypatch.setattr(settings, "PAYSTACK_SECRET", "sk_test_fixture")
-    monkeypatch.setattr("app.services.payment_activation.live_identity_ready", lambda: True)
     monkeypatch.setattr("app.services.merchant_payment_policy.merchant_verified", lambda _: True)
     monkeypatch.setattr(settings, "ESCROW_HOLD_BANK_TRANSFER_ONLY", False)
     result = _public_invoice_payload(inv, issuer)

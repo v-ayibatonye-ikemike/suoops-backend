@@ -44,11 +44,6 @@ def _create_celery() -> Celery:
     # Beat schedule (only active outside test env)
     if settings.ENV.lower() not in {"test"}:
         celery.conf.beat_schedule = {
-            "payments-refresh-identity-readiness": {
-                "task": "payments.refresh_identity_readiness",
-                "schedule": crontab(minute="*"),
-                "options": {"expires": 55},
-            },
             "whatsapp-recover-messages": {
                 "task": "whatsapp.recover_messages",
                 "schedule": crontab(minute="*"),
