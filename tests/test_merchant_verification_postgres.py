@@ -36,6 +36,9 @@ def prepare(postgres, monkeypatch, flow):
     sessions, engine = postgres
     owner = make_merchant(sessions, 30000)
     with sessions() as db:
+        user = db.get(User, owner)
+        user.name = "Owner Person"
+        user.business_name = "Merchant"
         db.add(TaxProfile(
             user_id=owner, rc_number="RC1234567", cac_verified=True,
             cac_registered_name="Merchant", cac_verified_at=datetime.now(timezone.utc),
