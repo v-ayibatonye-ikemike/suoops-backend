@@ -15,6 +15,14 @@ from .base import ChargeInit, ChargeStatus, CollectionError, CollectionProvider
 logger = logging.getLogger(__name__)
 
 
+def international_cards_available() -> bool:
+    return bool(
+        settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and settings.FLUTTERWAVE_SECRET
+        and settings.ESCROW_ENABLED and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY
+        and settings.FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED
+    )
+
+
 def _normalize_status(raw_status: str | None) -> str:
     s = (raw_status or "").strip().lower()
     if s == "successful":
@@ -135,6 +143,8 @@ class FlutterwaveCollectionProvider(CollectionProvider):
             ]
         elif settings.ESCROW_HOLD_BANK_TRANSFER_ONLY:
             payload["payment_options"] = "banktransfer"
+        else:
+            payload["payment_options"] = "card,banktransfer"
         try:
             with flutterwave_client(timeout=15) as client:
                 resp = client.post(f"{self._base()}/v3/payments", headers=self._headers(), json=payload)

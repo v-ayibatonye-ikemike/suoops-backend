@@ -354,6 +354,7 @@ class User(Base):
     flutterwave_subaccount_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
     flutterwave_subaccount_bank_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     flutterwave_subaccount_active: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
+    online_payments_opt_in: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
 
     # Public storefront: a shareable catalog of the business's inventory.
     storefront_enabled: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
@@ -453,6 +454,7 @@ class User(Base):
         return bool(
             (self.paystack_subaccount_active and self.paystack_subaccount_code)
             or (self.flutterwave_subaccount_active and self.flutterwave_subaccount_code)
+            or (self.online_payments_opt_in and self.bank_name and self.account_number and self.account_name)
         )
 
     @online_payments_active.inplace.expression
@@ -461,6 +463,12 @@ class User(Base):
         return or_(
             and_(cls.paystack_subaccount_active.is_(True), cls.paystack_subaccount_code.isnot(None)),
             and_(cls.flutterwave_subaccount_active.is_(True), cls.flutterwave_subaccount_code.isnot(None)),
+            and_(
+                cls.online_payments_opt_in.is_(True),
+                cls.bank_name.isnot(None), cls.bank_name != "",
+                cls.account_number.isnot(None), cls.account_number != "",
+                cls.account_name.isnot(None), cls.account_name != "",
+            ),
         )
 
     @property

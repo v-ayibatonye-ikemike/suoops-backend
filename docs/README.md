@@ -104,52 +104,51 @@ Fees and settlement timing are not promised as a net invoice amount or instant
 bank payout. Do not mark an invoice paid merely from a browser redirect.
 
 Flutterwave also supports international cards after account approval. Our current
-Flutterwave collector reuses v3 Standard checkout for both seller splits and
-buyer-protection holds. Keep bank-transfer-only hold protection intact; do not
-enable cards on held orders merely to add international payments.
+Flutterwave collector reuses v3 Standard checkout and the existing held balance
+and merchant transfer flow. No new merchant subaccounts or global settlement
+preference change is required.
 
 Reuse the existing Flutterwave collection, verification and payout adapters for
 the Flutterwave expansion rather than building a separate wallet platform.
 Ordinary invoice collections must still be attributed and settled to the correct
 seller; a platform payout balance is not a seller settlement by itself.
 
-`ESCROW_COLLECTOR_PROVIDER=flutterwave` selects Flutterwave for protected checkout;
+`ESCROW_COLLECTOR_PROVIDER=flutterwave` selects Flutterwave for online checkout;
 it does not change `PRIMARY_PAYMENT_PROVIDER=paystack` for prepaid invoice wallets.
 Existing online-payment opt-ins remain valid. Enabling online payments now
-registers a Flutterwave bank subaccount on Flutterwave deployments. Ordinary
-checkout lazily confirms the same mapping for previously enabled merchants.
-With seller splits enabled, ordinary customer checkout also uses Flutterwave.
-Before activation, the rollout deliberately preserves legacy Paystack ordinary
-checkout and merchant activation; protected checkout is unchanged. This is a
-deployment gate, not a fallback when a Flutterwave request fails.
+records a provider-neutral opt-in after settlement bank details are present.
+The same invoice-payment service handles storefront, WhatsApp and dashboard
+invoice links. Ordinary checkout first persists a zero-checkout-fee payout record
+under refreshed invoice/user locks. Retries reuse it. Storefront records retain
+their original service and delivery fees. Ordinary unpaid invoices are not
+canceled by the storefront abandoned-order cleanup.
 Settings, directory visibility and operator counts recognise both historical
 Paystack opt-ins and new Flutterwave opt-ins.
 
-Non-held checkout uses `transaction_charge_type=flat`: the platform retains the
-specified commission and the merchant receives the remainder after provider fees.
-Ordinary business invoices already paid their creation fee from the wallet, so
-their checkout commission is zero. Never use a full-gross `flat_subaccount`
-allocation: fees or stamp duty can make it exceed the settlement amount and send
-the entire settlement to the main account instead.
+Ordinary business invoices keep the existing manual wallet fee at creation and
+pay only their invoice value at checkout: no second SuoOps fee is added.
+Storefront buyers pay goods plus the existing service/delivery fees; merchant
+payout remains goods value and the platform retains its fee.
 
-Keep `FLUTTERWAVE_SELLER_SPLITS_ENABLED=false` until automatic subaccount
-settlement is confirmed on the live account. Flutterwave documents that splits
-require automatic, not manual, settlement. Do not redirect protected-order funds
-out of the platform payout balance to achieve this. After provider acceptance,
-enable seller splits and set `FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED=true`
-only for the approved international-card account. This is separate from the
-Paystack approval flag.
+Keep `ESCROW_HOLD_BANK_TRANSFER_ONLY=true` until card acceptance is approved.
+For the approved account set it to `false` to request exactly `card,banktransfer`,
+and set `FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED=true` for foreign-card
+messaging. This is separate from the Paystack approval flag. Keep the existing
+platform payout-balance settlement preference and customer-borne transaction/
+international processing fees; fees and bank FX rates still apply.
 
-Merchant mappings are checked against the exact bank code/account, serialized
-under a refreshed user-row lock, and reused without a second provider call.
-Changing bank details requires a new confirmed mapping; direct checkout respects
-the existing payout security cooldown. An unconfirmed setup never issues a
-payable checkout link and never falls back to Paystack or a platform-only charge.
-Split transactions record the actual provider and merchant destination.
-Webhooks and checkout returns verify the original collection before marking the
-invoice paid; only recorded seller splits bypass the escrow-record requirement.
-Invoice paid means collection confirmed, not proof the merchant's bank has
-received settlement.
+Card-enabled collections record their provider identity from authoritative
+verification, never webhook assertions. The existing card-risk and buyer-
+protection controls remain in force. Both individual and batched payouts require
+the exact transaction ID and reference in a completed NGN `wallet`/`autowallet`
+settlement before paying out card or unknown-method collections. Missing evidence,
+provider failures, pending settlements, foreign balances and bank settlements
+do not authorize a payout. There is no T+1 assumption for foreign cards:
+Flutterwave documents T+5 business days, with possible holiday extensions.
+Authoritatively verified bank transfers retain the existing T+1 gate.
+The original collection rail remains authoritative for refunds and payouts.
+Bank-change cooldown and disabled opt-ins prevent new checkout.
+Paid means collection confirmed, not instant merchant bank credit.
 
 All Flutterwave API calls (checkout initialization, verification, refunds,
 bank lookup, balances and payouts) use `PAYSTACK_PROXY` when configured. The
@@ -166,11 +165,11 @@ after a configuration refresh; a healthy API alone does not validate payouts.
 
 When using per-transaction `payment_options`, disable the dashboard's preferred
 payment-method override. Flutterwave's [payment-method guide](https://developer.flutterwave.com/docs/collections-inflow/payment-methods)
-requires this for request-level restrictions to apply. In particular, keep
-protected checkout requests restricted to `banktransfer`; international-card
-enablement must not silently broaden their accepted methods.
+requires this for request-level restrictions to apply. Bank-transfer-only mode
+must request only `banktransfer`; the explicit card rollout requests only
+`card,banktransfer`, never every method by omitting the option.
 
-Flutterwave's separate [v4 stablecoin API](https://developer.flutterwave.com/v4/docs/stablecoins)
+Flutterwave's separate [stablecoin API](https://developer.flutterwave.com/docs/payout-outflow/stablecoins)
 documents USDT, USDC and RLUSD receiving and fiat conversions, including NGN.
 Bitcoin is not listed. Existing v3 credentials/integration do not establish v4
 wallet access, merchant eligibility or automatic invoice reconciliation. No

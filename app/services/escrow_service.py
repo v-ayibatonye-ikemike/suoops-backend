@@ -334,6 +334,7 @@ def create_order_escrow(
     customer_lng: float | None,
     review_reason: str | None = None,
     no_delivery: bool = False,
+    checkout_fee_kobo: int | None = None,
     commit: bool = True,
 ) -> models.StorefrontOrderEscrow:
     """Create the PENDING escrow hold for a fresh storefront order.
@@ -363,7 +364,9 @@ def create_order_escrow(
         same_state = True
 
     gross_kobo = int(Decimal(str(gross_naira)) * 100)
-    fee_kobo = platform_fee_kobo(gross_naira)
+    fee_kobo = platform_fee_kobo(gross_naira) if checkout_fee_kobo is None else checkout_fee_kobo
+    if fee_kobo < 0:
+        raise EscrowError("Checkout fee cannot be negative")
     # The buyer pays the platform fee ON TOP at checkout (goods + fee + delivery),
     # so the seller is paid the FULL goods value. The fee is retained by the
     # platform out of the buyer's payment — it is never deducted from the seller.
@@ -536,6 +539,41 @@ def activate_escrow_on_payment(
 # ── Release (pay the seller) ───────────────────────────────────────────
 
 
+def _provider_settlement_cleared(db: Session, escrow, cache: dict | None = None) -> bool:
+    from app.models.payment_models import PaymentTransaction
+    from app.services.collections.base import CollectionError
+    from app.services.flutterwave_settlements import settled_charges
+
+    transaction = db.query(PaymentTransaction).filter_by(reference=escrow.charge_reference).one_or_none()
+    if transaction is None and escrow.charge_reference and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY:
+        logger.error("Cannot confirm settlement for escrow=%s: collection record missing", escrow.id)
+        return False
+    meta = (transaction.payment_metadata or {}) if transaction else {}
+    if not meta.get("requires_provider_settlement") or meta.get("provider_settlement_confirmed"):
+        return True
+    provider_id = meta.get("provider_transaction_id")
+    if meta.get("collector") != "flutterwave" or not provider_id:
+        logger.error("Cannot confirm card settlement for escrow=%s: collection identity missing", escrow.id)
+        return False
+    start = transaction.created_at.date()
+    cache = {} if cache is None else cache
+    try:
+        if start not in cache:
+            cache[start] = settled_charges(start, dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=1))
+    except CollectionError:
+        logger.exception("Card settlement verification unavailable for escrow=%s; payout remains held", escrow.id)
+        return False
+    settlement_id = cache[start].get((escrow.charge_reference, str(provider_id)))
+    if not settlement_id:
+        logger.info("Card collection has not settled; escrow=%s remains held", escrow.id)
+        return False
+    transaction.payment_metadata = {
+        **meta, "provider_settlement_confirmed": True, "provider_settlement_id": settlement_id,
+    }
+    db.flush()
+    return True
+
+
 def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason: str = "auto") -> bool:
     """Pay held funds out to the seller (gross − commission) via the configured
     payout provider.
@@ -656,6 +694,9 @@ def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason:
             settle_at = settle_at.replace(tzinfo=dt.timezone.utc)
         if settle_at > dt.datetime.now(dt.timezone.utc):
             return False  # cleared but not yet settle-eligible — pay in the next run
+
+    if not _provider_settlement_cleared(db, escrow):
+        return False
 
     # First-ever attempt keeps the clean deterministic reference; a retry (after a
     # confirmed-failed transfer OR a rail change) gets a fresh (unburned) reference.
@@ -833,6 +874,7 @@ def release_seller_batch(
 
     # ── 2. Settlement gate — only pay orders whose collection has settled ──
     payable: list[models.StorefrontOrderEscrow] = []
+    settlement_cache: dict = {}
     for e in fresh:
         if not payout_window_cleared(e, now):
             continue
@@ -842,7 +884,8 @@ def release_seller_batch(
                 settle_at = settle_at.replace(tzinfo=dt.timezone.utc)
             if settle_at > now:
                 continue  # cleared but not settle-eligible — pay in a later run
-        payable.append(e)
+        if _provider_settlement_cleared(db, e, settlement_cache):
+            payable.append(e)
 
     if not payable:
         db.commit()

@@ -997,6 +997,9 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
     address_parts = [owner.storefront_address, owner.storefront_city, owner.storefront_state]
     full_address = ", ".join(p for p in address_parts if p) or None
 
+    from app.services.collections.flutterwave import international_cards_available
+    from app.services.flutterwave_subaccount_service import split_settlement_frozen
+
     return {
         "slug": slug.lower(),
         "business_name": owner.business_name or owner.name,
@@ -1004,6 +1007,9 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL),
         "storefront_cover_url": _presign(owner.storefront_cover_url, expires_in=_PUBLIC_ASSET_TTL),
         "online_payments_enabled": owner.online_payments_active,
+        "international_cards_available": bool(
+            owner.online_payments_active and not split_settlement_frozen(owner) and international_cards_available()
+        ),
         "whatsapp_url": _wa_url(owner),
         "announcement": owner.storefront_announcement,
         "location": {
