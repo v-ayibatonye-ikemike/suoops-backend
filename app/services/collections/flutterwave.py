@@ -9,7 +9,6 @@ import logging
 
 from app.core.config import settings
 from app.services.flutterwave_http import flutterwave_client
-from app.services.payment_activation import international_activation
 
 from .base import ChargeInit, ChargeStatus, CollectionError, CollectionProvider
 
@@ -17,7 +16,11 @@ logger = logging.getLogger(__name__)
 
 
 def international_cards_available() -> bool:
-    return settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and international_activation()["ready"]
+    return bool(
+        settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and settings.FLUTTERWAVE_SECRET
+        and settings.ESCROW_ENABLED and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY
+        and settings.FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED
+    )
 
 
 def _normalize_status(raw_status: str | None) -> str:
@@ -129,7 +132,7 @@ class FlutterwaveCollectionProvider(CollectionProvider):
         # Buyer-protection holds are collected by BANK TRANSFER ONLY — NIP transfers
         # are irreversible, so a fraudster can't pay with a stolen card then charge
         # back. (payment_options "banktransfer" = pay to a temporary virtual account.)
-        cards_allowed = metadata.get("cards_allowed") is True and international_activation()["ready"]
+        cards_allowed = metadata.get("cards_allowed") is True and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY
         payload["payment_options"] = "card,banktransfer" if cards_allowed else "banktransfer"
         if subaccount_code:
             payload["subaccounts"] = [
