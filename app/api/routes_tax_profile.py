@@ -3,7 +3,7 @@ Tax features require PRO plan.
 """
 
 from decimal import Decimal
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -11,12 +11,12 @@ from sqlalchemy.orm import Session
 
 from app.api.routes_auth import get_current_user_id
 from app.db.session import get_db
-from app.services.mono_lookup_service import (
-    LOOKUP_COST_KOBO,
+from app.services.tax_service import TaxProfileService
+from app.services.youverify_service import (
+    verification_options,
     verify_business_cac,
     verify_business_tin,
 )
-from app.services.tax_service import TaxProfileService
 from app.utils.feature_gate import require_plan_feature
 
 router = APIRouter(prefix="/tax", tags=["tax-profile"])
@@ -33,8 +33,28 @@ class TaxProfileUpdate(BaseModel):
     withholding_vat_applies: Optional[bool] = None
 
 
-class CACVerifyIn(BaseModel):
+class VerificationConsentIn(BaseModel):
+    consent: Literal[True]
+    expected_fee_kobo: int = Field(..., ge=1)
+
+
+class TINVerifyIn(VerificationConsentIn):
+    tin: str = Field(..., min_length=1, max_length=20)
+
+
+class CACVerifyIn(VerificationConsentIn):
     rc_number: str = Field(..., min_length=2, max_length=20, description="CAC/RC registration number")
+
+
+class VerificationOptionOut(BaseModel):
+    available: bool
+    fee_kobo: int | None
+
+
+class VerificationOptionsOut(BaseModel):
+    provider: Literal["Youverify"]
+    tin: VerificationOptionOut
+    cac: VerificationOptionOut
 
 
 class VerificationResultOut(BaseModel):
@@ -119,26 +139,27 @@ def tax_compliance(
 
 @router.post("/profile/verify-tin", response_model=VerificationResultOut)
 def verify_tin(
+    data: TINVerifyIn,
     current_user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
-    """Verify the business's TIN via Mono Lookup, charged from their own
-    wallet — not gated by plan, since it's a metered, opt-in, self-funded
-    action rather than a subscription feature. Idempotent: an
-    already-verified TIN returns immediately at no charge.
-    SuoOpsException subclasses (invalid TIN, insufficient wallet balance,
-    Mono not configured/unavailable) are handled by the global exception
-    handler registered in app.api.main.
+    """Verify the saved Tax ID via Youverify with consent and the quoted wallet fee.
+
+    Confirmed matches are charged atomically. Already-verified identifiers are
+    returned without another lookup or charge. This metered action is not plan-gated.
     """
     try:
-        profile = verify_business_tin(db, current_user_id)
+        result = verify_business_tin(
+            db, current_user_id, data.tin,
+            consent=data.consent, expected_fee_kobo=data.expected_fee_kobo,
+        )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     return VerificationResultOut(
-        verified=profile.tin_verified,
-        verification_status=profile.verification_status,
-        charged_kobo=LOOKUP_COST_KOBO["tin"] if profile.tin_verified else 0,
-        message="TIN verified via Mono." if profile.tin_verified else "TIN verification pending.",
+        verified=result.profile.tin_verified,
+        verification_status=result.profile.verification_status,
+        charged_kobo=result.charged_kobo,
+        message="Tax ID verified via Youverify." if result.charged_kobo else "Tax ID already verified. No charge.",
     )
 
 
@@ -148,19 +169,32 @@ def verify_cac(
     current_user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
-    """Verify the business's CAC/RC registration via Mono Lookup, charged
-    from their own wallet. Confirms the business is a formally registered
-    legal entity — independent of, and a meaningful signal alongside, VAT
-    registration status.
+    """Verify CAC registration via Youverify with consent and the quoted wallet fee.
+
+    Registration verification does not establish VAT registration or tax compliance.
     """
     try:
-        profile = verify_business_cac(db, current_user_id, data.rc_number)
+        result = verify_business_cac(
+            db, current_user_id, data.rc_number,
+            consent=data.consent, expected_fee_kobo=data.expected_fee_kobo,
+        )
     except ValueError as ve:
         raise HTTPException(status_code=400, detail=str(ve))
     return VerificationResultOut(
-        verified=profile.cac_verified,
-        verification_status=profile.verification_status,
-        charged_kobo=LOOKUP_COST_KOBO["cac"] if profile.cac_verified else 0,
-        registered_name=profile.cac_registered_name,
-        message="CAC registration verified via Mono." if profile.cac_verified else "CAC verification pending.",
+        verified=result.profile.cac_verified,
+        verification_status=result.profile.verification_status,
+        charged_kobo=result.charged_kobo,
+        registered_name=result.profile.cac_registered_name,
+        message=(
+            "CAC registration verified via Youverify."
+            if result.charged_kobo else "CAC registration already verified. No charge."
+        ),
     )
+
+
+@router.get("/profile/verification-options", response_model=VerificationOptionsOut)
+def get_verification_options(
+    current_user_id: int = Depends(get_current_user_id),
+):
+    """Read current availability and approved customer fees before giving consent."""
+    return verification_options()

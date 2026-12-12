@@ -45,6 +45,8 @@ jobs:
           tests/test_connected_purchase_orders.py
           tests/test_customer_directory_connections.py
           tests/test_purchasing_postgres.py
+          tests/test_youverify_service.py
+          tests/test_youverify_postgres.py
           tests/test_stock_movement_consistency.py
           tests/test_stock_movement_costs.py
           tests/test_manual_fee_refund.py

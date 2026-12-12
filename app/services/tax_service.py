@@ -130,18 +130,13 @@ class TaxProfileService:
             profile.fixed_assets = fixed_assets
 
         if tin is not None:
-            # Basic TIN format validation (Nigeria): numeric, length 10, not trivial
-            if tin:
-                if not tin.isdigit():
-                    raise ValueError("TIN must be numeric")
-                if len(tin) != 10:
-                    raise ValueError("TIN must be exactly 10 digits")
-                if tin in {"0000000000", "1111111111", "1234567890"}:
-                    raise ValueError("TIN appears invalid (trivial sequence)")
-            profile.tin = tin
-            # Reset verification flags if value changed
-            profile.tin_verified = False
-            profile.verification_status = "pending"
+            from app.utils.validators import normalize_tax_id
+
+            tin = normalize_tax_id(tin)
+            if profile.tin != tin:
+                profile.tin = tin
+                profile.tin_verified = False
+                profile.verification_status = "pending"
 
         if vat_registration_number is not None:
             if vat_registration_number:

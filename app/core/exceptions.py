@@ -351,7 +351,7 @@ class FiscalizationError(TaxError):
 
 
 class LookupBalanceExhaustedError(TaxError):
-    """User's prepaid wallet can't cover a Mono identity/registry lookup fee."""
+    """User's prepaid wallet can't cover a business verification fee."""
 
     def __init__(self, balance_kobo: int, required_kobo: int):
         message = (

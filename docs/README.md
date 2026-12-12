@@ -44,6 +44,47 @@ before deploying the updated bot.
 
 ## Deployment to Public URL
 
+### Youverify Business Verification
+
+Tax ID and CAC checks use Youverify, independently of VAT registration or filing.
+Existing registration records and verification flags are retained; they are not
+relabelled as new Youverify checks.
+
+- Youverify's [plans and billing guide](https://doc.youverify.co/concepts/plans-and-billing)
+  requires Enterprise access with a negotiated rate card for standalone
+  government-data checks. Selecting Live mode or creating a production API key
+  does not establish CAC/TIN entitlement, pricing or registry coverage.
+- Set `YOUVERIFY_API_KEY`, the approved positive customer fees
+  `YOUVERIFY_TIN_COST_KOBO` and `YOUVERIFY_CAC_COST_KOBO`, and only then
+  `YOUVERIFY_ENABLED=true`. Fees are in kobo, are not vendor price claims, and
+  have no defaults. Keep the feature disabled until production onboarding,
+  permissions, data-processing requirements and contract tests are complete.
+- The authenticated `GET /tax/profile/verification-options` returns current
+  per-check availability and prices. The dashboard requires explicit authority,
+  data-sharing consent and approval of the displayed fee.
+- `POST /tax/profile/verify-tin` accepts `tin`, `consent: true` and
+  `expected_fee_kobo`. `POST /tax/profile/verify-cac` accepts `rc_number`,
+  `consent: true` and `expected_fee_kobo`. Stale identifiers/prices are rejected.
+  Release the backend before the matching frontend.
+- Only a successful `found` result with a matching identifier, provider reference
+  and registered name can verify a record. HTTP success alone is not verification.
+  Missing, pending, malformed, timed-out and unavailable results never debit the
+  merchant wallet. Repeat confirmed requests report a zero charge.
+- Wallet and verification writes share a transaction and per-user/profile row
+  locks. Consent time, provider reference and the charged fee are recorded via
+  the standard audit logger, with a hash instead of the raw identifier.
+- Tax ID entry supports the new 13-digit identifier and legacy 10-digit and
+  `12345678-0001` forms. Acceptance of an input is not registry verification;
+  confirm production provider coverage for the new identifiers before enabling.
+
+The production client uses the documented `token` header and endpoints:
+[TIN](https://doc.youverify.co/api-reference/quickcheck/kyb--nigeria/verify-business-tin)
+and [CAC](https://doc.youverify.co/api-reference/quickcheck/kyb--nigeria/kyb-basic).
+The TIN request follows the schema's required `isSubjectConsent` field; the
+provider's example instead uses `isConsent`. Confirm that discrepancy with
+Youverify during sandbox/production acceptance, without real customer lookups.
+Unit tests use mocked HTTP transports, not paid provider calls.
+
 ### Option 1: GitHub Pages (Lightweight Public Hosting)
 
 ```bash
