@@ -61,7 +61,7 @@ class ActivationStateOut(BaseModel):
         )
     )
     product_count: int = Field(description="Total number of products, including inactive products.")
-    online_payments_enabled: bool = Field(description="True when the user's Paystack subaccount is active.")
+    online_payments_enabled: bool = Field(description="True when the user has an active merchant settlement account.")
     invoice_count: int = Field(description="Total revenue invoices; expense invoices are excluded.")
     paid_invoice_count: int = Field(description="Revenue invoices whose status is paid; expenses are excluded.")
     progress_percent: int = Field(
