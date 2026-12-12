@@ -57,6 +57,7 @@ from .messaging_tasks import (
 from .morning_insights_tasks import (
     send_morning_insights,
 )
+from .payment_activation_tasks import refresh_identity_readiness
 
 # Re-export all tasks for backward compatibility
 from .pdf_tasks import (
@@ -78,6 +79,7 @@ from .welcome_tasks import (
 )
 
 __all__ = [
+    "refresh_identity_readiness",
     "refresh_merchants",
     # PDF tasks
     "generate_invoice_pdf_async",

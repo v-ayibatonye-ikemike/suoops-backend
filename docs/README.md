@@ -125,6 +125,24 @@ there is no new monthly verification subscription.
   tokens with the provider before real merchant identities. Sandbox tests alone
   do not satisfy these requirements. No live identity capability is implied by
   shipping this disabled-by-default integration.
+- The worker runs `payments.refresh_identity_readiness` every minute. It only
+  reads the configured live flow; it never creates a paid session or looks up
+  an identity. A successful strict live-flow check publishes readiness for
+  90 seconds in Redis, bound to the key, flow and signing-secret configuration.
+  Failed checks clear readiness; a stopped worker's proof expires. Checkout
+  requests read this proof without making blocking provider API calls.
+- Once operational acceptance is complete, configure `NINJA_ENABLED=true`, the
+  live key/flow/signing secret, the **selected collector's** international
+  approval flag, and `ESCROW_HOLD_BANK_TRANSFER_ONLY=false`. From then on live
+  readiness and each merchant's current approval activate card checkout
+  automatically across dashboard, WhatsApp and storefronts, with no further
+  code change or release. The explicit bank-transfer-only override always wins.
+  This monitor never edits environment files, changes collectors or grants
+  provider approval. Ninja issues live keys only after its own KYB approval:
+  that one-time secure configuration cannot be supplied by a sandbox result.
+- `/merchant-verification` reports platform readiness separately from the
+  merchant's eligibility and actual card availability. Payment settings refresh
+  every minute; no fee is reserved or charged by these availability checks.
 - Crypto remains unavailable. Do not enable Bitcoin/stablecoins, advertise
   automatic crypto-to-NGN conversion or switch the collector to Paystack until
   the separate provider, attribution, protected-settlement and refund checks pass.
