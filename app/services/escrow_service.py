@@ -187,6 +187,67 @@ def detect_order_collusion(
     return ", ".join(reasons) or None
 
 
+def collection_limits(db: Session, user: models.User) -> tuple[int | None, int | None]:
+    """Hosted checkout ceilings in naira: goods per order, then total outstanding."""
+    from app.services.merchant_payment_policy import merchant_tier
+
+    tier = merchant_tier(user)
+    if tier == "identity":
+        return 400_000, 1_000_000
+    if tier == "business":
+        if is_trusted_seller(db, user):
+            return None, None
+        return settings.ESCROW_MAX_ORDER_NAIRA_UNTRUSTED, settings.ESCROW_MAX_INFLIGHT_NAIRA_UNTRUSTED
+    return 200_000, 500_000
+
+
+def lock_collection_seller(db: Session, seller_id: int) -> models.User:
+    """Serialize all channels until the pending escrow or split transaction commits."""
+    return db.query(models.User).filter_by(id=seller_id).populate_existing().with_for_update().one()
+
+
+def collection_limit_error(
+    db: Session, seller: models.User, gross_kobo: int, invoice_id: int | None = None
+) -> str | None:
+    """Check with the seller locked before reserving; exclude the current invoice on retries."""
+    from app.models.payment_models import PaymentStatus, PaymentTransaction
+
+    order, outstanding = collection_limits(db, seller)
+    if order is not None and gross_kobo > order * 100:
+        return f"This business can't accept online payments above ₦{order:,} per order yet."
+    if outstanding is None:
+        return None
+
+    escrow = models.StorefrontOrderEscrow
+    reserved = db.query(func.sum(escrow.gross_kobo)).filter(
+        escrow.seller_id == seller.id,
+        escrow.invoice_id != invoice_id,
+        escrow.status.in_(("pending", "held", "disputed", "refund_pending")),
+    ).scalar() or 0
+
+    # Legacy hosted splits have no escrow. Group retry references by invoice;
+    # never resurrect a released hold via a stale pending payment reference.
+    tx = PaymentTransaction
+    inv = models.Invoice
+    splits = (
+        db.query(func.max(tx.amount).label("kobo"))
+        .join(inv, inv.invoice_id == tx.payment_metadata["invoice_id"].as_string())
+        .outerjoin(escrow, escrow.invoice_id == inv.id)
+        .filter(
+            tx.user_id == seller.id, tx.status == PaymentStatus.PENDING,
+            tx.payment_metadata["payment_type"].as_string() == "invoice_payment",
+            inv.issuer_id == seller.id, inv.id != invoice_id, inv.status.notin_(("paid", "cancelled")),
+            escrow.id.is_(None),
+        )
+        .group_by(inv.id)
+        .subquery()
+    )
+    reserved += db.query(func.sum(splits.c.kobo)).scalar() or 0
+    if reserved + gross_kobo > outstanding * 100:
+        return "This business has too many pending or held payments right now. Please try again later."
+    return None
+
+
 def seller_velocity_hold_reason(db: Session, seller: models.User, order_naira) -> str | None:
     """Hold-for-review reasons from a seller's recent money velocity.
 
@@ -583,6 +644,97 @@ def _provider_settlement_cleared(db: Session, escrow, cache: dict | None = None)
     return True
 
 
+_BANK_CHANGED = "Settlement bank changed after payment"
+
+
+def _check_payout_controls(seller: models.User) -> None:
+    from app.services.merchant_payment_policy import utc
+
+    frozen = seller.payout_frozen_until
+    if frozen and utc(frozen) > dt.datetime.now(dt.timezone.utc):
+        raise EscrowError(f"Payouts frozen for seller {seller.id} until {frozen.isoformat()}")
+    if seller.flagged_for_review:
+        raise EscrowError(f"Seller {seller.id} flagged for review")
+
+
+def _retry_requires_review(order: models.StorefrontOrderEscrow) -> bool:
+    if getattr(order, "review_reason", None) == _BANK_CHANGED and not order.release_approved_at:
+        order.held_for_review = True
+    return order.held_for_review
+
+
+async def _resolve_basic_bank(db: Session, seller: models.User) -> str:
+    from app.services.paystack_subaccount_service import PaystackSubaccountService
+
+    service = PaystackSubaccountService(db)
+    code = await service.resolve_bank_code(seller.bank_name)
+    return await service.resolve_account(seller.account_number, code)
+
+
+def _payout_destination(
+    db: Session, seller: models.User, orders: list[models.StorefrontOrderEscrow],
+) -> models.User:
+    """Check once per fresh transfer, while seller and escrow rows are locked."""
+    import asyncio
+
+    from app.services.merchant_payment_policy import merchant_tier, profile_name
+    from app.services.merchant_verification import VerificationError, verify_payout_bank
+
+    if not (seller.bank_name and seller.account_number):
+        raise EscrowError("Seller has no settlement bank")
+    tier = merchant_tier(seller)
+    name = seller.account_name
+    mismatch = False
+    try:
+        if tier != "basic":
+            asyncio.run(verify_payout_bank(db, seller, seller.name))
+        else:
+            # A stale approval must not silently become an unchecked Basic payout.
+            mismatch = any(a.status == "approved" for a in seller.merchant_verifications)
+            escrow = models.StorefrontOrderEscrow
+            previous = db.query(escrow.id).filter_by(seller_id=seller.id, status="released")
+            if seller.payout_frozen_until:
+                # Late confirmation of an old transfer is not evidence for the new bank.
+                previous = previous.filter(
+                    escrow.released_at > seller.payout_frozen_until,
+                    escrow.review_reason.is_distinct_from(_BANK_CHANGED),
+                )
+            if mismatch or not name or not previous.first():
+                name = asyncio.run(_resolve_basic_bank(db, seller))
+                resolved = profile_name(name)
+                if not resolved:
+                    raise EscrowError("Bank did not confirm the beneficiary")
+                matches_owner = sorted(resolved.split()) == sorted(profile_name(seller.name).split())
+                matches_business = resolved == profile_name(seller.business_name)
+                mismatch |= not (matches_owner or matches_business)
+                if seller.account_name:
+                    mismatch |= resolved != profile_name(seller.account_name)
+    except VerificationError as exc:
+        if exc.__cause__ is not None:
+            raise EscrowError("Beneficiary verification unavailable; retry later") from exc
+        mismatch = True
+    except Exception as exc:
+        raise EscrowError("Beneficiary verification unavailable; retry later") from exc
+
+    if mismatch:
+        # A reviewed Basic payout can proceed to the resolved bank. An identity
+        # or business approval never substitutes for a successful ownership check.
+        for order in orders:
+            if tier != "basic" or not getattr(order, "release_approved_at", None):
+                order.held_for_review = True
+                order.review_reason = "Settlement beneficiary needs review"
+        if any(o.held_for_review for o in orders):
+            db.commit()
+            raise EscrowError("Settlement beneficiary needs review")
+
+    # Intent commit expires ORM attributes. Pin the locked bank across that commit;
+    # never use a referral override or an unbound legacy recipient code.
+    return models.User(
+        id=seller.id, name=seller.name, bank_name=seller.bank_name,
+        account_number=seller.account_number, account_name=name,
+    )
+
+
 def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason: str = "auto") -> bool:
     """Pay held funds out to the seller (gross − commission) via the configured
     payout provider.
@@ -626,7 +778,7 @@ def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason:
         return False  # pending / disputed / refunded — not releasable
 
     # Collusion/anomaly-flagged orders never auto-pay — an admin must decide.
-    if escrow.held_for_review:
+    if escrow.held_for_review and not getattr(escrow, "transfer_reference", None):
         raise EscrowError(f"Escrow {escrow.id} held for review — not auto-releasable")
 
     if escrow.payout_kobo <= 0:
@@ -639,13 +791,8 @@ def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason:
     if not seller:
         raise EscrowError(f"Seller {escrow.seller_id} not found for escrow {escrow.id}")
 
-    # Payouts are frozen for a cooldown after a bank/payout change (anti-takeover).
-    frozen = seller.payout_frozen_until
-    if frozen is not None:
-        if frozen.tzinfo is None:
-            frozen = frozen.replace(tzinfo=dt.timezone.utc)
-        if frozen > dt.datetime.now(dt.timezone.utc):
-            raise EscrowError(f"Payouts frozen for seller {seller.id} until {frozen.isoformat()}")
+    if not getattr(escrow, "transfer_reference", None):
+        _check_payout_controls(seller)
 
     from app.services.payouts import (
         PayoutError,
@@ -689,6 +836,10 @@ def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason:
             return _finalize(escrow.transfer_reference)
         if prior != "failed":
             return False
+        if _retry_requires_review(escrow):
+            db.commit()
+            raise EscrowError(f"Escrow {escrow.id} held for review")
+        _check_payout_controls(seller)
 
     if not payout_window_cleared(escrow, dt.datetime.now(dt.timezone.utc)):
         return False
@@ -706,6 +857,8 @@ def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason:
 
     if not _provider_settlement_cleared(db, escrow):
         return False
+
+    destination = _payout_destination(db, seller, [escrow])
 
     # First-ever attempt keeps the clean deterministic reference; a retry (after a
     # confirmed-failed transfer OR a rail change) gets a fresh (unburned) reference.
@@ -727,7 +880,7 @@ def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason:
     try:
         result = provider.transfer(
             db,
-            seller=seller,
+            seller=destination,
             amount_kobo=int(escrow.payout_kobo),
             reference=reference,
             reason=payout_reason,
@@ -814,7 +967,10 @@ def release_seller_batch(
     now = dt.datetime.now(dt.timezone.utc)
 
     # Only genuinely releasable rows: still held, not flagged, something to pay.
-    eligible = [e for e in locked if e.status == "held" and not e.held_for_review and (e.payout_kobo or 0) > 0]
+    eligible = [
+        e for e in locked if e.status == "held" and (e.transfer_reference or not e.held_for_review)
+        and (e.payout_kobo or 0) > 0
+    ]
     if not eligible:
         return 0
 
@@ -824,13 +980,6 @@ def release_seller_batch(
     )
     if not seller:
         raise EscrowError(f"Seller {eligible[0].seller_id} not found for batch payout")
-
-    frozen = seller.payout_frozen_until
-    if frozen is not None:
-        if frozen.tzinfo is None:
-            frozen = frozen.replace(tzinfo=dt.timezone.utc)
-        if frozen > now:
-            raise EscrowError(f"Payouts frozen for seller {seller.id} until {frozen.isoformat()}")
 
     provider = get_payout_provider_named(provider_name)
 
@@ -875,11 +1024,19 @@ def release_seller_batch(
             _finalize(group, ref)
             released += len(group)
         elif prior == "failed":
-            fresh.extend(group)
+            fresh.extend(e for e in group if not _retry_requires_review(e))
 
     if not fresh:
         db.commit()
         return released
+
+    try:
+        _check_payout_controls(seller)
+    except EscrowError:
+        if released:
+            db.commit()
+            return released
+        raise
 
     # ── 2. Settlement gate — only pay orders whose collection has settled ──
     payable: list[models.StorefrontOrderEscrow] = []
@@ -901,6 +1058,7 @@ def release_seller_batch(
         return released
 
     # ── 3. One transfer for the summed payout, stamped on every order ─────
+    destination = _payout_destination(db, seller, payable)
     total_kobo = sum(int(e.payout_kobo) for e in payable)
     batch_ref = (
         f"ESCROWBATCH-{seller.id}-{min(e.id for e in payable)}-" f"{int(now.timestamp())}-{secrets.token_hex(3)}"
@@ -917,7 +1075,7 @@ def release_seller_batch(
     try:
         result = provider.transfer(
             db,
-            seller=seller,
+            seller=destination,
             amount_kobo=total_kobo,
             reference=batch_ref,
             reason=payout_reason,
@@ -1117,13 +1275,31 @@ def on_payout_details_changed(db: Session, user: models.User) -> None:
 
     A hijacked account's first move is to reroute payouts, so on any change we:
     invalidate the cached Paystack recipient (forces re-create from the new
-    details), freeze escrow payouts for a cooldown, and alert the owner. This
-    never blocks the (legitimate) update itself.
+    details), freeze escrow payouts for a cooldown, require review of money
+    already held, and alert the owner. Commit these with the bank mutation.
     """
     user.paystack_recipient_code = None
-    user.payout_frozen_until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(
+    from app.services.merchant_payment_policy import utc
+
+    until = dt.datetime.now(dt.timezone.utc) + dt.timedelta(
         hours=settings.ESCROW_PAYOUT_FREEZE_HOURS_ON_BANK_CHANGE
     )
+    if not user.payout_frozen_until or utc(user.payout_frozen_until) < until:
+        user.payout_frozen_until = until
+    escrow = models.StorefrontOrderEscrow
+    # Match payout lock order (escrows before seller); don't autoflush the bank first.
+    with db.no_autoflush:
+        rows = (
+            db.query(escrow).filter(escrow.seller_id == user.id, escrow.status.in_(("held", "disputed")))
+            .order_by(escrow.id).with_for_update().all()
+        )
+    for row in rows:
+        row.release_approved_at = None
+        if not row.held_for_review:
+            # Keep submitted transfers visible to the reconciliation worker.
+            # Confirmed failures must enter review before any retry.
+            row.review_reason = _BANK_CHANGED
+            row.held_for_review = not row.transfer_reference or row.transfer_not_submitted
     db.commit()
     logger.info(
         "Payout details changed for user %s — payouts frozen until %s",

@@ -49,7 +49,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
     currency = getattr(invoice, "currency", "NGN") or "NGN"
     flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
-    from app.services.merchant_payment_policy import merchant_cards_available
+    from app.services.merchant_payment_policy import merchant_cards_available, merchant_verified
 
     online_enabled = bool(
         (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
@@ -72,6 +72,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "paid_at": invoice.paid_at,
         "customer_name": customer_name,
         "business_name": getattr(issuer, "business_name", None),
+        "merchant_verified": merchant_verified(issuer),
         "business_logo_url": logo_url,
         # Online-only invoices never expose bank details so they cannot be paid
         # offline (which would bypass the platform commission).

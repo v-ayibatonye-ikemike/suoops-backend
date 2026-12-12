@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 from decimal import Decimal
+from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 
@@ -95,6 +96,7 @@ def _seller_with_held(db, n):
 
 
 def test_bulk_retry_releases_all_held(monkeypatch):
+    monkeypatch.setattr("app.services.escrow_service._resolve_basic_bank", AsyncMock(return_value="Held Seller"))
     client = TestClient(app)
     db = next(get_db())
     admin = _admin(db)
@@ -123,6 +125,7 @@ def test_bulk_retry_releases_all_held(monkeypatch):
 
 
 def test_bulk_retry_pending_counts_as_retried(monkeypatch):
+    monkeypatch.setattr("app.services.escrow_service._resolve_basic_bank", AsyncMock(return_value="Held Seller"))
     client = TestClient(app)
     db = next(get_db())
     admin = _admin(db)

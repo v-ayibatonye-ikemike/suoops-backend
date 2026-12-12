@@ -251,6 +251,7 @@ class InvoicePublicOut(BaseModel):
     # True when the issuer has an active Paystack subaccount (can be paid online).
     online_payments_enabled: bool = False
     international_cards_available: bool = False
+    merchant_verified: bool = False
     # True for storefront orders that must be paid online (bank transfer hidden).
     online_only: bool = False
     # Present only once the invoice is paid, so customers can download it.

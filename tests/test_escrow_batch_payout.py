@@ -11,6 +11,7 @@ import datetime as dt
 from decimal import Decimal
 
 from app.services import escrow_service as es
+from tests.test_escrow import offline_bank  # noqa: F401
 
 
 def _fake_provider(transfer_status="successful"):

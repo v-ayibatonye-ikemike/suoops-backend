@@ -21,6 +21,7 @@ from app.core.audit import log_audit_event
 from app.core.config import settings
 from app.core.encryption import decrypt_value
 from app.db.session import get_db
+from app.models.admin_models import AdminUser
 from app.models.models import MerchantVerification, User
 from app.services import merchant_verification as service
 from app.services.fastcac_service import verify_business_cac
@@ -37,6 +38,7 @@ class CACSetup(BaseModel):
 
 
 class IdentitySetup(BaseModel):
+    identity_only: bool = False
     first_name: str = Field(min_length=1, max_length=100)
     last_name: str = Field(min_length=1, max_length=100)
     reference: UUID
@@ -48,6 +50,7 @@ class ReviewSetup(BaseModel):
     approve: bool
     business_active_confirmed: bool = False
     business_authority_confirmed: bool = False
+    ownership_structure_confirmed: bool = False
     bank_ownership_confirmed: bool = False
     evidence_reference: str = Field(min_length=10, max_length=200)
 
@@ -70,7 +73,7 @@ class NinjaEvent(BaseModel):
 
 
 @router.get("/merchant-verification")
-def status(user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db)):
+def status(user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db)) -> dict:
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(404, "User not found.")
@@ -81,7 +84,7 @@ def status(user_id: int = Depends(get_current_user_id), db: Session = Depends(ge
 @limiter.limit("3/minute")
 def verify_cac(
     request: Request, data: CACSetup, user_id: AdminUserDep, db: Session = Depends(get_db),
-):
+) -> dict:
     TaxProfileService(db).get_or_create_profile(user_id)
     result = verify_business_cac(
         db, user_id, data.rc_number, consent=data.consent, expected_fee_kobo=data.expected_fee_kobo,
@@ -93,12 +96,14 @@ def verify_cac(
 @limiter.limit("3/minute")
 async def start(
     request: Request, data: IdentitySetup, user_id: AdminUserDep, db: Session = Depends(get_db),
-):
+) -> dict:
     if not configured():
         raise VerificationError("Identity checks are awaiting provider activation. No charge was made.", 503)
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(404, "User not found.")
+    if data.identity_only == bool(user.tax_profile and user.tax_profile.cac_verified):
+        raise VerificationError("Registration status changed. Refresh and confirm the verification type.", 409)
     fingerprint = await service.verify_payout_bank(db, user, f"{data.first_name} {data.last_name}")
     from starlette.concurrency import run_in_threadpool
 
@@ -114,24 +119,28 @@ async def start(
 
 @router.post("/merchant-verification/refresh")
 @limiter.limit("6/minute")
-def refresh(request: Request, user_id: AdminUserDep, db: Session = Depends(get_db)):
+def refresh(request: Request, user_id: AdminUserDep, db: Session = Depends(get_db)) -> dict:
     service.refresh_verification(db, user_id)
     user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(404, "User not found.")
     db.expire(user, ["merchant_verifications"])
     return service.verification_status(db, user)
 
 
 @router.post("/merchant-verification/cancel")
 @limiter.limit("3/minute")
-def cancel(request: Request, user_id: AdminUserDep, db: Session = Depends(get_db)):
+def cancel(request: Request, user_id: AdminUserDep, db: Session = Depends(get_db)) -> dict:
     service.cancel_verification(db, user_id)
     user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(404, "User not found.")
     db.expire(user, ["merchant_verifications"])
     return service.verification_status(db, user)
 
 
 @router.post("/webhooks/ninja")
-async def ninja_webhook(request: Request, db: Session = Depends(get_db)):
+async def ninja_webhook(request: Request, db: Session = Depends(get_db)) -> dict:
     raw = await request.body()
     if len(raw) > 65536:
         raise HTTPException(413, "Webhook payload is too large.")
@@ -149,7 +158,7 @@ async def ninja_webhook(request: Request, db: Session = Depends(get_db)):
     if event.data.sandbox:
         raise HTTPException(400, "Sandbox identity events cannot verify live merchants.")
     attempt = db.query(MerchantVerification).filter_by(provider_id=event.data.verification_id).one_or_none()
-    if not attempt or attempt.flow_id != event.data.flow_id:
+    if not attempt or not attempt.provider_id or attempt.flow_id != event.data.flow_id:
         raise HTTPException(404, "Identity verification was not found.")
     from starlette.concurrency import run_in_threadpool
 
@@ -164,8 +173,8 @@ async def ninja_webhook(request: Request, db: Session = Depends(get_db)):
 def review_queue(
     status: Literal["pending", "approved", "rejected"] = "pending",
     skip: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
-    db: Session = Depends(get_db), admin=Depends(get_current_admin),
-):
+    db: Session = Depends(get_db), admin: AdminUser = Depends(get_current_admin),
+) -> dict:
     if not admin.is_super_admin:
         raise HTTPException(403, "Super-admin permission is required for merchant verification.")
     current_ids = db.query(func.max(MerchantVerification.id)).group_by(MerchantVerification.user_id)
@@ -197,22 +206,26 @@ def review_queue(
 
 @router.patch("/admin/merchant-verifications/{attempt_id}")
 async def review(
-    attempt_id: int, data: ReviewSetup, db: Session = Depends(get_db), admin=Depends(get_current_admin),
-):
+    attempt_id: int, data: ReviewSetup, db: Session = Depends(get_db), admin: AdminUser = Depends(get_current_admin),
+) -> dict:
     if not admin.is_super_admin:
         raise HTTPException(403, "Super-admin permission is required for merchant verification.")
     attempt = db.get(MerchantVerification, attempt_id)
     if not attempt:
         raise HTTPException(404, "Merchant verification was not found.")
     if data.approve:
-        if not (
-            data.business_active_confirmed and data.business_authority_confirmed and data.bank_ownership_confirmed
+        if not data.bank_ownership_confirmed:
+            raise HTTPException(400, "Confirm payout account ownership before approval.")
+        if attempt.business_rc and not (
+            data.business_active_confirmed and data.business_authority_confirmed and data.ownership_structure_confirmed
         ):
-            raise HTTPException(400, "Confirm current CAC status, authority and payout ownership before approval.")
+            raise HTTPException(400, "Confirm active CAC, authority, directors and beneficial owners before approval.")
         from starlette.concurrency import run_in_threadpool
 
         await run_in_threadpool(service.refresh_verification, db, attempt.user_id)
         user = db.get(User, attempt.user_id)
+        if user is None:
+            raise HTTPException(404, "User not found.")
         names = json.loads(decrypt_value(attempt.encrypted_name) or "[]")
         await service.verify_payout_bank(db, user, " ".join(names))
     result = service.review_verification(
@@ -224,8 +237,8 @@ async def review(
 @router.post("/admin/merchant-verifications/{attempt_id}/release-reservation")
 def release_reservation(
     attempt_id: int, data: ReservationRelease,
-    db: Session = Depends(get_db), admin=Depends(get_current_admin),
-):
+    db: Session = Depends(get_db), admin: AdminUser = Depends(get_current_admin),
+) -> dict:
     if not admin.is_super_admin:
         raise HTTPException(403, "Super-admin permission is required for verification refunds.")
     result = service.release_unconfirmed_reservation(

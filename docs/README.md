@@ -97,7 +97,7 @@ there is no new monthly verification subscription.
   makes it billable, including no-match. Unused cancelled/expired links release
   the reservation only after authoritative provider confirmation.
 - Before reserving identity fees, match the current account name to the legal
-  first and last names and the business profile to the CAC name (ignore case
+  first and last names and, for businesses, the profile to the CAC name (ignore case
   and extra spaces only). The approval fingerprint now includes the personal
   name; older approvals require re-verification. Only current approval earns
   the storefront badge. Tax ID is optional; local transfers remain available.
@@ -110,9 +110,28 @@ there is no new monthly verification subscription.
 - A provisional registry `outcome=verified` is **not** completed identity.
   Require a completed live session, completion timestamp, matching names and
   actual passing face/liveness scores. Then a platform super-admin must review
-  current active CAC registration, the person's authority and payout ownership,
+  payout ownership and, for businesses, current active CAC registration, the
+  person's authority and current director/beneficial owner or proprietor records,
   with an auditable supporting-ticket reference. The support console's Merchant
   Verification page has no override for missing biometric proof.
+- Without a verified CAC record, explicitly request `identity_only: true` for
+  personal verification against the individual's own payout account. An empty
+  `business_rc` denotes this scope. Personal approval never confers business
+  status. Adding CAC changes the fingerprint and requires fresh verification.
+  Starting with CAC avoids a second paid identity submission.
+- Hosted limits (per order / outstanding): Basic NGN 200,000 / 500,000;
+  Identity NGN 400,000 / 1,000,000. Business approval alone does not confer
+  trust exemptions. The dashboard uses server limits. These caps do not
+  restrict invoice creation or transfers made directly to a merchant.
+- Current Business approval is required for directory placement, shopping
+  recommendations and verification badges on public invoices and stores.
+  A direct storefront link remains usable without approval. Buyers can
+  report a merchant via the support email link.
+- First Basic payouts and payouts after a bank change require beneficiary
+  confirmation. Recheck Identity and Business beneficiaries on new transfers.
+  A bank change freezes payouts and holds existing funds for review; do not
+  redirect previously held funds to the new beneficiary automatically.
+  If bank resolution is unavailable, defer rather than resubmit a transfer.
 - Stored names and pending link tokens are encrypted; production rejects
   plaintext fallback. New card collections require current, unexpired approval
   matching business/CAC/bank details and an unflagged account. Approval does not

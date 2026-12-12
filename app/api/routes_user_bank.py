@@ -184,15 +184,15 @@ async def update_bank_details(
         user.payout_bank_name = user.bank_name
         user.payout_account_number = user.account_number
         user.payout_account_name = user.account_name or user.business_name or user.name
-    db.commit()
-    db.refresh(user)
-
     # Bank details drive escrow payouts — setting or changing the account is a
     # takeover risk, so invalidate the recipient, freeze payouts + alert the owner.
     if bank_is_written:
         from app.services.escrow_service import on_payout_details_changed
 
         on_payout_details_changed(db, user)
+    else:
+        db.commit()
+    db.refresh(user)
     is_configured = bool(user.bank_name and user.account_number and user.account_name)
     return schemas.BankDetailsOut(
         business_name=user.business_name,
@@ -225,6 +225,7 @@ def delete_bank_details(
     user = db.query(models.User).filter(models.User.id == current_user_id).one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    had_bank = bool(user.bank_name or user.account_number)
     user.business_name = None
     user.bank_name = None
     user.account_number = None
@@ -234,5 +235,10 @@ def delete_bank_details(
     user.payout_bank_name = None
     user.payout_account_number = None
     user.payout_account_name = None
-    db.commit()
+    if had_bank:
+        from app.services.escrow_service import on_payout_details_changed
+
+        on_payout_details_changed(db, user)
+    else:
+        db.commit()
     return schemas.MessageOut(detail="Bank details cleared successfully")
