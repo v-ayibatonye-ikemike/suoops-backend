@@ -1,6 +1,6 @@
 import datetime as dt
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,6 +13,7 @@ from app.models import models
 from app.services import escrow_service as escrow
 from app.services.collections import CollectionError
 from app.services.payouts.base import PayoutResult
+from tests.test_escrow import offline_bank  # noqa: F401
 
 UTC = dt.timezone.utc
 
@@ -21,6 +22,7 @@ UTC = dt.timezone.utc
 def order(db_session):
     seller = models.User(
         name="Escrow seller", phone="+2348109990001", storefront_slug="escrow-safety",
+        bank_name="GTBank", account_number="0123456789", account_name="Escrow seller",
         storefront_enabled=True, store_status="active",
     )
     buyer = models.Customer(name="Escrow buyer", phone="+2348109990002")
@@ -58,6 +60,117 @@ def provider(monkeypatch):
     monkeypatch.setattr(payouts, "get_payout_provider", lambda: provider)
     monkeypatch.setattr(payouts, "get_payout_provider_named", lambda name: provider)
     return provider
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_bank_change_holds_existing_funds_until_review(db_session, order, provider, batch, monkeypatch):
+    seller = db_session.get(models.User, order.seller_id)
+    seller.account_number = "1111111111"
+    seller.paystack_recipient_code = "old"
+    order.release_approved_at = dt.datetime.now(UTC)
+    monkeypatch.setattr("app.bot.whatsapp_client.WhatsAppClient.send_text", Mock())
+    escrow.on_payout_details_changed(db_session, seller)
+    assert seller.payout_frozen_until and not seller.paystack_recipient_code
+    assert order.held_for_review and not order.release_approved_at
+    seller.payout_frozen_until = dt.datetime.now(UTC) - dt.timedelta(hours=1)
+    db_session.commit()
+    if batch:
+        assert not escrow.release_seller_batch(db_session, [order], provider_name="paystack")
+    else:
+        with pytest.raises(escrow.EscrowError, match="review"):
+            escrow.release_escrow(db_session, order)
+    provider.transfer.assert_not_called()
+
+
+@pytest.fixture(params=[False, True], ids=["single", "batch"])
+def release(request, db_session, order, provider):
+    def send():
+        if request.param:
+            return escrow.release_seller_batch(db_session, [order], provider_name="paystack")
+        return escrow.release_escrow(db_session, order)
+
+    return send
+
+
+def test_first_basic_payout_requires_matching_or_reviewed_bank(db_session, order, provider, release, monkeypatch):
+    seller = db_session.get(models.User, order.seller_id)
+    seller.account_name = "Different beneficiary"
+    seller.payout_account_number = "9999999999"
+    seller.paystack_recipient_code = "stale"
+    db_session.commit()
+    resolve = AsyncMock(return_value=seller.account_name)
+    monkeypatch.setattr(escrow, "_resolve_basic_bank", resolve)
+    with pytest.raises(escrow.EscrowError, match="review"):
+        release()
+    assert order.held_for_review and not order.transfer_reference
+    provider.transfer.assert_not_called()
+    order.held_for_review = False
+    order.release_approved_at = dt.datetime.now(UTC)
+    db_session.commit()
+    release()
+    destination = provider.transfer.call_args.kwargs["seller"]
+    assert destination.account_number == "0123456789"
+    assert not destination.payout_account_number and not destination.paystack_recipient_code
+    assert resolve.await_count == 2
+
+
+@pytest.mark.parametrize("tier", ["identity", "business"])
+def test_verified_payout_rechecks_ownership(db_session, order, provider, release, monkeypatch, tier):
+    from app.services.paystack_subaccount_service import PaystackSubaccountService
+
+    monkeypatch.setattr("app.services.merchant_payment_policy.merchant_tier", lambda user: tier)
+    monkeypatch.setattr("app.core.config.settings.PAYSTACK_SECRET", "offline")
+    monkeypatch.setattr(PaystackSubaccountService, "resolve_bank_code", AsyncMock(return_value="058"))
+    resolve = AsyncMock(return_value="Different beneficiary")
+    monkeypatch.setattr(PaystackSubaccountService, "resolve_account", resolve)
+    with pytest.raises(escrow.EscrowError, match="review"):
+        release()
+    resolve.assert_awaited_once_with("0123456789", "058")
+    assert order.held_for_review and not order.transfer_reference
+    provider.transfer.assert_not_called()
+
+
+@pytest.mark.parametrize("control", ["freeze", "flag"])
+def test_controls_block_new_sends_but_not_reconciliation(db_session, order, provider, release, control):
+    seller = db_session.get(models.User, order.seller_id)
+    if control == "freeze":
+        seller.payout_frozen_until = dt.datetime.now(UTC) + dt.timedelta(days=1)
+    else:
+        seller.flagged_for_review = True
+    db_session.commit()
+    with pytest.raises(escrow.EscrowError):
+        release()
+    order.transfer_reference = "already-sent"
+    order.transfer_provider = "paystack"
+    db_session.commit()
+    provider.transfer_status.return_value = "successful"
+    assert release()
+    assert order.status == "released"
+    provider.transfer.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["successful", "failed"])
+def test_bank_change_during_transfer_preserves_poll_but_blocks_retry(
+    db_session, order, provider, release, monkeypatch, status,
+):
+    seller = db_session.get(models.User, order.seller_id)
+    order.transfer_reference = "already-sent"
+    order.transfer_provider = "paystack"
+    db_session.commit()
+    monkeypatch.setattr("app.bot.whatsapp_client.WhatsAppClient.send_text", Mock())
+    seller.account_number = "1111111111"
+    escrow.on_payout_details_changed(db_session, seller)
+    assert not order.held_for_review
+    seller.payout_frozen_until = dt.datetime.now(UTC) - dt.timedelta(hours=1)
+    db_session.commit()
+    provider.transfer_status.return_value = status
+    try:
+        release()
+    except escrow.EscrowError:
+        assert status == "failed"
+    assert order.held_for_review == (status == "failed")
+    assert order.status == ("released" if status == "successful" else "held")
+    provider.transfer.assert_not_called()
 
 
 def test_refund_cannot_overlap_unknown_payout(db_session, order, provider, monkeypatch):

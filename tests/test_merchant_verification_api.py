@@ -6,11 +6,11 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from app.api.routes_admin_auth import get_current_admin
-from app.api.routes_merchant_verification import router
+from app.api.routes_merchant_verification import ReviewSetup, review, router
 from app.core.config import settings
 from app.core.csrf import CSRFMiddleware
 from app.core.security import create_access_token
@@ -46,10 +46,24 @@ def test_status_is_authenticated_and_does_not_infer_approval_from_cac(client, db
     result = client.get("/merchant-verification", headers=auth)
     assert result.status_code == 200
     assert result.json()["business_verified"]
+    assert result.json()["tier"] == "basic"
+    assert result.json()["order_limit_naira"] == 200000
+    assert result.json()["held_limit_naira"] == 500000
     assert not result.json()["eligible"]
     assert result.json()["identity_fee_kobo"] == 30000
     assert result.json()["reserved_kobo"] == 0
     assert result.json()["verification_url"] is None
+
+
+@pytest.mark.asyncio
+async def test_requires_ownership_structure_evidence_for_company(db_session, merchant):
+    attempt = begin(db_session, merchant)
+    proof = ReviewSetup(
+        approve=True, business_active_confirmed=True, business_authority_confirmed=True,
+        bank_ownership_confirmed=True, evidence_reference="SUPPORT-TICKET-1234",
+    )
+    with pytest.raises(HTTPException, match="beneficial owners"):
+        await review(attempt.id, proof, db_session, merchant.admin)
 
 
 @pytest.mark.parametrize("signature", [None, "hmac-sha256=wrong"])

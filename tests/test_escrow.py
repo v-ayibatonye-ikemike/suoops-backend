@@ -2,7 +2,17 @@
 
 import datetime as dt
 
+import pytest
+
 from app.services import escrow_service as es
+
+
+@pytest.fixture(autouse=True)
+def offline_bank(monkeypatch):
+    async def resolve(db, seller):
+        return seller.account_name or seller.name
+
+    monkeypatch.setattr(es, "_resolve_basic_bank", resolve)
 
 
 def test_hold_window_same_vs_cross_state():

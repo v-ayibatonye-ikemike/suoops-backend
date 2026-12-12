@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.api.routes_storefront import count_live_storefronts
 from app.core.config import settings
 from app.models import models
+from app.models.admin_models import AdminUser
 from app.models.inventory_models import Product, ProductCategory
+from app.models.tax_models import TaxProfile
 from app.services.ai.buyer import BuyerAIRanking, BuyerShoppingAssistantService
+from app.services.merchant_payment_policy import payout_fingerprint
 
 
 @pytest.fixture
@@ -164,6 +169,67 @@ async def test_buyer_ai_can_only_select_verified_candidates(db_session, buyer_st
     assert "daily AI ranking limit" in limited["notice"]
 
 
+@pytest.fixture
+def approved_store(db_session, buyer_store):
+    owner, _ = buyer_store
+    now = datetime.now(timezone.utc)
+    owner.bank_name = "Test Bank"
+    owner.account_name = owner.business_name
+    owner.account_number = "0123456789"
+    owner.online_payments_opt_in = True
+    owner.storefront_state = "Lagos"
+    owner.logo_url = "https://example.com/logo.png"
+    owner.tax_profile = TaxProfile(
+        rc_number="RC1234567", cac_verified=True, cac_registered_name=owner.business_name, cac_verified_at=now,
+    )
+    reviewer = AdminUser(name="Reviewer", email="reviewer@example.test", hashed_password="fixture")
+    db_session.add(reviewer)
+    db_session.flush()
+    approval = models.MerchantVerification(
+        user=owner, reference="buyer-test", status="approved", flow_id="fixture", encrypted_name="fixture",
+        business_rc=owner.tax_profile.rc_number, business_name=owner.business_name,
+        identity_verified_at=now, reviewed_by=reviewer.id, review_reference="review",
+        expires_at=now + timedelta(days=1), payout_fingerprint=payout_fingerprint(owner),
+    )
+    db_session.add(approval)
+    db_session.commit()
+    return approval
+
+
+def test_directory_and_assistant_recheck_approval(client, db_session, buyer_store, approved_store):
+    owner, _ = buyer_store
+    other = models.User(
+        name="Another Shop", email="another@example.test", phone="+2348160000601",
+        storefront_enabled=True, storefront_slug="aaa-shop", store_status="active",
+        storefront_description="Soap shop", storefront_state="Lagos", logo_url=owner.logo_url,
+        bank_name=owner.bank_name, account_number="0123456788", account_name="Another Shop",
+        online_payments_opt_in=True,
+    )
+    db_session.add(other)
+    db_session.flush()
+    db_session.add(Product(
+        user_id=other.id, name="Soap", sku="OTHER", description="Hand soap",
+        image_url="https://example.com/soap.png", selling_price=Decimal("4000"), quantity_in_stock=2,
+    ))
+    db_session.commit()
+    for url in ("/public/stores?page_size=1", "/public/stores?page_size=1&q=soap"):
+        result = client.get(url)
+        assert result.headers["cache-control"] == "no-store"
+        assert result.json()["total"] == count_live_storefronts(db_session) == 1
+        assert [s["slug"] for s in result.json()["stores"]] == ["helpful-store"]
+
+    approved_store.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db_session.commit()
+    assert client.get("/public/stores?page_size=1&q=soap").json()["total"] == count_live_storefronts(db_session) == 0
+    direct = client.get("/public/store/helpful-store")
+    assert direct.headers["cache-control"] == "no-store"
+    assert direct.json()["merchant_verified"] is False
+    assert direct.json()["online_payments_enabled"] is True
+    assert direct.json()["products"]
+    assert client.post("/public/store/helpful-store/shopping-assistant", json={"query": "soap"}).status_code == 403
+
+
+@pytest.mark.usefixtures("approved_store")
 def test_public_buyer_assistant_is_store_scoped_and_uses_current_prices(
     client, db_session, buyer_store, monkeypatch
 ):

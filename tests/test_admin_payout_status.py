@@ -31,7 +31,7 @@ def _admin(db):
 
 
 def _order(db, *, status="held", transfer_reference=None, charge_reference=None, gross_kobo=300000):
-    seller = models.User(name="Payout Seller", phone="+2349555000111")
+    seller = models.User(name="Payout Seller", phone="+2349555000111", bank_name="GTBank", account_number="0123456789")
     db.add(seller)
     db.commit()
     db.refresh(seller)
@@ -159,7 +159,11 @@ def test_retry_payout_resends_on_correct_rail_and_finalizes(monkeypatch):
     esc.transfer_provider = "paystack"
     db.commit()
 
+    from unittest.mock import AsyncMock
+
     import app.services.escrow_service as escrow_mod
+
+    monkeypatch.setattr(escrow_mod, "_resolve_basic_bank", AsyncMock(return_value="Payout Seller"))
     import app.services.payouts as payouts
     from app.services.payouts.base import PayoutResult
 

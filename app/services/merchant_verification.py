@@ -18,7 +18,7 @@ from app.models.models import MerchantVerification, User
 from app.services.fastcac_service import verification_options
 from app.services.merchant_payment_policy import (
     business_matches,
-    merchant_verified,
+    merchant_tier,
     payout_fingerprint,
     profile_name,
     utc,
@@ -50,9 +50,16 @@ def latest_attempt(db: Session, user_id: int) -> MerchantVerification | None:
 
 
 def verification_status(db: Session, user: User) -> dict:
+    from app.services.escrow_service import collection_limits
+
     attempt = latest_attempt(db, user.id)
     profile = user.tax_profile
+    tier = merchant_tier(user)
+    order_limit, held_limit = collection_limits(db, user)
     return {
+        "tier": tier,
+        "order_limit_naira": order_limit,
+        "held_limit_naira": held_limit,
         "available": configured(),
         "cac_available": verification_options()["cac"]["available"],
         "business_verified": bool(profile and profile.cac_verified),
@@ -64,7 +71,7 @@ def verification_status(db: Session, user: User) -> dict:
         "identity_fee_kobo": settings.NINJA_IDENTITY_FEE_KOBO,
         "status": attempt.status if attempt else "not_started",
         "reference": attempt.reference if attempt else None,
-        "eligible": merchant_verified(user),
+        "eligible": tier == "business",
         "crypto_available": False,
         "reserved_kobo": attempt.fee_reserved_kobo if attempt else 0,
         "charged_kobo": attempt.fee_charged_kobo if attempt else 0,
@@ -85,7 +92,7 @@ def verification_status(db: Session, user: User) -> dict:
 
 
 def _require_profile_match(user: User, legal_name: str) -> None:
-    if not business_matches(user):
+    if user.tax_profile and user.tax_profile.cac_verified and not business_matches(user):
         raise VerificationError("Your profile business name must match the registered CAC name.", 409)
     if not profile_name(user.name) or profile_name(user.name) != profile_name(legal_name):
         raise VerificationError("Your legal first and last names must match your registration profile.", 409)
@@ -121,16 +128,13 @@ def start_verification(
     if previous and previous.reference == reference:
         db.rollback()
         return previous
-    if previous and merchant_verified(user):
+    if previous and merchant_tier(user) != "basic":
         db.rollback()
         return previous
     if previous and (previous.status not in _TERMINAL or previous.fee_reserved_kobo):
         db.rollback()
         raise VerificationError("Refresh or finish your existing verification before starting another.", 409)
     profile = user.tax_profile
-    if not profile or not profile.cac_verified or not profile.rc_number or not profile.cac_registered_name:
-        db.rollback()
-        raise VerificationError("Verify the business CAC registration first.", 409)
     _require_profile_match(user, " ".join(names))
     if not (user.bank_name and user.account_number and user.account_name):
         db.rollback()
@@ -146,8 +150,9 @@ def start_verification(
         user_id=user_id, reference=reference, status="initializing",
         flow_id=settings.NINJA_FLOW_ID,
         encrypted_name=_private(json.dumps(names)),
-        business_rc=profile.rc_number,
-        business_name=profile.cac_registered_name,
+        # An empty registration marks a personal check, never a business approval.
+        business_rc=profile.rc_number if profile and profile.cac_verified else "",
+        business_name=profile.cac_registered_name if profile and profile.cac_verified else "",
         payout_fingerprint=payout_fingerprint(user),
         fee_reserved_kobo=fee,
         fee_charged_kobo=0,
@@ -233,7 +238,7 @@ def apply_snapshot(
             for name in ("first_name", "last_name")
         )
     )
-    if complete:
+    if complete and snapshot.completed_at:
         attempt.identity_verified_at = snapshot.completed_at
         attempt.expires_at = utc(snapshot.completed_at) + timedelta(days=365)
         if attempt.status != "approved" and not (attempt.status == "rejected" and attempt.reviewed_by is not None):
@@ -306,8 +311,6 @@ async def verify_payout_bank(db: Session, user: User, legal_name: str) -> str:
     from app.services.paystack_subaccount_service import PaystackSubaccountService, SubaccountError
 
     profile = user.tax_profile
-    if not profile or not profile.cac_verified or not profile.cac_registered_name or not profile.rc_number:
-        raise VerificationError("Verify the business CAC registration first.", 409)
     _require_profile_match(user, legal_name)
     if not (user.bank_name and user.account_number and user.account_name):
         raise VerificationError("Save your payout account first.", 409)
@@ -326,15 +329,17 @@ async def verify_payout_bank(db: Session, user: User, legal_name: str) -> str:
         return [aliases.get(word, word) for word in re.findall(r"[A-Z0-9]+", value.upper())]
 
     account = normalized(resolved)
-    business = normalized(profile.cac_registered_name)
-    person = normalized(legal_name)
-    is_sole_trader = profile.rc_number.upper().startswith("BN")
+    registered = profile.cac_registered_name if profile and profile.cac_verified else None
+    business: list[str] = normalized(registered) if isinstance(registered, str) else []
+    person = re.findall(r"\w+", legal_name.casefold())
+    personal_account = not registered or bool(profile and (profile.rc_number or "").upper().startswith("BN"))
+    person_matches = bool(person and sorted(person) == sorted(re.findall(r"\w+", resolved.casefold())))
     if (
         not account or account != normalized(user.account_name)
-        or (account != business and not (is_sole_trader and sorted(account) == sorted(person)))
+        or (account != business and not (personal_account and person_matches))
     ):
         raise VerificationError(
-            "The payout account must belong to the registered business or its verified sole proprietor.", 409,
+            "The payout account must belong to the registered business or eligible individual.", 409,
         )
     return fingerprint
 
@@ -350,14 +355,17 @@ def review_verification(
         raise VerificationError("Merchant verification was not found.", 404)
     user = db.query(User).filter_by(id=attempt.user_id).populate_existing().with_for_update().one()
     attempt = db.query(MerchantVerification).filter_by(id=attempt_id).populate_existing().with_for_update().one()
-    if latest_attempt(db, user.id).id != attempt.id:
+    latest = latest_attempt(db, user.id)
+    if not latest or latest.id != attempt.id:
         db.rollback()
         raise VerificationError("This is not the merchant's current verification.", 409)
     if approve and (
         attempt.status != "review" or not attempt.identity_verified_at
         or not attempt.expires_at or utc(attempt.expires_at) <= datetime.now(timezone.utc)
         or attempt.fee_reserved_kobo or attempt.payout_fingerprint != payout_fingerprint(user)
-        or not business_matches(user) or user.flagged_for_review
+        or (attempt.business_rc and not business_matches(user))
+        or (not attempt.business_rc and user.tax_profile and user.tax_profile.cac_verified)
+        or user.flagged_for_review
     ):
         db.rollback()
         raise VerificationError(

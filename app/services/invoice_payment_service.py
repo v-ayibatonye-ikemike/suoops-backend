@@ -36,16 +36,24 @@ class PaymentInitError(Exception):
         self.status_code = status_code
 
 
-def _prepare_invoice_collection(db: Session, invoice, issuer):
+def _prepare_invoice_collection(db: Session, invoice, issuer, *, split: bool = False):
     from app.models import models
-    from app.services.escrow_service import create_order_escrow
+    from app.services.escrow_service import (
+        collection_limit_error,
+        create_order_escrow,
+        lock_collection_seller,
+        seller_velocity_hold_reason,
+    )
 
     locked = db.query(models.Invoice).filter_by(id=invoice.id).populate_existing().with_for_update().one()
-    issuer = db.query(models.User).filter_by(id=issuer.id).populate_existing().with_for_update().one()
+    issuer = lock_collection_seller(db, issuer.id)
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
 
-    if not issuer.online_payments_active or split_settlement_frozen(issuer) or not (
-        issuer.bank_name and issuer.account_number and issuer.account_name
+    if (
+        locked.issuer_id != issuer.id
+        or not issuer.online_payments_active
+        or (not split and split_settlement_frozen(issuer))
+        or not (issuer.bank_name and issuer.account_number and issuer.account_name)
     ):
         db.rollback()
         raise PaymentInitError("Online payments are disabled or temporarily paused for this business.", 409)
@@ -55,7 +63,30 @@ def _prepare_invoice_collection(db: Session, invoice, issuer):
     if locked.amount is None or locked.amount <= 0:
         db.rollback()
         raise PaymentInitError("Invoice has no payable amount", 400)
-    escrow = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=locked.id).first()
+    escrow = (
+        db.query(models.StorefrontOrderEscrow)
+        .filter_by(invoice_id=locked.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if escrow is not None and (escrow.status != "pending" or escrow.seller_id != issuer.id):
+        db.rollback()
+        raise PaymentInitError("This checkout is no longer payable. Check its payment status.", 409)
+    gross = int(locked.amount * 100)
+    if (locked.currency or "NGN").upper() != "NGN" or (escrow is not None and gross != escrow.gross_kobo):
+        db.rollback()
+        raise PaymentInitError("The invoice changed after checkout was prepared. Please contact the business.", 409)
+    if error := collection_limit_error(db, issuer, gross, locked.id):
+        db.rollback()
+        raise PaymentInitError(error, 409)
+    reason = seller_velocity_hold_reason(db, issuer, locked.amount)
+    if split and escrow is None and not (locked.channel == "storefront" and settings.ESCROW_ENABLED):
+        if reason or not (issuer.paystack_subaccount_active and issuer.paystack_subaccount_code):
+            db.rollback()
+            raise PaymentInitError("Online settlement is temporarily unavailable for this business.", 409)
+        # Keep the seller lock until the caller commits the pending split.
+        return None
     if escrow is None:
         if locked.channel == "storefront":
             db.rollback()
@@ -63,13 +94,12 @@ def _prepare_invoice_collection(db: Session, invoice, issuer):
         escrow = create_order_escrow(
             db, invoice=locked, seller=issuer, gross_naira=locked.amount,
             customer_lat=None, customer_lng=None, no_delivery=True, checkout_fee_kobo=0,
+            review_reason=reason, commit=False,
         )
-    elif escrow.status != "pending":
-        db.rollback()
-        raise PaymentInitError("This checkout is no longer payable. Check its payment status.", 409)
-    if (locked.currency or "NGN").upper() != "NGN" or int(locked.amount * 100) != int(escrow.gross_kobo):
-        db.rollback()
-        raise PaymentInitError("The invoice changed after checkout was prepared. Please contact the business.", 409)
+    if reason:
+        issuer.flagged_for_review = True
+        escrow.held_for_review = True
+        escrow.review_reason = escrow.review_reason or reason
     db.commit()
     return escrow
 
@@ -124,7 +154,6 @@ async def start_invoice_payment(
     )
 
     flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
-    cards_allowed = merchant_cards_available(issuer)
     if not (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET):
         raise PaymentInitError("Online payments are not configured", 503)
 
@@ -135,14 +164,19 @@ async def start_invoice_payment(
             raise PaymentInitError("Online merchant payouts are not configured.", 503)
         if split_settlement_frozen(issuer):
             raise PaymentInitError("Online payments are paused during the settlement-account security cooldown.", 409)
-        if not hold:
-            escrow = await run_in_threadpool(_prepare_invoice_collection, db, invoice, issuer)
-            charge_kobo = int(escrow.gross_kobo) + int(escrow.fee_kobo) + int(escrow.delivery_fee_kobo or 0)
-        hold = True
     elif not flutterwave and not hold and not (
         issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
     ):
         raise PaymentInitError("This business needs to enable its settlement account.", 409)
+
+    escrow = await run_in_threadpool(_prepare_invoice_collection, db, invoice, issuer, split=not (flutterwave or hold))
+    hold = escrow is not None
+    amount = invoice.amount
+    if escrow is not None:
+        charge_kobo = int(escrow.gross_kobo) + int(escrow.fee_kobo) + int(escrow.delivery_fee_kobo or 0)
+    elif invoice.channel != "storefront" or not charge_amount_kobo:
+        charge_kobo = int(amount * 100)
+    cards_allowed = merchant_cards_available(issuer)
 
     # Platform commission via the gateway's flat transaction_charge:
     #  - Storefront orders never touch the wallet, so checkout collects the fee.

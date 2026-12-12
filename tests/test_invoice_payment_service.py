@@ -47,6 +47,27 @@ def _seed(db):
     return issuer, inv
 
 
+@pytest.mark.parametrize("tier,order,held", [("basic", 200000, 500000), ("identity", 400000, 1000000)])
+def test_collection_limit_boundaries(db_session, tier, order, held):
+    from app.services.escrow_service import collection_limit_error, create_order_escrow
+
+    user, invoice = _seed(db_session)
+    with patch("app.services.merchant_payment_policy.merchant_tier", return_value=tier):
+        assert collection_limit_error(db_session, user, order * 100) is None
+        assert collection_limit_error(db_session, user, order * 100 + 1)
+        create_order_escrow(
+            db_session, invoice=invoice, seller=user, gross_naira=Decimal(held - order),
+            customer_lat=None, customer_lng=None, no_delivery=True, checkout_fee_kobo=0,
+        )
+        db_session.commit()
+        assert collection_limit_error(db_session, user, order * 100) is None
+        escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
+        escrow.gross_kobo += 1
+        db_session.commit()
+        assert collection_limit_error(db_session, user, order * 100)
+        assert collection_limit_error(db_session, user, order * 100, invoice.id) is None
+
+
 @pytest.mark.asyncio
 async def test_start_invoice_payment_populates_plan_columns(db_session):
     """The PaymentTransaction must set the legacy NOT NULL plan_before/plan_after

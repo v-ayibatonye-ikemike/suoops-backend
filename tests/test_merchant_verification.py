@@ -9,7 +9,12 @@ from app.core.config import settings
 from app.models.admin_models import AdminUser
 from app.models.models import MerchantVerification, User
 from app.models.tax_models import TaxProfile
-from app.services.merchant_payment_policy import merchant_cards_available, merchant_verified, payout_fingerprint
+from app.services.merchant_payment_policy import (
+    merchant_cards_available,
+    merchant_tier,
+    merchant_verified,
+    payout_fingerprint,
+)
 from app.services.merchant_verification import (
     apply_snapshot,
     cancel_verification,
@@ -98,6 +103,33 @@ def approve(db, merchant, attempt):
     return review_verification(
         db, attempt.id, admin_id=merchant.admin.id, approve=True, evidence_reference="SUPPORT-TICKET-1234",
     )
+
+
+@pytest.mark.asyncio
+async def test_personal_kyc_requires_own_bank_and_never_approves_a_business(db_session, merchant, flow):
+    user = merchant.user
+    user.tax_profile.cac_verified = False
+    user.tax_profile.rc_number = None
+    user.account_name = "Owner Person"
+    db_session.commit()
+    with patch("app.services.paystack_subaccount_service.PaystackSubaccountService") as service:
+        service.return_value.resolve_bank_code = AsyncMock(return_value="999")
+        service.return_value.resolve_account = AsyncMock(return_value="Someone Else")
+        with pytest.raises(VerificationError, match="must belong"):
+            await verify_payout_bank(db_session, user, "Owner Person")
+        service.return_value.resolve_account = AsyncMock(return_value="OWNER PERSON")
+        assert await verify_payout_bank(db_session, user, "Owner Person") == payout_fingerprint(user)
+    attempt = begin(db_session, merchant)
+    assert not attempt.business_rc
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    assert merchant_tier(user) == "basic"
+    approve(db_session, merchant, attempt)
+    db_session.expire(user, ["merchant_verifications"])
+    assert merchant_tier(user) == "identity"
+    assert not merchant_verified(user)
+    assert not merchant_cards_available(user)
+    user.account_number = "1234500000"
+    assert merchant_tier(user) == "basic"
 
 
 def test_registration_alone_never_enables_cards(merchant):
@@ -240,17 +272,21 @@ def test_storefront_badge_follows_profile_approval(client, db_session, merchant,
     merchant.user.store_status = "active"
     db_session.commit()
     url = "/public/store/profile-check"
+    invoice_url = f"/public/invoices/{merchant.invoice.invoice_id}"
+    assert client.get(invoice_url).json()["merchant_verified"] is False
     assert client.get(url).json()["merchant_verified"] is False
     attempt = begin(db_session, merchant)
     apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
     approve(db_session, merchant, attempt)
     assert client.get(url).json()["merchant_verified"] is True
+    assert client.get(invoice_url).json()["merchant_verified"] is True
     merchant.user.name = "Another Person"
     db_session.commit()
     result = client.get(url)
     assert result.status_code == 200
     assert result.json()["merchant_verified"] is False
     assert result.json()["international_cards_available"] is False
+    assert client.get(invoice_url).json()["merchant_verified"] is False
 
 
 def test_cancelling_unused_link_releases_reservation_once(db_session, merchant, flow):

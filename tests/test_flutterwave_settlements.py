@@ -8,6 +8,7 @@ from app.core.config import settings
 from app.models.payment_models import PaymentProvider, PaymentStatus, PaymentTransaction
 from app.services.collections.base import ChargeStatus, CollectionError
 from app.services.flutterwave_settlements import settled_charges
+from tests.test_escrow import offline_bank  # noqa: F401
 from tests.test_escrow_batch_payout import _fake_provider
 from tests.test_invoice_payment_service import _seed
 

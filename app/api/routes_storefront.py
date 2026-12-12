@@ -16,10 +16,10 @@ from decimal import Decimal
 from typing import Annotated
 from urllib.parse import quote_plus
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Query, Session, selectinload
 
 from app.api.dependencies import get_data_owner_id
 from app.api.rate_limit import limiter
@@ -31,6 +31,7 @@ from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
 from app.services.ai.buyer import BuyerShoppingAssistantService
+from app.services.merchant_payment_policy import merchant_verified
 
 logger = logging.getLogger(__name__)
 
@@ -937,7 +938,11 @@ async def mark_order_sent(
     return {"escrow": _escrow_summary(escrow, buyer)}
 
 
-@public_router.get("/store/{slug}")
+def _no_store(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+@public_router.get("/store/{slug}", dependencies=[Depends(_no_store)])
 @limiter.limit("30/minute")
 def get_public_storefront(request: Request, slug: str, db: Annotated[Session, Depends(get_db)]) -> dict:
     """Public: a business's shareable inventory catalog."""
@@ -999,7 +1004,7 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
 
     from app.services.collections.flutterwave import international_cards_available
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
-    from app.services.merchant_payment_policy import merchant_cards_available, merchant_verified
+    from app.services.merchant_payment_policy import merchant_cards_available
 
     return {
         "slug": slug.lower(),
@@ -1055,7 +1060,9 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
     }
 
 
-@public_router.post("/store/{slug}/shopping-assistant", response_model=BuyerShoppingResponse)
+@public_router.post(
+    "/store/{slug}/shopping-assistant", response_model=BuyerShoppingResponse, dependencies=[Depends(_no_store)]
+)
 @limiter.limit("10/minute")
 async def ask_storefront_shopping_assistant(
     request: Request,
@@ -1069,6 +1076,8 @@ async def ask_storefront_shopping_assistant(
     owner = db.query(models.User).filter(models.User.storefront_slug == slug.lower()).first()
     if not owner or not owner.storefront_enabled or owner.store_status != "active":
         raise HTTPException(status_code=404, detail="Storefront not found")
+    if not merchant_verified(owner):
+        raise HTTPException(status_code=403, detail="Shopping assistant unavailable for this store")
 
     products = (
         db.query(Product)
@@ -1087,7 +1096,7 @@ async def ask_storefront_shopping_assistant(
 
 
 def live_storefronts_query(db: Session):
-    """Query for storefronts that are actually LIVE in the public directory.
+    """SQL candidates for discovery, before the current merchant policy check.
 
     "Live" means a shopper can find the store via the global marketplace search.
     A store must be opted-in, not suspended/delisted, and have ALL of:
@@ -1114,12 +1123,20 @@ def live_storefronts_query(db: Session):
     )
 
 
+def _verified_storefronts(candidates: Query[models.User]):
+    # Expiry and the current payout fingerprint cannot be inferred from approval alone.
+    candidates = candidates.populate_existing().options(
+        selectinload(models.User.tax_profile), selectinload(models.User.merchant_verifications)
+    )
+    return (owner for owner in candidates.yield_per(100) if merchant_verified(owner))
+
+
 def count_live_storefronts(db: Session) -> int:
     """Number of storefronts visible in the public marketplace/global search."""
-    return live_storefronts_query(db).with_entities(func.count(models.User.id)).scalar() or 0
+    return sum(1 for _ in _verified_storefronts(live_storefronts_query(db)))
 
 
-@public_router.get("/stores")
+@public_router.get("/stores", dependencies=[Depends(_no_store)])
 @limiter.limit("30/minute")
 def list_public_stores(
     request: Request,
@@ -1130,7 +1147,7 @@ def list_public_stores(
 ) -> dict:
     """Public marketplace directory + global search across ALL stores.
 
-    Trust gate: only businesses that opted in AND have a logo AND verified bank
+    Trust gate: only currently verified businesses that opted in AND have a logo AND verified bank
     (active Paystack subaccount) AND a shopper-visible product AND a description
     AND a location are listed — the SAME gate as the admin "Live in search"
     metric (``live_storefronts_query``). When ``q`` is given it searches business
@@ -1172,8 +1189,13 @@ def list_public_stores(
             )
         )
 
-    total = base.with_entities(func.count(models.User.id)).scalar() or 0
-    owners = base.order_by(models.User.storefront_slug.asc()).offset((page - 1) * page_size).limit(page_size).all()
+    start = (page - 1) * page_size
+    owners = []
+    total = 0
+    for owner in _verified_storefronts(base.order_by(models.User.storefront_slug.asc())):
+        if start <= total < start + page_size:
+            owners.append(owner)
+        total += 1
 
     # For search results, surface up to 3 matching product names per store.
     matched: dict[int, list[str]] = {}
@@ -1478,46 +1500,18 @@ async def create_store_order(
 
     from app.core.admin_security import get_client_ip
     from app.services.escrow_service import (
+        collection_limit_error,
         create_order_escrow,
         detect_order_collusion,
-        is_trusted_seller,
+        lock_collection_seller,
         seller_velocity_hold_reason,
     )
 
-    # Untrusted sellers settle via escrow (hold-&-release); trusted sellers
-    # settle normally. A physical-courier order overrides this below and ALWAYS
-    # holds (so the delivery fee is retained and the courier lifecycle applies).
-    untrusted = settings.ESCROW_ENABLED and not is_trusted_seller(db, owner)
-
-    # Blast-radius caps for UNTRUSTED sellers: cap per-order value and the total
-    # value held in-flight, so a scam/hijacked store can only ever touch so much.
-    if untrusted:
-        order_kobo = int(total * 100)
-        if order_kobo > settings.ESCROW_MAX_ORDER_NAIRA_UNTRUSTED * 100:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"This store can't accept orders above ₦"
-                    f"{settings.ESCROW_MAX_ORDER_NAIRA_UNTRUSTED:,} yet. "
-                    "Please contact them directly for large orders."
-                ),
-            )
-        inflight_kobo = (
-            db.query(func.coalesce(func.sum(models.StorefrontOrderEscrow.gross_kobo), 0))
-            .filter(
-                models.StorefrontOrderEscrow.seller_id == owner.id,
-                # Only PAID/held money counts toward the cap. Counting unpaid
-                # "pending" rows would let a buyer spam abandoned orders to fill
-                # the cap and block the seller from accepting real orders (DoS).
-                models.StorefrontOrderEscrow.status == "held",
-            )
-            .scalar()
-        ) or 0
-        if inflight_kobo + order_kobo > settings.ESCROW_MAX_INFLIGHT_NAIRA_UNTRUSTED * 100:
-            raise HTTPException(
-                status_code=409,
-                detail="This store has too many pending orders right now — please try again later.",
-            )
+    # Reject before creating an invoice; invoice creation commits, so repeat
+    # under the seller lock when reserving capacity below.
+    order_kobo = int(total * 100)
+    if error := collection_limit_error(db, owner, order_kobo):
+        raise HTTPException(status_code=409, detail=error)
 
     from app.services.invoice_payment_service import (
         PaymentInitError,
@@ -1570,8 +1564,7 @@ async def create_store_order(
     # NO instant payout to sellers on storefront orders, trusted or not. This
     # keeps buyer protection on every order and means the delivery fee is always
     # held (never split to the seller); the Paystack subaccount split is never
-    # used for storefront checkout. (`untrusted` above still governs the
-    # blast-radius caps — trusted sellers hold too, but keep their higher limits.)
+    # used for storefront checkout.
     held = settings.ESCROW_ENABLED
 
     # The seller's invoice records the GOODS value only (P). The platform service
@@ -1631,6 +1624,9 @@ async def create_store_order(
     if held:
         order_invoice_id = invoice.invoice_id
         try:
+            owner = lock_collection_seller(db, owner.id)
+            if error := collection_limit_error(db, owner, order_kobo):
+                raise HTTPException(status_code=409, detail=error)
             # Self-dealing detection: buyer sharing the seller's IP / sitting on
             # the seller's own location → hold for admin review, never auto-release.
             review_reason = detect_order_collusion(
@@ -1673,6 +1669,9 @@ async def create_store_order(
             if review_reason:
                 owner.flagged_for_review = True
             db.commit()
+        except HTTPException:
+            db.rollback()
+            raise
         except Exception as exc:
             db.rollback()
             logger.exception("Failed to create escrow hold for order %s", order_invoice_id)
