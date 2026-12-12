@@ -46,9 +46,22 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         has_contact=invoice_has_contact(invoice),
         channel=getattr(invoice, "channel", None),
     )
-    # Pay-Now (online) is only offered for online-only invoices (storefront
-    # orders). Business-created invoices are paid by bank transfer.
-    online_enabled = only_online
+    currency = getattr(invoice, "currency", "NGN") or "NGN"
+    flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and (
+        only_online or settings.FLUTTERWAVE_SELLER_SPLITS_ENABLED
+    )
+    from app.services.flutterwave_subaccount_service import split_settlement_frozen
+
+    online_enabled = bool(
+        (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
+        and (
+            issuer.online_payments_active
+            if flutterwave or only_online
+            else issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
+        )
+        and currency.upper() == "NGN"
+        and (only_online or not flutterwave or not split_settlement_frozen(issuer))
+    )
     return {
         "invoice_id": invoice.invoice_id,
         "amount": invoice.amount,
@@ -66,6 +79,12 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "account_number": None if only_online else getattr(issuer, "account_number", None),
         "account_name": None if only_online else getattr(issuer, "account_name", None),
         "online_payments_enabled": online_enabled,
+        "international_cards_available": bool(
+            online_enabled and not only_online and (
+                settings.FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED
+                if flutterwave else settings.PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED
+            )
+        ),
         "online_only": only_online,
         "pdf_url": pdf_url,
         "receipt_pdf_url": receipt_pdf_url,
@@ -114,8 +133,8 @@ def confirm_transfer(request: Request, invoice_id: str, db: Session = Depends(ge
 @limiter.limit("5/minute")
 async def initialize_invoice_payment(request: Request, invoice_id: str, db: Session = Depends(get_db)) -> dict:
     """
-    Public: start an online payment for an invoice via the issuer's Paystack
-    subaccount. Reuses the shared invoice_payment_service.
+    Public: start an online payment on the configured merchant collection rail.
+    Reuses the shared invoice_payment_service.
     """
     from app.services.invoice_payment_service import (
         PaymentInitError,
@@ -127,15 +146,6 @@ async def initialize_invoice_payment(request: Request, invoice_id: str, db: Sess
         invoice, issuer = svc.get_public_invoice(invoice_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-
-    # Online payment is only available for storefront/online-only invoices.
-    # Business-created invoices are settled by bank transfer.
-    if not is_online_only(
-        issuer,
-        has_contact=invoice_has_contact(invoice),
-        channel=getattr(invoice, "channel", None),
-    ):
-        raise HTTPException(status_code=400, detail="This invoice is paid by bank transfer.")
 
     # If this storefront order was set up as a buyer-protection HOLD, the retry
     # (e.g. after the customer cancelled at checkout) MUST use the same held

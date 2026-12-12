@@ -1672,7 +1672,7 @@ def get_platform_metrics(db: Session = Depends(get_db), admin_user=Depends(get_c
 
     # Users + commission-model adoption
     total_users = db.query(models.User).count()
-    online_payments_enabled = db.query(models.User).filter(models.User.paystack_subaccount_active.is_(True)).count()
+    online_payments_enabled = db.query(models.User).filter(models.User.online_payments_active).count()
     storefronts_enabled = db.query(models.User).filter(models.User.storefront_enabled.is_(True)).count()
     # "Live" = passes the same trust gate as the public marketplace (logo +
     # online payments + active product + not suspended), i.e. shoppers can
@@ -1771,7 +1771,7 @@ def get_platform_metrics(db: Session = Depends(get_db), admin_user=Depends(get_c
         db.query(func.count(func.distinct(models.User.id)))
         .filter(
             or_(
-                models.User.paystack_subaccount_active.is_(True),
+                models.User.online_payments_active,
                 models.User.id.in_(
                     db.query(PaymentTransaction.user_id).filter(
                         PaymentTransaction.reference.like("INVPACK-%"),
@@ -2198,7 +2198,7 @@ def get_growth_metrics(db: Session = Depends(get_db), admin_user=Depends(get_cur
     )
 
     # Users who turned on online payments (Paystack subaccount active)
-    enabled_online = db.query(models.User).filter(models.User.paystack_subaccount_active.is_(True)).count()
+    enabled_online = db.query(models.User).filter(models.User.online_payments_active).count()
 
     funnel = ActivationFunnel(
         total_signups=total_signups,
@@ -4848,7 +4848,7 @@ def list_storefronts(
         has_logo = bool(u.logo_url)
         has_description = bool(u.storefront_description)
         has_location = bool(u.storefront_address or u.storefront_city)
-        online = bool(u.paystack_subaccount_active and u.paystack_subaccount_code)
+        online = u.online_payments_active
 
         # ── Risk flags (delisting criteria) ──
         flags: list[str] = []

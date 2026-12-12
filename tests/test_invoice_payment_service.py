@@ -8,7 +8,7 @@ import pytest
 
 from app.models import models
 from app.models.payment_models import PaymentStatus, PaymentTransaction
-from app.services.invoice_payment_service import start_invoice_payment
+from app.services.invoice_payment_service import PaymentInitError, start_invoice_payment
 
 
 def _seed(db):
@@ -72,3 +72,59 @@ async def test_start_invoice_payment_populates_plan_columns(db_session):
     assert tx.plan_after is not None
     assert tx.status == PaymentStatus.PENDING
     assert tx.amount == 1_100_000  # ₦11,000 in kobo
+    assert tx.currency == "NGN"
+    payload = mock_client.return_value.__aenter__.return_value.post.call_args.kwargs["json"]
+    assert payload["currency"] == "NGN"
+    assert payload["amount"] == tx.amount
+    assert payload["subaccount"] == issuer.paystack_subaccount_code
+    assert payload["transaction_charge"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("currency", ["USD", "GBP", "EUR", "BTC"])
+async def test_foreign_priced_invoice_cannot_be_charged_as_naira(db_session, currency):
+    issuer, inv = _seed(db_session)
+    inv.currency = currency
+    db_session.commit()
+    with patch("httpx.AsyncClient") as provider:
+        with pytest.raises(PaymentInitError, match="naira-priced invoices only"):
+            await start_invoice_payment(db_session, inv, issuer)
+    provider.assert_not_called()
+    assert db_session.query(PaymentTransaction).count() == 0
+
+
+@pytest.mark.parametrize("approved,active,currency,channel,online,international,only", [
+    (False, True, "NGN", "whatsapp", True, False, False),
+    (True, True, "NGN", "whatsapp", True, True, False),
+    (True, False, "NGN", "whatsapp", False, False, False),
+    (True, True, "USD", "whatsapp", False, False, False),
+    (True, True, "NGN", "storefront", True, False, True),
+])
+def test_invoice_options_keep_bank_transfer_and_gate_international_claims(
+    db_session, monkeypatch, approved, active, currency, channel, online, international, only,
+):
+    from app.api.routes_invoice_public import _public_invoice_payload
+    from app.core.config import settings
+
+    issuer, inv = _seed(db_session)
+    issuer.paystack_subaccount_active = active
+    inv.currency = currency
+    inv.channel = channel
+    monkeypatch.setattr(settings, "PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED", approved)
+    result = _public_invoice_payload(inv, issuer)
+    assert result["online_payments_enabled"] is online
+    assert result["international_cards_available"] is international
+    assert result["online_only"] is only
+    assert result["account_number"] == (None if only else issuer.account_number)
+
+
+def test_normal_invoice_online_checkout_reuses_shared_service(client, db_session, monkeypatch):
+    issuer, inv = _seed(db_session)
+    expected = {"authorization_url": "https://checkout.paystack.com/fixture", "reference": "fixture", "amount": 11000}
+    initialize = AsyncMock(return_value=expected)
+    monkeypatch.setattr("app.services.invoice_payment_service.start_invoice_payment", initialize)
+    response = client.post(f"/public/invoices/{inv.invoice_id}/pay")
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+    assert initialize.call_args.kwargs["hold"] is False
+    assert initialize.call_args.args[2].id == issuer.id

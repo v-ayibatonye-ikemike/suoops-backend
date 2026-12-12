@@ -7,9 +7,8 @@ from __future__ import annotations
 
 import logging
 
-import httpx
-
 from app.core.config import settings
+from app.services.flutterwave_http import flutterwave_client
 
 from .base import ChargeInit, ChargeStatus, CollectionError, CollectionProvider
 
@@ -28,7 +27,7 @@ def _normalize_status(raw_status: str | None) -> str:
 
 
 class FlutterwaveCollectionProvider(CollectionProvider):
-    """Collects the held amount to the Flutterwave NGN payout balance."""
+    """Flutterwave NGN collection, either held or split to a seller bank."""
 
     name = "flutterwave"
 
@@ -55,6 +54,60 @@ class FlutterwaveCollectionProvider(CollectionProvider):
         narration: str,
         metadata: dict,
     ) -> ChargeInit:
+        return self._initialize_charge(
+            amount_kobo=amount_kobo,
+            reference=reference,
+            customer_email=customer_email,
+            customer_phone=customer_phone,
+            customer_name=customer_name,
+            callback_url=callback_url,
+            narration=narration,
+            metadata=metadata,
+        )
+
+    def initialize_split_charge(
+        self,
+        *,
+        amount_kobo: int,
+        reference: str,
+        customer_email: str,
+        customer_phone: str | None,
+        customer_name: str | None,
+        callback_url: str,
+        narration: str,
+        metadata: dict,
+        subaccount_code: str,
+        commission_kobo: int,
+    ) -> ChargeInit:
+        if not subaccount_code.startswith("RS_") or not 0 <= commission_kobo < amount_kobo:
+            raise CollectionError("Invalid merchant settlement instructions")
+        return self._initialize_charge(
+            amount_kobo=amount_kobo,
+            reference=reference,
+            customer_email=customer_email,
+            customer_phone=customer_phone,
+            customer_name=customer_name,
+            callback_url=callback_url,
+            narration=narration,
+            metadata=metadata,
+            subaccount_code=subaccount_code,
+            commission_kobo=commission_kobo,
+        )
+
+    def _initialize_charge(
+        self,
+        *,
+        amount_kobo: int,
+        reference: str,
+        customer_email: str,
+        customer_phone: str | None,
+        customer_name: str | None,
+        callback_url: str,
+        narration: str,
+        metadata: dict,
+        subaccount_code: str | None = None,
+        commission_kobo: int = 0,
+    ) -> ChargeInit:
         payload = {
             "tx_ref": reference,
             "amount": round(amount_kobo / 100, 2),  # Naira (major unit)
@@ -71,10 +124,19 @@ class FlutterwaveCollectionProvider(CollectionProvider):
         # Buyer-protection holds are collected by BANK TRANSFER ONLY — NIP transfers
         # are irreversible, so a fraudster can't pay with a stolen card then charge
         # back. (payment_options "banktransfer" = pay to a temporary virtual account.)
-        if settings.ESCROW_HOLD_BANK_TRANSFER_ONLY:
+        if subaccount_code:
+            payload["payment_options"] = "card,banktransfer"
+            payload["subaccounts"] = [
+                {
+                    "id": subaccount_code,
+                    "transaction_charge_type": "flat",
+                    "transaction_charge": commission_kobo / 100,
+                }
+            ]
+        elif settings.ESCROW_HOLD_BANK_TRANSFER_ONLY:
             payload["payment_options"] = "banktransfer"
         try:
-            with httpx.Client(timeout=15) as client:
+            with flutterwave_client(timeout=15) as client:
                 resp = client.post(f"{self._base()}/v3/payments", headers=self._headers(), json=payload)
             data = resp.json()
         except Exception as exc:  # noqa: BLE001 — network/timeout
@@ -89,7 +151,7 @@ class FlutterwaveCollectionProvider(CollectionProvider):
     def verify_charge(self, reference: str) -> ChargeStatus:
         """Authoritative status via verify-by-reference (our tx_ref)."""
         try:
-            with httpx.Client(timeout=15) as client:
+            with flutterwave_client(timeout=15) as client:
                 resp = client.get(
                     f"{self._base()}/v3/transactions/verify_by_reference",
                     headers=self._headers(),
@@ -117,7 +179,7 @@ class FlutterwaveCollectionProvider(CollectionProvider):
         if not status.provider_tx_id:
             raise CollectionError(f"No Flutterwave transaction found for {reference!r}")
         try:
-            with httpx.Client(timeout=20) as client:
+            with flutterwave_client(timeout=20) as client:
                 resp = client.post(
                     f"{self._base()}/v3/transactions/{status.provider_tx_id}/refund",
                     headers=self._headers(),

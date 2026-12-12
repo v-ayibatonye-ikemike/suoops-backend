@@ -10,13 +10,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.routes_auth import get_current_user_id
+from app.core.exceptions import ServiceUnavailableError
 from app.db.session import get_db
-from app.services.tax_service import TaxProfileService
-from app.services.youverify_service import (
+from app.services.fastcac_service import (
     verification_options,
     verify_business_cac,
-    verify_business_tin,
 )
+from app.services.tax_service import TaxProfileService
 from app.utils.feature_gate import require_plan_feature
 
 router = APIRouter(prefix="/tax", tags=["tax-profile"])
@@ -52,7 +52,7 @@ class VerificationOptionOut(BaseModel):
 
 
 class VerificationOptionsOut(BaseModel):
-    provider: Literal["Youverify"]
+    provider: Literal["FastCAC"]
     tin: VerificationOptionOut
     cac: VerificationOptionOut
 
@@ -62,6 +62,7 @@ class VerificationResultOut(BaseModel):
     verification_status: str
     charged_kobo: int
     registered_name: Optional[str] = None
+    registry_status: Optional[str] = None
     message: str
 
 
@@ -143,23 +144,10 @@ def verify_tin(
     current_user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
-    """Verify the saved Tax ID via Youverify with consent and the quoted wallet fee.
-
-    Confirmed matches are charged atomically. Already-verified identifiers are
-    returned without another lookup or charge. This metered action is not plan-gated.
-    """
-    try:
-        result = verify_business_tin(
-            db, current_user_id, data.tin,
-            consent=data.consent, expected_fee_kobo=data.expected_fee_kobo,
-        )
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
-    return VerificationResultOut(
-        verified=result.profile.tin_verified,
-        verification_status=result.profile.verification_status,
-        charged_kobo=result.charged_kobo,
-        message="Tax ID verified via Youverify." if result.charged_kobo else "Tax ID already verified. No charge.",
+    """Compatibility endpoint: registration-only lookups never verify Tax IDs."""
+    raise ServiceUnavailableError(
+        "Tax ID verification",
+        reason="Only CAC registration-record lookup is offered. No Tax ID lookup or wallet charge was made.",
     )
 
 
@@ -169,10 +157,7 @@ def verify_cac(
     current_user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
-    """Verify CAC registration via Youverify with consent and the quoted wallet fee.
-
-    Registration verification does not establish VAT registration or tax compliance.
-    """
+    """Find an exact CAC register/number match, without checking tax or ownership."""
     try:
         result = verify_business_cac(
             db, current_user_id, data.rc_number,
@@ -185,8 +170,9 @@ def verify_cac(
         verification_status=result.profile.verification_status,
         charged_kobo=result.charged_kobo,
         registered_name=result.profile.cac_registered_name,
+        registry_status=result.registry_status,
         message=(
-            "CAC registration verified via Youverify."
+            f"CAC registration record found via FastCAC (registry status: {result.registry_status})."
             if result.charged_kobo else "CAC registration already verified. No charge."
         ),
     )

@@ -61,7 +61,7 @@ class ActivationStateOut(BaseModel):
         )
     )
     product_count: int = Field(description="Total number of products, including inactive products.")
-    online_payments_enabled: bool = Field(description="True when the user's Paystack subaccount is active.")
+    online_payments_enabled: bool = Field(description="True when the user has an active merchant settlement account.")
     invoice_count: int = Field(description="Total revenue invoices; expense invoices are excluded.")
     paid_invoice_count: int = Field(description="Revenue invoices whose status is paid; expenses are excluded.")
     progress_percent: int = Field(
@@ -137,7 +137,7 @@ def get_activation_state(
 
     business_profile_ready = bool((user.business_name or "").strip())
     bank_details_ready = bool(user.bank_name and user.account_number and user.account_name)
-    online_payments_enabled = bool(user.paystack_subaccount_active)
+    online_payments_enabled = user.online_payments_active
     product_count = int(product_count or 0)
     invoice_count = int(invoice_count or 0)
     paid_invoice_count = int(paid_invoice_count or 0)
@@ -228,7 +228,7 @@ def get_profile(
         subscription_expires_at=user.subscription_expires_at,
         subscription_started_at=user.usage_reset_at,  # When current billing cycle started
         is_influencer=_check_is_influencer(db, user.id),
-        online_payments_enabled=bool(getattr(user, "paystack_subaccount_active", False)),
+        online_payments_enabled=user.online_payments_active,
         storefront_enabled=bool(getattr(user, "storefront_enabled", False)),
         has_invoiced=has_invoiced,
     )

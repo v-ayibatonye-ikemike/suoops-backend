@@ -1,5 +1,7 @@
 from decimal import Decimal
 
+import pytest
+
 from app.api import routes_auth
 from app.api.main import app
 from app.models import models
@@ -35,7 +37,8 @@ def test_activation_state_for_new_user(client, db_session):
     }
 
 
-def test_activation_state_progresses_and_excludes_expenses(client, db_session):
+@pytest.mark.parametrize("provider", ["paystack", "flutterwave"])
+def test_activation_state_progresses_and_excludes_expenses(client, db_session, provider):
     user = models.User(
         name="Ada Owner",
         email="ada@example.com",
@@ -56,7 +59,8 @@ def test_activation_state_progresses_and_excludes_expenses(client, db_session):
     assert partial_response.json()["bank_details_ready"] is True
     assert partial_response.json()["storefront_profile_ready"] is False
 
-    user.paystack_subaccount_active = True
+    setattr(user, f"{provider}_subaccount_active", True)
+    setattr(user, f"{provider}_subaccount_code", "ACCT_fixture" if provider == "paystack" else "RS_fixture")
     user.storefront_enabled = True
     user.storefront_slug = "ada-foods"
     user.storefront_description = "Fresh meals"
@@ -121,3 +125,16 @@ def test_activation_state_progresses_and_excludes_expenses(client, db_session):
         "paid_invoice_count": 1,
         "progress_percent": 100,
     }
+
+
+@pytest.mark.parametrize("provider", ["paystack", "flutterwave"])
+def test_activation_state_does_not_count_an_unconfirmed_bank_mapping(client, db_session, provider):
+    user = models.User(name="Unconfirmed Merchant")
+    setattr(user, f"{provider}_subaccount_active", True)
+    db_session.add(user)
+    db_session.commit()
+
+    response = _get_activation_state(client, user.id)
+
+    assert response.status_code == 200
+    assert response.json()["online_payments_enabled"] is False

@@ -79,6 +79,7 @@ def test_paystack_collection_init_and_verify(monkeypatch):
 
 def test_flutterwave_collection_init_verify_refund(monkeypatch):
     import app.services.collections.flutterwave as fc
+    import app.services.flutterwave_http as fh
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "FLWSECK_test")
@@ -99,7 +100,7 @@ def test_flutterwave_collection_init_verify_refund(monkeypatch):
             return _Resp({"status": "success", "data": {"id": 777}})
         return _Resp({"status": "error"})
 
-    monkeypatch.setattr(fc.httpx, "Client", lambda *a, **k: _FakeClient(handler))
+    monkeypatch.setattr(fh.httpx, "Client", lambda *a, **k: _FakeClient(handler))
     prov = fc.FlutterwaveCollectionProvider()
 
     charge = prov.initialize_hold_charge(
@@ -131,6 +132,7 @@ def test_flutterwave_refund_raises_without_tx(monkeypatch):
     import pytest
 
     import app.services.collections.flutterwave as fc
+    import app.services.flutterwave_http as fh
     from app.core.config import settings
     from app.services.collections.base import CollectionError
 
@@ -140,7 +142,7 @@ def test_flutterwave_refund_raises_without_tx(monkeypatch):
         # verify returns no transaction id
         return _Resp({"status": "success", "data": {"status": "pending"}})
 
-    monkeypatch.setattr(fc.httpx, "Client", lambda *a, **k: _FakeClient(handler))
+    monkeypatch.setattr(fh.httpx, "Client", lambda *a, **k: _FakeClient(handler))
     with pytest.raises(CollectionError):
         fc.FlutterwaveCollectionProvider().refund(reference="INVPAY-9-Z", amount_kobo=1000, note="x")
 

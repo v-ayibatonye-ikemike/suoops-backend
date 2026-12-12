@@ -18,9 +18,13 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    and_,
+    or_,
 )
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.base_class import Base
 
@@ -347,6 +351,9 @@ class User(Base):
     # platform commission. `active` is True once the subaccount is verified.
     paystack_subaccount_code: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     paystack_subaccount_active: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
+    flutterwave_subaccount_code: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    flutterwave_subaccount_bank_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    flutterwave_subaccount_active: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
 
     # Public storefront: a shareable catalog of the business's inventory.
     storefront_enabled: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
@@ -436,14 +443,25 @@ class User(Base):
             return SubscriptionPlan.PRO
         return self.plan
 
-    @property
+    @hybrid_property
     def online_payments_active(self) -> bool:
-        """True when this business can be paid online via its Paystack subaccount.
+        """True when the business has opted into online merchant payments.
 
-        When active, invoices are online-only: the business's raw bank account is
-        hidden from customers so payments flow through Paystack (commission).
+        Ordinary invoices retain bank transfer; storefront orders remain
+        online-only so commission and buyer protection cannot be bypassed.
         """
-        return bool(self.paystack_subaccount_active and self.paystack_subaccount_code)
+        return bool(
+            (self.paystack_subaccount_active and self.paystack_subaccount_code)
+            or (self.flutterwave_subaccount_active and self.flutterwave_subaccount_code)
+        )
+
+    @online_payments_active.inplace.expression
+    @classmethod
+    def _online_payments_active_expression(cls) -> ColumnElement[bool]:
+        return or_(
+            and_(cls.paystack_subaccount_active.is_(True), cls.paystack_subaccount_code.isnot(None)),
+            and_(cls.flutterwave_subaccount_active.is_(True), cls.flutterwave_subaccount_code.isnot(None)),
+        )
 
     @property
     def storefront_visible(self) -> bool:

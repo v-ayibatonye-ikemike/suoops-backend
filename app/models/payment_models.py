@@ -34,6 +34,7 @@ class PaymentProvider(str, enum.Enum):
     """Payment gateway provider."""
 
     PAYSTACK = "paystack"
+    FLUTTERWAVE = "flutterwave"
     STRIPE = "stripe"  # Future support
     MANUAL = "manual"  # Manual/bank transfer
 

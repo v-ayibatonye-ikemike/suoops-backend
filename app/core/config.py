@@ -96,6 +96,7 @@ class BaseAppSettings(BaseSettings):
         return str(v)
 
     PAYSTACK_SECRET: str | None = None
+    PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED: bool = False
     # Static-IP egress proxy for ALL Paystack API calls. When Paystack's secret
     # key has an "Allowed IP addresses" restriction, every request must originate
     # from a whitelisted IP — impossible on Render's dynamic shared IPs, so route
@@ -225,12 +226,11 @@ class BaseAppSettings(BaseSettings):
     # or "flutterwave". Refunds always use the collector (Paystack). Switch this
     # to move payouts to another rail without touching the escrow logic.
     ESCROW_PAYOUT_PROVIDER: str = "paystack"
-    # Which provider COLLECTS storefront/escrow payments (the held funds):
+    # Which provider COLLECTS online invoice/storefront payments:
     # "paystack" (default, collects to the SuoOps Paystack balance) or
     # "flutterwave" (collects to the FW payout balance so funds can be held there).
-    # Only the escrow-hold path is pluggable — regular invoice payments always
-    # settle through the issuer's Paystack subaccount. Refunds follow the
-    # provider that collected each order.
+    # Held funds remain in the platform balance; non-held payments split to the
+    # issuer's provider-specific bank subaccount. Refunds follow the collector.
     ESCROW_COLLECTOR_PROVIDER: str = "paystack"
     # Consolidate a seller's multiple due held orders into ONE payout transfer
     # per settlement run (fewer provider fees; the seller sees a single credit
@@ -240,10 +240,12 @@ class BaseAppSettings(BaseSettings):
     # Flutterwave (alternative payout rail). Off unless the secret is set AND
     # ESCROW_PAYOUT_PROVIDER="flutterwave".
     FLUTTERWAVE_SECRET: str | None = None
+    FLUTTERWAVE_SELLER_SPLITS_ENABLED: bool = False
+    FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED: bool = False
     FLUTTERWAVE_BASE: str = "https://api.flutterwave.com"
-    # Static-IP egress proxy for Flutterwave payout calls. FW only bypasses
-    # transfer 2FA (OTP/PIN) when the request comes from a WHITELISTED IP. On
-    # Render's dynamic shared IPs that's impossible, so route FW payout traffic
+    # Legacy fallback for ALL Flutterwave calls when PAYSTACK_PROXY is unset.
+    # PAYSTACK_PROXY takes precedence so both providers use the same egress.
+    # Transfer 2FA bypass requires requests from a WHITELISTED IP. Route traffic
     # through a cheap static-IP forward proxy (e.g. a $5 VPS running tinyproxy,
     # or QuotaGuard/Fixie) and whitelist THAT proxy's IP on Flutterwave. Format:
     # "http://user:pass@host:port". Unset = direct (no proxy). Only affects FW.
@@ -253,10 +255,9 @@ class BaseAppSettings(BaseSettings):
     # header doesn't match. Required for the Flutterwave collection webhook.
     FLUTTERWAVE_WEBHOOK_HASH: str | None = None
     # Enable only after production onboarding, contract checks and price approval.
-    YOUVERIFY_ENABLED: bool = False
-    YOUVERIFY_API_KEY: str | None = None
-    YOUVERIFY_TIN_COST_KOBO: int | None = Field(default=None, ge=1)
-    YOUVERIFY_CAC_COST_KOBO: int | None = Field(default=None, ge=1)
+    FASTCAC_ENABLED: bool = False
+    FASTCAC_API_KEY: str | None = None
+    FASTCAC_CAC_COST_KOBO: int = Field(default=5000, ge=1)
     # Meta Graph API — posts to SuoOps's own Facebook Page + connected
     # Instagram Business account (auto-promoting opted-in storefront products,
     # see app.services.social_marketing). Distinct from WhatsApp Business
