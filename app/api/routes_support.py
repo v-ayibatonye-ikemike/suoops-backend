@@ -583,7 +583,7 @@ def get_dashboard_stats(
     active_users = db.query(models.User).filter(models.User.last_login >= thirty_days_ago).count()
 
     # Adoption of the commission-model features (replaces the retired plan tiers).
-    online_payments_enabled = db.query(models.User).filter(models.User.paystack_subaccount_active.is_(True)).count()
+    online_payments_enabled = db.query(models.User).filter(models.User.online_payments_active).count()
     storefronts_enabled = db.query(models.User).filter(models.User.storefront_enabled.is_(True)).count()
     # "Live" = actually discoverable in the public marketplace/global search
     # (same trust gate: active status + logo + online payments + active product).

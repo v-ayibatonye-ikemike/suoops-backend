@@ -44,46 +44,142 @@ before deploying the updated bot.
 
 ## Deployment to Public URL
 
-### Youverify Business Verification
+### CAC Registration-Record Lookup
 
-Tax ID and CAC checks use Youverify, independently of VAT registration or filing.
-Existing registration records and verification flags are retained; they are not
-relabelled as new Youverify checks.
+Only FastCAC's [register search](https://docs.fastcac.com/api-reference/lookup/search-cacs-register)
+is used, with server-side Bearer authentication. No full-company lookup, officer
+check, monitoring, registration or Tax ID operation is performed.
 
-- Youverify's [plans and billing guide](https://doc.youverify.co/concepts/plans-and-billing)
-  requires Enterprise access with a negotiated rate card for standalone
-  government-data checks. Selecting Live mode or creating a production API key
-  does not establish CAC/TIN entitlement, pricing or registry coverage.
-- Set `YOUVERIFY_API_KEY`, the approved positive customer fees
-  `YOUVERIFY_TIN_COST_KOBO` and `YOUVERIFY_CAC_COST_KOBO`, and only then
-  `YOUVERIFY_ENABLED=true`. Fees are in kobo, are not vendor price claims, and
-  have no defaults. Keep the feature disabled until production onboarding,
-  permissions, data-processing requirements and contract tests are complete.
-- The authenticated `GET /tax/profile/verification-options` returns current
-  per-check availability and prices. The dashboard requires explicit authority,
-  data-sharing consent and approval of the displayed fee.
-- `POST /tax/profile/verify-tin` accepts `tin`, `consent: true` and
-  `expected_fee_kobo`. `POST /tax/profile/verify-cac` accepts `rc_number`,
-  `consent: true` and `expected_fee_kobo`. Stale identifiers/prices are rejected.
-  Release the backend before the matching frontend.
-- Only a successful `found` result with a matching identifier, provider reference
-  and registered name can verify a record. HTTP success alone is not verification.
-  Missing, pending, malformed, timed-out and unavailable results never debit the
-  merchant wallet. Repeat confirmed requests report a zero charge.
-- Wallet and verification writes share a transaction and per-user/profile row
-  locks. Consent time, provider reference and the charged fee are recorded via
-  the standard audit logger, with a hash instead of the raw identifier.
-- Tax ID entry supports the new 13-digit identifier and legacy 10-digit and
-  `12345678-0001` forms. Acceptance of an input is not registry verification;
-  confirm production provider coverage for the new identifiers before enabling.
+- Set `FASTCAC_API_KEY` securely and enable `FASTCAC_ENABLED` only after account,
+  privacy and provider acceptance checks. A live `fc_live_` key is required;
+  test keys cannot verify merchant profiles or debit merchant wallets.
+- `FASTCAC_CAC_COST_KOBO` defaults to the approved 5,000 kobo (NGN 50).
+  `GET /tax/profile/verification-options` supplies availability and the quote.
+  `POST /tax/profile/verify-cac` requires `rc_number`, `consent: true` and
+  `expected_fee_kobo`. Release the backend before the matching frontend.
+- Only one exact register-prefix **and** number match with a registered name
+  and transaction reference counts. Supported registers are BN, RC, IT, LP and
+  LLP. Name-only, fuzzy and first-result matching are not accepted. An incomplete
+  search without an exact match is unconfirmed, not proof of non-registration.
+- This confirms a CAC record exists, not ownership, active status, VAT
+  registration or tax compliance. Inactive records can match; their returned
+  registry status is included in the immediate result.
+- Only confirmed matches debit the merchant. No-match, malformed, ambiguous,
+  unavailable and uncertain outcomes do not debit the merchant. FastCAC charges
+  completed searches even with no matches; **SuoOps absorbs those provider costs**.
+  There are no automatic retries or redirects for this billable GET operation.
+- User/profile locks refresh stale ORM state; successful debit and verification
+  commit atomically. Confirmed replays return zero charged. Audit records include
+  consent time, provider reference/cost and a hashed identifier.
+- Historical verification flags are retained, not relabelled as new checks.
+  Tax ID entry still accepts current and legacy formats. The compatibility TIN
+  endpoint explicitly returns unavailable without a provider call or charge.
+  The official [NRS validation portal](https://www.nrs.gov.ng/taxpayer-services/taxpayer-validation)
+  can be used separately; a valid Tax ID does not establish VAT liability.
 
-The production client uses the documented `token` header and endpoints:
-[TIN](https://doc.youverify.co/api-reference/quickcheck/kyb--nigeria/verify-business-tin)
-and [CAC](https://doc.youverify.co/api-reference/quickcheck/kyb--nigeria/kyb-basic).
-The TIN request follows the schema's required `isSubjectConsent` field; the
-provider's example instead uses `isConsent`. Confirm that discrepancy with
-Youverify during sandbox/production acceptance, without real customer lookups.
-Unit tests use mocked HTTP transports, not paid provider calls.
+Use the authenticated, non-billable `/v1/ping` for credential acceptance first.
+Sandbox searches may access real CAC records despite test-wallet billing; use
+only authorised identifiers and keep responses private. Unit tests use mocked
+HTTP transports, not provider acceptance or paid live calls.
+
+### International Collections: Integration Boundaries
+
+Paystack supports foreign cards paying NGN-priced transactions, with NGN
+settlement net of international fees, subject to international-payment approval.
+The customer's issuing bank performs the conversion; this is not USD invoicing
+or a platform FX service.
+
+Ordinary invoice links retain bank transfer alongside optional gateway checkout
+when the seller has enabled online payments. Storefront orders stay online-only.
+The shared web/storefront/WhatsApp initializer explicitly sends NGN and rejects
+foreign-priced invoices before creating a transaction or contacting a gateway.
+No domestic-fee gross-up is used for these invoice collections.
+
+Keep `PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED=false` until Paystack confirms
+international-card approval covers this platform/subaccount use case, card
+checkout is enabled, and a live authorised NGN charge and settlement have been
+accepted. The flag controls foreign-card availability messaging; Paystack's
+account configuration remains authoritative for which cards it accepts.
+Fees and settlement timing are not promised as a net invoice amount or instant
+bank payout. Do not mark an invoice paid merely from a browser redirect.
+
+Flutterwave also supports international cards after account approval. Our current
+Flutterwave collector reuses v3 Standard checkout for both seller splits and
+buyer-protection holds. Keep bank-transfer-only hold protection intact; do not
+enable cards on held orders merely to add international payments.
+
+Reuse the existing Flutterwave collection, verification and payout adapters for
+the Flutterwave expansion rather than building a separate wallet platform.
+Ordinary invoice collections must still be attributed and settled to the correct
+seller; a platform payout balance is not a seller settlement by itself.
+
+`ESCROW_COLLECTOR_PROVIDER=flutterwave` selects Flutterwave for protected checkout;
+it does not change `PRIMARY_PAYMENT_PROVIDER=paystack` for prepaid invoice wallets.
+Existing online-payment opt-ins remain valid. Enabling online payments now
+registers a Flutterwave bank subaccount on Flutterwave deployments. Ordinary
+checkout lazily confirms the same mapping for previously enabled merchants.
+With seller splits enabled, ordinary customer checkout also uses Flutterwave.
+Before activation, the rollout deliberately preserves legacy Paystack ordinary
+checkout and merchant activation; protected checkout is unchanged. This is a
+deployment gate, not a fallback when a Flutterwave request fails.
+Settings, directory visibility and operator counts recognise both historical
+Paystack opt-ins and new Flutterwave opt-ins.
+
+Non-held checkout uses `transaction_charge_type=flat`: the platform retains the
+specified commission and the merchant receives the remainder after provider fees.
+Ordinary business invoices already paid their creation fee from the wallet, so
+their checkout commission is zero. Never use a full-gross `flat_subaccount`
+allocation: fees or stamp duty can make it exceed the settlement amount and send
+the entire settlement to the main account instead.
+
+Keep `FLUTTERWAVE_SELLER_SPLITS_ENABLED=false` until automatic subaccount
+settlement is confirmed on the live account. Flutterwave documents that splits
+require automatic, not manual, settlement. Do not redirect protected-order funds
+out of the platform payout balance to achieve this. After provider acceptance,
+enable seller splits and set `FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED=true`
+only for the approved international-card account. This is separate from the
+Paystack approval flag.
+
+Merchant mappings are checked against the exact bank code/account, serialized
+under a refreshed user-row lock, and reused without a second provider call.
+Changing bank details requires a new confirmed mapping; direct checkout respects
+the existing payout security cooldown. An unconfirmed setup never issues a
+payable checkout link and never falls back to Paystack or a platform-only charge.
+Split transactions record the actual provider and merchant destination.
+Webhooks and checkout returns verify the original collection before marking the
+invoice paid; only recorded seller splits bypass the escrow-record requirement.
+Invoice paid means collection confirmed, not proof the merchant's bank has
+received settlement.
+
+All Flutterwave API calls (checkout initialization, verification, refunds,
+bank lookup, balances and payouts) use `PAYSTACK_PROXY` when configured. The
+legacy `FLUTTERWAVE_TRANSFER_PROXY` is used only if `PAYSTACK_PROXY` is unset.
+This keeps both providers on the same configured egress even if the legacy
+setting points at an old proxy. With neither setting configured, connections
+are direct; a configured proxy failure never triggers a direct retry.
+Whitelist the proxy's actual public egress address in Flutterwave, not the
+application server's address or an administrator's browser IP. Verify the live
+egress and an authenticated, read-only provider request before activation.
+For raw-mode container environment files, clear a proxy with an unquoted empty
+value, not literal quote characters. Confirm the effective application settings
+after a configuration refresh; a healthy API alone does not validate payouts.
+
+When using per-transaction `payment_options`, disable the dashboard's preferred
+payment-method override. Flutterwave's [payment-method guide](https://developer.flutterwave.com/docs/collections-inflow/payment-methods)
+requires this for request-level restrictions to apply. In particular, keep
+protected checkout requests restricted to `banktransfer`; international-card
+enablement must not silently broaden their accepted methods.
+
+Flutterwave's separate [v4 stablecoin API](https://developer.flutterwave.com/v4/docs/stablecoins)
+documents USDT, USDC and RLUSD receiving and fiat conversions, including NGN.
+Bitcoin is not listed. Existing v3 credentials/integration do not establish v4
+wallet access, merchant eligibility or automatic invoice reconciliation. No
+stablecoin checkout or production activation is implemented by the CAC change.
+Dashboard wallet availability is not proof of automated invoice collection or
+conversion. Confirm the account's supported asset/network, minimum deposit,
+funding/conversion fees, invoice attribution and NGN payout before offering it
+to merchants. Do not publish a shared platform wallet as though it were a
+merchant-specific, automatically reconciled invoice address.
 
 ### Option 1: GitHub Pages (Lightweight Public Hosting)
 

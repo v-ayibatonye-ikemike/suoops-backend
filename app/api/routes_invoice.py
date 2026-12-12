@@ -7,6 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Re
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import get_data_owner_id
 from app.api.rate_limit import limiter
@@ -49,7 +50,7 @@ def get_online_payments_status(current_user_id: CurrentUserDep, db: DbDep):
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     return OnlinePaymentsStatusOut(
-        enabled=bool(user.paystack_subaccount_active and user.paystack_subaccount_code),
+        enabled=user.online_payments_active,
         has_bank_details=bool(user.bank_name and user.account_number and user.account_name),
     )
 
@@ -70,14 +71,23 @@ async def enable_online_payments(
             detail="Add and verify your settlement account before enabling online payments.",
         )
 
+    from app.core.config import settings
+    from app.services.flutterwave_subaccount_service import (
+        FlutterwaveSubaccountError,
+        FlutterwaveSubaccountService,
+    )
     from app.services.paystack_subaccount_service import (
         PaystackSubaccountService,
         SubaccountError,
     )
 
     try:
-        code = await PaystackSubaccountService(db).ensure_subaccount(user)
-    except SubaccountError as exc:
+        if settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and settings.FLUTTERWAVE_SELLER_SPLITS_ENABLED:
+            code = await run_in_threadpool(FlutterwaveSubaccountService(db).ensure_subaccount, user)
+        else:
+            code = await PaystackSubaccountService(db).ensure_subaccount(user)
+    except (SubaccountError, FlutterwaveSubaccountError) as exc:
+        db.rollback()
         logger.warning("Could not enable online payments for user %s: %s", current_user_id, exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -99,6 +109,7 @@ def disable_online_payments(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     user.paystack_subaccount_active = False
+    user.flutterwave_subaccount_active = False
     db.commit()
     return OnlinePaymentsUpdateOut(
         enabled=False,

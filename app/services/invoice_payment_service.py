@@ -1,9 +1,9 @@
 """
 Shared invoice online-payment service.
 
-Single source of truth for starting a Paystack payment for an invoice through
-the issuer's subaccount. Reused by the public pay endpoint, the storefront
-checkout, and the WhatsApp bot so there is no duplicated payment logic.
+Single source of truth for merchant checkout on the configured collection rail.
+Reused by public invoice links, storefront checkout and WhatsApp. Wallet funding
+and manual invoice fees remain separate from customer collections.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import uuid
 
 import httpx
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.config import settings
 from app.models.payment_models import (
@@ -42,7 +43,7 @@ async def start_invoice_payment(
     charge_amount_kobo: int | None = None,
 ) -> dict:
     """
-    Initialize a Paystack payment for ``invoice`` via ``issuer``'s subaccount.
+    Initialize a payment for ``invoice`` on the configured collecting rail.
 
     When ``hold`` is True (storefront escrow for an untrusted seller), the payment
     is collected to the SuoOps balance WITHOUT the subaccount split, so the
@@ -61,7 +62,15 @@ async def start_invoice_payment(
     if invoice.status in {"paid", "cancelled"}:
         raise PaymentInitError(f"Invoice is already {invoice.status}", 400)
 
-    if not (getattr(issuer, "paystack_subaccount_active", False) and getattr(issuer, "paystack_subaccount_code", None)):
+    currency = (getattr(invoice, "currency", "NGN") or "NGN").upper()
+    if currency != "NGN":
+        raise PaymentInitError(
+            "Online checkout supports naira-priced invoices only. Foreign cards are charged the NGN equivalent "
+            "by their issuing bank; foreign-currency invoices are not converted automatically.",
+            400,
+        )
+
+    if not issuer.online_payments_active:
         raise PaymentInitError("This business has not enabled online payments yet.", 409)
 
     amount = invoice.amount
@@ -76,13 +85,35 @@ async def start_invoice_payment(
         int(charge_amount_kobo) if charge_amount_kobo is not None and int(charge_amount_kobo) > 0 else int(amount * 100)
     )
 
-    if not settings.PAYSTACK_SECRET:
+    flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and (
+        hold or settings.FLUTTERWAVE_SELLER_SPLITS_ENABLED
+    )
+    if not (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET):
         raise PaymentInitError("Online payments are not configured", 503)
 
-    # Platform commission via Paystack's flat transaction_charge (3%, min ₦20, tiered ₦2,000-per-₦500k cap):
-    #  - Storefront orders never touch the wallet, so Paystack collects the 3%.
+    subaccount_code = None
+    if flutterwave and not hold:
+        from app.services.flutterwave_subaccount_service import (
+            FlutterwaveSubaccountError,
+            FlutterwaveSubaccountService,
+        )
+
+        try:
+            subaccount_code = await run_in_threadpool(
+                FlutterwaveSubaccountService(db).ensure_subaccount, issuer, for_checkout=True,
+            )
+        except FlutterwaveSubaccountError as exc:
+            db.rollback()
+            raise PaymentInitError(str(exc), 409) from exc
+    elif not flutterwave and not hold and not (
+        issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
+    ):
+        raise PaymentInitError("This business needs to enable its settlement account.", 409)
+
+    # Platform commission via the gateway's flat transaction_charge:
+    #  - Storefront orders never touch the wallet, so checkout collects the fee.
     #  - Business invoices already had the 3% debited from the wallet at creation,
-    #    so Paystack takes nothing and the full amount settles to the business.
+    #    so checkout takes no additional platform commission.
     from app.utils.feature_gate import platform_fee_kobo
 
     is_storefront = getattr(invoice, "channel", None) == "storefront"
@@ -106,10 +137,10 @@ async def start_invoice_payment(
         user_id=issuer.id,
         reference=reference,
         amount=charge_kobo,  # kobo — the total the buyer is charged
-        currency=getattr(invoice, "currency", "NGN") or "NGN",
+        currency=currency,
         plan_before=issuer_plan,
         plan_after=issuer_plan,
-        provider=PaymentProvider.PAYSTACK,
+        provider=PaymentProvider.FLUTTERWAVE if flutterwave and not hold else PaymentProvider.PAYSTACK,
         status=PaymentStatus.PENDING,
         customer_email=customer_email,
         customer_phone=customer.phone if customer else None,
@@ -121,6 +152,41 @@ async def start_invoice_payment(
     )
     db.add(transaction)
     db.commit()
+
+    if subaccount_code:
+        from app.services.collections.base import CollectionError
+        from app.services.collections.flutterwave import FlutterwaveCollectionProvider
+
+        meta = dict(transaction.payment_metadata or {})
+        meta.update(
+            collector="flutterwave", settlement_mode="seller_split", settlement_subaccount=subaccount_code,
+        )
+        transaction.payment_metadata = meta
+        db.commit()
+        try:
+            charge = await run_in_threadpool(
+                FlutterwaveCollectionProvider().initialize_split_charge,
+                amount_kobo=charge_kobo,
+                reference=reference,
+                customer_email=customer_email,
+                customer_phone=customer.phone if customer else None,
+                customer_name=getattr(customer, "name", None) if customer else None,
+                callback_url=f"{settings.FRONTEND_URL}/pay/{invoice.invoice_id}?ref={reference}",
+                narration=f"Invoice {invoice.invoice_id}",
+                metadata=meta,
+                subaccount_code=subaccount_code,
+                commission_kobo=commission_kobo,
+            )
+        except CollectionError as exc:
+            transaction.status = PaymentStatus.FAILED
+            db.commit()
+            logger.warning("Flutterwave split checkout unavailable ref=%s error_type=%s", reference, type(exc).__name__)
+            raise PaymentInitError("Payment gateway error. Please try again.", 502) from exc
+        return {
+            "authorization_url": charge.authorization_url,
+            "reference": reference,
+            "amount": float(charge_kobo) / 100,
+        }
 
     # Escrow-hold collections are pluggable (Paystack default, Flutterwave
     # optional): collect the FULL amount to the platform/payout balance so it can
@@ -169,6 +235,7 @@ async def start_invoice_payment(
             init_payload = {
                 "email": customer_email,
                 "amount": charge_kobo,
+                "currency": currency,
                 "reference": reference,
                 "callback_url": f"{settings.FRONTEND_URL}/pay/{invoice.invoice_id}?ref={reference}",
                 "metadata": {

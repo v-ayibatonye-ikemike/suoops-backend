@@ -185,7 +185,7 @@ def _storefront_out(db: Session, user) -> StorefrontOut:
         announcement=user.storefront_announcement,
         views=user.storefront_views or 0,
         has_logo=bool(user.logo_url),
-        online_payments=bool(getattr(user, "paystack_subaccount_active", False)),
+        online_payments=user.online_payments_active,
         listable_product_count=_listable_product_count(db, user.id),
         suggestions=_storefront_suggestions(db, user),
         social_promotion_opt_in=bool(user.social_promotion_opt_in),
@@ -251,7 +251,7 @@ def _storefront_suggestions(db: Session, user) -> list[str]:
     listable = _listable_product_count(db, user.id)
     if not user.logo_url:
         tips.append("Add a shop logo — it's needed to show up in marketplace search.")
-    if not getattr(user, "paystack_subaccount_active", False):
+    if not user.online_payments_active:
         tips.append("Turn on online payments so customers can pay on your store.")
     if listable == 0:
         tips.append("Add at least one product with a photo and a description.")
@@ -1003,7 +1003,7 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         "description": owner.storefront_description,
         "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL),
         "storefront_cover_url": _presign(owner.storefront_cover_url, expires_in=_PUBLIC_ASSET_TTL),
-        "online_payments_enabled": bool(owner.paystack_subaccount_active and owner.paystack_subaccount_code),
+        "online_payments_enabled": owner.online_payments_active,
         "whatsapp_url": _wa_url(owner),
         "announcement": owner.storefront_announcement,
         "location": {
@@ -1083,7 +1083,7 @@ def live_storefronts_query(db: Session):
     "Live" means a shopper can find the store via the global marketplace search.
     A store must be opted-in, not suspended/delisted, and have ALL of:
       • a logo
-      • online payments (active Paystack subaccount)
+      • online payments (active merchant settlement account)
       • at least one shopper-visible product (active + photo + description)
       • a store description
       • a location (state, captured via GPS)
@@ -1096,7 +1096,7 @@ def live_storefronts_query(db: Session):
         models.User.store_status == "active",
         models.User.storefront_slug.isnot(None),
         models.User.logo_url.isnot(None),
-        models.User.paystack_subaccount_active.is_(True),
+        models.User.online_payments_active,
         models.User.storefront_description.isnot(None),
         models.User.storefront_description != "",
         models.User.storefront_state.isnot(None),
@@ -1377,7 +1377,7 @@ async def create_store_order(
     if not owner:
         raise HTTPException(status_code=404, detail="Storefront not found")
 
-    if not (owner.paystack_subaccount_active and owner.paystack_subaccount_code):
+    if not owner.online_payments_active:
         raise HTTPException(status_code=409, detail="This store isn't accepting online orders yet.")
 
     ids = [i.product_id for i in payload.items]

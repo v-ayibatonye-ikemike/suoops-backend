@@ -75,7 +75,7 @@ def get_bank_details(
         account_number=user.account_number,
         account_name=user.account_name,
         is_configured=is_configured,
-        online_payments_enabled=bool(getattr(user, "paystack_subaccount_active", False)),
+        online_payments_enabled=user.online_payments_active,
     )
 
 
@@ -200,7 +200,7 @@ async def update_bank_details(
         account_number=user.account_number,
         account_name=user.account_name,
         is_configured=is_configured,
-        online_payments_enabled=bool(getattr(user, "paystack_subaccount_active", False)),
+        online_payments_enabled=user.online_payments_active,
     )
 
 

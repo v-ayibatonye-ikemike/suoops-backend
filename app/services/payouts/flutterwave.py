@@ -20,6 +20,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.services.flutterwave_http import flutterwave_client
 
 from .base import PayoutError, PayoutNotSubmitted, PayoutProvider, PayoutResult
 
@@ -132,14 +133,7 @@ class FlutterwavePayoutProvider(PayoutProvider):
         return settings.FLUTTERWAVE_BASE.rstrip("/")
 
     def _http_client(self, timeout: int) -> httpx.Client:
-        """httpx client for Flutterwave calls, routed through the static-IP proxy
-        when configured. FW only bypasses transfer 2FA from a WHITELISTED IP, so
-        on dynamic Render IPs the proxy (a cheap static-IP egress) is what makes
-        payouts work. No proxy set → direct connection (unchanged behaviour)."""
-        proxy = settings.FLUTTERWAVE_TRANSFER_PROXY
-        if proxy:
-            return httpx.Client(timeout=timeout, proxy=proxy)
-        return httpx.Client(timeout=timeout)
+        return flutterwave_client(timeout=timeout)
 
     def _headers(self) -> dict[str, str]:
         if not settings.FLUTTERWAVE_SECRET:

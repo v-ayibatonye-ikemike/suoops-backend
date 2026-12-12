@@ -45,8 +45,21 @@ jobs:
           tests/test_connected_purchase_orders.py
           tests/test_customer_directory_connections.py
           tests/test_purchasing_postgres.py
-          tests/test_youverify_service.py
-          tests/test_youverify_postgres.py
+          tests/test_fastcac_service.py
+          tests/test_fastcac_postgres.py
+          tests/test_invoice_payment_service.py
+          tests/test_online_payments_activation.py
+          tests/test_flutterwave_proxy.py
+          tests/test_flutterwave_seller_settlement.py
+          tests/test_flutterwave_seller_postgres.py
+          tests/test_storefront_checkout_safety.py
+          tests/test_merchant_retention.py
+          tests/test_bank_change_otp.py
+          tests/test_collection_providers.py
+          tests/test_flutterwave_bank_match.py
+          tests/test_escrow.py
+          tests/test_escrow_safety.py
+          tests/test_escrow_batch_payout.py
           tests/test_stock_movement_consistency.py
           tests/test_stock_movement_costs.py
           tests/test_manual_fee_refund.py

@@ -189,8 +189,7 @@ def retention_facts(db: Session, user: User, now: dt.datetime) -> RetentionFacts
         and user.storefront_enabled
         and user.store_status == "active"
         and user.storefront_slug
-        and user.paystack_subaccount_active
-        and user.paystack_subaccount_code
+        and user.online_payments_active
         and user.phone_verified
         and user.storefront_city
         and user.storefront_state

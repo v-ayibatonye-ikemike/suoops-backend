@@ -558,6 +558,17 @@ def _handle_paystack_invoice_pack(payload: dict, db: Session, signature: str | N
     return result
 
 
+def _invoice_requires_escrow(transaction) -> bool:
+    meta = transaction.payment_metadata or {}
+    seller_split = (
+        meta.get("collector") == "flutterwave"
+        and meta.get("settlement_mode") == "seller_split"
+        and isinstance(meta.get("settlement_subaccount"), str)
+        and meta["settlement_subaccount"].startswith("RS_")
+    )
+    return bool(meta.get("collector") and not seller_split)
+
+
 def _invoice_payment_completed(db: Session, invoice_id, transaction) -> bool:
     from app.models.payment_models import PaymentStatus
 
@@ -570,7 +581,7 @@ def _invoice_payment_completed(db: Session, invoice_id, transaction) -> bool:
         return False
     escrow = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).first()
     if escrow is None:
-        return not (transaction and (transaction.payment_metadata or {}).get("collector"))
+        return not (transaction and _invoice_requires_escrow(transaction))
     return escrow.status not in {"pending", "canceled"}
 
 
@@ -621,7 +632,7 @@ def _finalize_invoice_payment(
     try:
         from app.services.escrow_service import activate_escrow_on_payment
 
-        if transaction and (transaction.payment_metadata or {}).get("collector"):
+        if transaction and _invoice_requires_escrow(transaction):
             escrow = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).first()
             if escrow is None:
                 raise RuntimeError("Held payment has no buyer-protection record")
@@ -736,10 +747,11 @@ def _handle_flutterwave_invoice_payment(payload: dict, db: Session, signature: s
         return {"status": "ignored", "event": event_type, "charge_status": data.get("status")}
 
     transaction = db.query(PaymentTransaction).filter(PaymentTransaction.reference == reference).one_or_none()
-    meta = data.get("meta") or {}
-    invoice_id = meta.get("invoice_id") or (
-        (transaction.payment_metadata or {}).get("invoice_id") if transaction else None
-    )
+    if transaction is None or (transaction.payment_metadata or {}).get("collector") != "flutterwave":
+        logger.error("FLW invoice payment has no matching local collection ref=%s", reference)
+        raise HTTPException(status_code=503, detail="Payment collection record unavailable. Contact support.")
+    meta = transaction.payment_metadata or {}
+    invoice_id = meta.get("invoice_id")
     if not invoice_id:
         logger.error("FLW webhook missing invoice_id (ref=%s): %s", reference, meta)
         return {"status": "error", "message": "Missing invoice_id"}
