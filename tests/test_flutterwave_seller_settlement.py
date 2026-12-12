@@ -1,4 +1,4 @@
-"""Ordinary Flutterwave checkout must carry a real merchant settlement split."""
+"""Historical mappings and current platform-balance merchant collections."""
 
 import datetime as dt
 from unittest.mock import Mock, patch
@@ -38,13 +38,13 @@ async def test_flutterwave_invoice_never_initializes_paystack(db_session, monkey
     paystack.assert_not_called()
     payload = flutterwave.return_value.__enter__.return_value.post.call_args.kwargs["json"]
     assert payload["currency"] == "NGN"
-    assert payload["subaccounts"] == [{"id": "RS_fixture", "transaction_charge_type": "flat", "transaction_charge": 0}]
-    assert payload["payment_options"] == "card,banktransfer"
+    assert "subaccounts" not in payload
+    assert payload["payment_options"] == "banktransfer"
     transaction = db_session.query(PaymentTransaction).filter_by(reference=result["reference"]).one()
     assert transaction.provider.value == "flutterwave"
     assert transaction.payment_metadata["collector"] == "flutterwave"
-    assert transaction.payment_metadata["settlement_subaccount"] == "RS_fixture"
-    assert transaction.payment_metadata["settlement_mode"] == "seller_split"
+    assert "settlement_subaccount" not in transaction.payment_metadata
+    assert db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
 
 
 @pytest.fixture
@@ -184,15 +184,17 @@ async def test_flutterwave_hold_never_carries_a_seller_split(db_session, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_failed_merchant_setup_never_creates_payable_transaction(db_session, monkeypatch):
+async def test_missing_storefront_protection_never_creates_payable_transaction(db_session, monkeypatch):
     issuer, invoice = _seed(db_session)
+    invoice.channel = "storefront"
+    db_session.commit()
     monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "flutterwave")
     monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
     with patch(
         "app.services.flutterwave_subaccount_service.FlutterwaveSubaccountService.ensure_subaccount",
         side_effect=FlutterwaveSubaccountError("Unconfirmed bank"),
     ), patch("httpx.Client") as gateway, patch("httpx.AsyncClient") as paystack:
-        with pytest.raises(PaymentInitError, match="Unconfirmed bank"):
+        with pytest.raises(PaymentInitError, match="Buyer protection"):
             await start_invoice_payment(db_session, invoice, issuer)
     gateway.assert_not_called()
     paystack.assert_not_called()
@@ -200,24 +202,24 @@ async def test_failed_merchant_setup_never_creates_payable_transaction(db_sessio
 
 
 @pytest.mark.asyncio
-async def test_default_off_rollout_preserves_legacy_checkout(db_session, monkeypatch):
+async def test_obsolete_split_gate_does_not_change_the_existing_collector(db_session, monkeypatch):
     issuer, invoice = _seed(db_session)
     monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "flutterwave")
     monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
     monkeypatch.setattr(settings, "FLUTTERWAVE_SELLER_SPLITS_ENABLED", False)
     monkeypatch.setattr(settings, "PAYSTACK_SECRET", "fixture-not-a-secret")
     with patch("httpx.Client") as flutterwave, patch("httpx.AsyncClient") as paystack:
-        paystack.return_value.__aenter__.return_value.post.return_value = Mock(
+        flutterwave.return_value.__enter__.return_value.post.return_value = Mock(
             status_code=200,
             json=Mock(
-                return_value={"status": True, "data": {"authorization_url": "https://checkout.paystack.com/fixture"}}
+                return_value={"status": "success", "data": {"link": "https://checkout.flutterwave.com/fixture"}}
             ),
         )
         result = await start_invoice_payment(db_session, invoice, issuer)
-    flutterwave.assert_not_called()
-    paystack.assert_called_once()
+    flutterwave.assert_called_once()
+    paystack.assert_not_called()
     transaction = db_session.query(PaymentTransaction).filter_by(reference=result["reference"]).one()
-    assert transaction.provider == PaymentProvider.PAYSTACK
+    assert transaction.provider == PaymentProvider.FLUTTERWAVE
 
 
 def test_flutterwave_activation_and_disable_do_not_require_paystack(client, db_session, monkeypatch, merchant_gateway):
@@ -232,7 +234,10 @@ def test_flutterwave_activation_and_disable_do_not_require_paystack(client, db_s
     headers = {"Authorization": "Bearer " + create_access_token(str(issuer.id))}
     result = client.post("/invoices/enable-online-payments", headers=headers)
     assert result.status_code == 200, result.text
-    assert result.json()["subaccount_code"] == "RS_fixture"
+    assert result.json()["subaccount_code"] is None
+    db_session.refresh(issuer)
+    assert issuer.online_payments_opt_in
+    merchant_gateway.assert_not_called()
     assert client.get("/invoices/online-payments-status", headers=headers).json()["enabled"]
     assert client.get("/users/me", headers=headers).json()["online_payments_enabled"]
     assert client.post("/invoices/disable-online-payments", headers=headers).status_code == 200
@@ -248,6 +253,7 @@ def test_foreign_card_claim_follows_flutterwave_not_paystack(db_session, monkeyp
     monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
     monkeypatch.setattr(settings, "PAYSTACK_SECRET", None)
     monkeypatch.setattr(settings, "FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED", approved)
+    monkeypatch.setattr(settings, "ESCROW_HOLD_BANK_TRANSFER_ONLY", False)
     monkeypatch.setattr(settings, "PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED", not approved)
     result = _public_invoice_payload(invoice, issuer)
     assert result["online_payments_enabled"]

@@ -790,6 +790,16 @@ def _handle_flutterwave_invoice_payment(payload: dict, db: Session, signature: s
             transaction.amount,
         )
 
+    verified = (status.raw or {}).get("data") or {}
+    if meta.get("requires_provider_settlement"):
+        # Only an authoritative bank-transfer receipt may retain the legacy T+1 gate.
+        transaction.payment_metadata = {
+            **meta,
+            "provider_transaction_id": status.provider_tx_id,
+            "requires_provider_settlement": verified.get("payment_type") != "banktransfer",
+        }
+        db.flush()
+
     # A dedup record can survive a partial finalization commit. Only acknowledge
     # a duplicate once both invoice and protection state are complete.
     duplicate = _record_webhook(db, "flutterwave:invoice_payment", reference, signature)

@@ -35,6 +35,44 @@ class PaymentInitError(Exception):
         self.status_code = status_code
 
 
+def _prepare_invoice_collection(db: Session, invoice, issuer):
+    from app.models import models
+    from app.services.escrow_service import create_order_escrow
+
+    locked = db.query(models.Invoice).filter_by(id=invoice.id).populate_existing().with_for_update().one()
+    issuer = db.query(models.User).filter_by(id=issuer.id).populate_existing().with_for_update().one()
+    from app.services.flutterwave_subaccount_service import split_settlement_frozen
+
+    if not issuer.online_payments_active or split_settlement_frozen(issuer) or not (
+        issuer.bank_name and issuer.account_number and issuer.account_name
+    ):
+        db.rollback()
+        raise PaymentInitError("Online payments are disabled or temporarily paused for this business.", 409)
+    if locked.status in {"paid", "cancelled"}:
+        db.rollback()
+        raise PaymentInitError(f"Invoice is already {locked.status}", 400)
+    if locked.amount is None or locked.amount <= 0:
+        db.rollback()
+        raise PaymentInitError("Invoice has no payable amount", 400)
+    escrow = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=locked.id).first()
+    if escrow is None:
+        if locked.channel == "storefront":
+            db.rollback()
+            raise PaymentInitError("Buyer protection is not ready for this order.", 409)
+        escrow = create_order_escrow(
+            db, invoice=locked, seller=issuer, gross_naira=locked.amount,
+            customer_lat=None, customer_lng=None, no_delivery=True, checkout_fee_kobo=0,
+        )
+    elif escrow.status != "pending":
+        db.rollback()
+        raise PaymentInitError("This checkout is no longer payable. Check its payment status.", 409)
+    if (locked.currency or "NGN").upper() != "NGN" or int(locked.amount * 100) != int(escrow.gross_kobo):
+        db.rollback()
+        raise PaymentInitError("The invoice changed after checkout was prepared. Please contact the business.", 409)
+    db.commit()
+    return escrow
+
+
 async def start_invoice_payment(
     db: Session,
     invoice,
@@ -45,11 +83,10 @@ async def start_invoice_payment(
     """
     Initialize a payment for ``invoice`` on the configured collecting rail.
 
-    When ``hold`` is True (storefront escrow for an untrusted seller), the payment
-    is collected to the SuoOps balance WITHOUT the subaccount split, so the
-    seller's share is held until the buyer-protection window releases it (paid
-    out later via a Transfer). Otherwise it splits to the seller's subaccount and
-    settles normally.
+    Flutterwave collects to the existing platform balance, with a durable payout
+    record before checkout. Storefront protection is preserved. Ordinary invoice
+    checkout adds no platform fee: its manual fee was already paid from the wallet.
+    Paystack-only deployments retain their historical subaccount collection.
 
     ``charge_amount_kobo`` lets the caller charge the buyer MORE than
     ``invoice.amount`` — storefront orders add the platform service fee (and any
@@ -85,26 +122,21 @@ async def start_invoice_payment(
         int(charge_amount_kobo) if charge_amount_kobo is not None and int(charge_amount_kobo) > 0 else int(amount * 100)
     )
 
-    flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and (
-        hold or settings.FLUTTERWAVE_SELLER_SPLITS_ENABLED
-    )
+    flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
     if not (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET):
         raise PaymentInitError("Online payments are not configured", 503)
 
-    subaccount_code = None
-    if flutterwave and not hold:
-        from app.services.flutterwave_subaccount_service import (
-            FlutterwaveSubaccountError,
-            FlutterwaveSubaccountService,
-        )
+    if flutterwave:
+        from app.services.flutterwave_subaccount_service import split_settlement_frozen
 
-        try:
-            subaccount_code = await run_in_threadpool(
-                FlutterwaveSubaccountService(db).ensure_subaccount, issuer, for_checkout=True,
-            )
-        except FlutterwaveSubaccountError as exc:
-            db.rollback()
-            raise PaymentInitError(str(exc), 409) from exc
+        if not settings.ESCROW_ENABLED:
+            raise PaymentInitError("Online merchant payouts are not configured.", 503)
+        if split_settlement_frozen(issuer):
+            raise PaymentInitError("Online payments are paused during the settlement-account security cooldown.", 409)
+        if not hold:
+            escrow = await run_in_threadpool(_prepare_invoice_collection, db, invoice, issuer)
+            charge_kobo = int(escrow.gross_kobo) + int(escrow.fee_kobo) + int(escrow.delivery_fee_kobo or 0)
+        hold = True
     elif not flutterwave and not hold and not (
         issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
     ):
@@ -112,7 +144,7 @@ async def start_invoice_payment(
 
     # Platform commission via the gateway's flat transaction_charge:
     #  - Storefront orders never touch the wallet, so checkout collects the fee.
-    #  - Business invoices already had the 3% debited from the wallet at creation,
+    #  - Business invoices already had their manual fee debited from the wallet,
     #    so checkout takes no additional platform commission.
     from app.utils.feature_gate import platform_fee_kobo
 
@@ -140,7 +172,7 @@ async def start_invoice_payment(
         currency=currency,
         plan_before=issuer_plan,
         plan_after=issuer_plan,
-        provider=PaymentProvider.FLUTTERWAVE if flutterwave and not hold else PaymentProvider.PAYSTACK,
+        provider=PaymentProvider.FLUTTERWAVE if flutterwave else PaymentProvider.PAYSTACK,
         status=PaymentStatus.PENDING,
         customer_email=customer_email,
         customer_phone=customer.phone if customer else None,
@@ -153,41 +185,6 @@ async def start_invoice_payment(
     db.add(transaction)
     db.commit()
 
-    if subaccount_code:
-        from app.services.collections.base import CollectionError
-        from app.services.collections.flutterwave import FlutterwaveCollectionProvider
-
-        meta = dict(transaction.payment_metadata or {})
-        meta.update(
-            collector="flutterwave", settlement_mode="seller_split", settlement_subaccount=subaccount_code,
-        )
-        transaction.payment_metadata = meta
-        db.commit()
-        try:
-            charge = await run_in_threadpool(
-                FlutterwaveCollectionProvider().initialize_split_charge,
-                amount_kobo=charge_kobo,
-                reference=reference,
-                customer_email=customer_email,
-                customer_phone=customer.phone if customer else None,
-                customer_name=getattr(customer, "name", None) if customer else None,
-                callback_url=f"{settings.FRONTEND_URL}/pay/{invoice.invoice_id}?ref={reference}",
-                narration=f"Invoice {invoice.invoice_id}",
-                metadata=meta,
-                subaccount_code=subaccount_code,
-                commission_kobo=commission_kobo,
-            )
-        except CollectionError as exc:
-            transaction.status = PaymentStatus.FAILED
-            db.commit()
-            logger.warning("Flutterwave split checkout unavailable ref=%s error_type=%s", reference, type(exc).__name__)
-            raise PaymentInitError("Payment gateway error. Please try again.", 502) from exc
-        return {
-            "authorization_url": charge.authorization_url,
-            "reference": reference,
-            "amount": float(charge_kobo) / 100,
-        }
-
     # Escrow-hold collections are pluggable (Paystack default, Flutterwave
     # optional): collect the FULL amount to the platform/payout balance so it can
     # be held and released later. The collector is recorded on the transaction so
@@ -198,17 +195,19 @@ async def start_invoice_payment(
         collector = get_collection_provider()
         meta = dict(transaction.payment_metadata or {})
         meta["collector"] = collector.name
+        meta["requires_provider_settlement"] = flutterwave and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY
         transaction.payment_metadata = meta
         db.commit()
         try:
-            charge = collector.initialize_hold_charge(
+            charge = await run_in_threadpool(
+                collector.initialize_hold_charge,
                 amount_kobo=charge_kobo,
                 reference=reference,
                 customer_email=customer_email,
                 customer_phone=customer.phone if customer else None,
                 customer_name=getattr(customer, "name", None) if customer else None,
                 callback_url=f"{settings.FRONTEND_URL}/pay/{invoice.invoice_id}?ref={reference}",
-                narration=f"Storefront order — invoice {invoice.invoice_id}",
+                narration=f"Online payment — invoice {invoice.invoice_id}",
                 metadata={
                     "payment_type": "invoice_payment",
                     "invoice_id": invoice.invoice_id,

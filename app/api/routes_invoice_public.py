@@ -47,9 +47,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         channel=getattr(invoice, "channel", None),
     )
     currency = getattr(invoice, "currency", "NGN") or "NGN"
-    flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and (
-        only_online or settings.FLUTTERWAVE_SELLER_SPLITS_ENABLED
-    )
+    flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
 
     online_enabled = bool(
@@ -60,7 +58,8 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
             else issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
         )
         and currency.upper() == "NGN"
-        and (only_online or not flutterwave or not split_settlement_frozen(issuer))
+        and (not flutterwave or settings.ESCROW_ENABLED)
+        and (not flutterwave or not split_settlement_frozen(issuer))
     )
     return {
         "invoice_id": invoice.invoice_id,
@@ -80,7 +79,8 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "account_name": None if only_online else getattr(issuer, "account_name", None),
         "online_payments_enabled": online_enabled,
         "international_cards_available": bool(
-            online_enabled and not only_online and (
+            online_enabled and (not only_online or flutterwave)
+            and (not flutterwave or not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY) and (
                 settings.FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED
                 if flutterwave else settings.PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED
             )

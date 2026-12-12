@@ -52,6 +52,8 @@ jobs:
           tests/test_activation_state.py
           tests/test_flutterwave_proxy.py
           tests/test_flutterwave_seller_settlement.py
+          tests/test_flutterwave_existing_flow.py
+          tests/test_flutterwave_settlements.py
           tests/test_flutterwave_seller_postgres.py
           tests/test_storefront_checkout_safety.py
           tests/test_merchant_retention.py

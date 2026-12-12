@@ -103,3 +103,64 @@ def test_legacy_schema_upgrade_and_downgrade_preserve_provider_history():
                 conn.commit()
     finally:
         engine.dispose()
+
+
+def test_platform_collection_opt_in_migration_preserves_existing_users(request):
+    sessions, engine = request.getfixturevalue("postgres")
+    with sessions() as db:
+        db.add(User(name="Existing Merchant"))
+        db.commit()
+    path = Path(__file__).parents[1] / "alembic" / "versions" / "20261212_online_collection_opt_in.py"
+    spec = importlib.util.spec_from_file_location("online_collection_migration", path)
+    assert spec is not None and spec.loader is not None
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    with engine.begin() as conn:
+        conn.execute(text('ALTER TABLE "user" DROP COLUMN online_payments_opt_in'))
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade()
+            assert conn.execute(text('SELECT online_payments_opt_in FROM "user"')).scalar() is False
+            migration.downgrade()
+            assert "online_payments_opt_in" not in {c["name"] for c in inspect(conn).get_columns("user")}
+            migration.upgrade()
+
+
+def test_parallel_invoice_checkout_reuses_one_zero_fee_payout_record(request):
+    from app.models.models import Customer, Invoice
+    from app.services.invoice_payment_service import _prepare_invoice_collection
+
+    sessions, _ = request.getfixturevalue("postgres")
+    with sessions() as db:
+        user = User(
+            name="Online Merchant",
+            bank_name="Fixture Bank",
+            account_number="0123456789",
+            account_name="OWNER",
+            online_payments_opt_in=True,
+        )
+        customer = Customer(name="Buyer")
+        db.add_all([user, customer])
+        db.flush()
+        invoice = Invoice(
+            invoice_id="INV-PARALLEL-ONLINE",
+            issuer_id=user.id,
+            customer_id=customer.id,
+            amount=10000,
+            currency="NGN",
+            status="pending",
+            channel="whatsapp",
+        )
+        db.add(invoice)
+        db.commit()
+        owner_id, invoice_id = user.id, invoice.id
+    barrier = Barrier(2)
+
+    def run(_):
+        with sessions() as db:
+            invoice, owner = db.get(Invoice, invoice_id), db.get(User, owner_id)
+            barrier.wait(timeout=20)
+            return _prepare_invoice_collection(db, invoice, owner).id
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(run, range(2)))
+    assert ids[0] == ids[1]

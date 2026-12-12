@@ -7,7 +7,6 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Re
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from starlette.concurrency import run_in_threadpool
 
 from app.api.dependencies import get_data_owner_id
 from app.api.rate_limit import limiter
@@ -74,7 +73,6 @@ async def enable_online_payments(
     from app.core.config import settings
     from app.services.flutterwave_subaccount_service import (
         FlutterwaveSubaccountError,
-        FlutterwaveSubaccountService,
     )
     from app.services.paystack_subaccount_service import (
         PaystackSubaccountService,
@@ -82,8 +80,12 @@ async def enable_online_payments(
     )
 
     try:
-        if settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" and settings.FLUTTERWAVE_SELLER_SPLITS_ENABLED:
-            code = await run_in_threadpool(FlutterwaveSubaccountService(db).ensure_subaccount, user)
+        if settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave":
+            if not settings.FLUTTERWAVE_SECRET or not settings.ESCROW_ENABLED:
+                raise HTTPException(status_code=503, detail="Online payments are not configured.")
+            user.online_payments_opt_in = True
+            db.commit()
+            code = None
         else:
             code = await PaystackSubaccountService(db).ensure_subaccount(user)
     except (SubaccountError, FlutterwaveSubaccountError) as exc:
@@ -110,6 +112,7 @@ def disable_online_payments(
         raise HTTPException(status_code=404, detail="User not found")
     user.paystack_subaccount_active = False
     user.flutterwave_subaccount_active = False
+    user.online_payments_opt_in = False
     db.commit()
     return OnlinePaymentsUpdateOut(
         enabled=False,

@@ -239,6 +239,7 @@ def cancel_stale_pending_orders(self: Task) -> dict[str, Any]:
             .filter(
                 StorefrontOrderEscrow.status == "pending",
                 StorefrontOrderEscrow.created_at < cutoff,
+                Invoice.channel == "storefront",
                 Invoice.status != "paid",
             )
             .limit(500)
