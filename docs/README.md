@@ -96,6 +96,11 @@ there is no new monthly verification subscription.
   The identity fee is **reserved**, not charged, at link creation; ID submission
   makes it billable, including no-match. Unused cancelled/expired links release
   the reservation only after authoritative provider confirmation.
+- Before reserving identity fees, match the current account name to the legal
+  first and last names and the business profile to the CAC name (ignore case
+  and extra spaces only). The approval fingerprint now includes the personal
+  name; older approvals require re-verification. Only current approval earns
+  the storefront badge. Tax ID is optional; local transfers remain available.
 - Keep `NINJA_ENABLED=false` until SuoOps has live provider approval, a live
   `sk_` key, approved `vf_` flow, and a per-flow signing secret of at least
   32 characters. The flow must require NIN, exact business-sourced legal names,

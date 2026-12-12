@@ -16,7 +16,13 @@ from app.core.config import settings
 from app.core.encryption import decrypt_value, encrypt_value
 from app.models.models import MerchantVerification, User
 from app.services.fastcac_service import verification_options
-from app.services.merchant_payment_policy import merchant_verified, payout_fingerprint, utc
+from app.services.merchant_payment_policy import (
+    business_matches,
+    merchant_verified,
+    payout_fingerprint,
+    profile_name,
+    utc,
+)
 from app.services.ninja_identity import (
     IdentityFlow,
     IdentitySnapshot,
@@ -50,6 +56,9 @@ def verification_status(db: Session, user: User) -> dict:
         "available": configured(),
         "cac_available": verification_options()["cac"]["available"],
         "business_verified": bool(profile and profile.cac_verified),
+        "business_matches": business_matches(user),
+        "profile_name": user.name,
+        "profile_business": user.business_name,
         "registered_name": profile.cac_registered_name if profile and profile.cac_verified else None,
         "cac_fee_kobo": settings.FASTCAC_CAC_COST_KOBO,
         "identity_fee_kobo": settings.NINJA_IDENTITY_FEE_KOBO,
@@ -73,6 +82,13 @@ def verification_status(db: Session, user: User) -> dict:
             "before card access; crypto needs separate provider approval."
         ),
     }
+
+
+def _require_profile_match(user: User, legal_name: str) -> None:
+    if not business_matches(user):
+        raise VerificationError("Your profile business name must match the registered CAC name.", 409)
+    if not profile_name(user.name) or profile_name(user.name) != profile_name(legal_name):
+        raise VerificationError("Your legal first and last names must match your registration profile.", 409)
 
 
 def start_verification(
@@ -115,6 +131,7 @@ def start_verification(
     if not profile or not profile.cac_verified or not profile.rc_number or not profile.cac_registered_name:
         db.rollback()
         raise VerificationError("Verify the business CAC registration first.", 409)
+    _require_profile_match(user, " ".join(names))
     if not (user.bank_name and user.account_number and user.account_name):
         db.rollback()
         raise VerificationError("Save your business payout account before verification.", 409)
@@ -291,6 +308,7 @@ async def verify_payout_bank(db: Session, user: User, legal_name: str) -> str:
     profile = user.tax_profile
     if not profile or not profile.cac_verified or not profile.cac_registered_name or not profile.rc_number:
         raise VerificationError("Verify the business CAC registration first.", 409)
+    _require_profile_match(user, legal_name)
     if not (user.bank_name and user.account_number and user.account_name):
         raise VerificationError("Save your payout account first.", 409)
     fingerprint = payout_fingerprint(user)
@@ -339,7 +357,7 @@ def review_verification(
         attempt.status != "review" or not attempt.identity_verified_at
         or not attempt.expires_at or utc(attempt.expires_at) <= datetime.now(timezone.utc)
         or attempt.fee_reserved_kobo or attempt.payout_fingerprint != payout_fingerprint(user)
-        or not user.tax_profile or not user.tax_profile.cac_verified or user.flagged_for_review
+        or not business_matches(user) or user.flagged_for_review
     ):
         db.rollback()
         raise VerificationError(

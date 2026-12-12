@@ -999,11 +999,12 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
 
     from app.services.collections.flutterwave import international_cards_available
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
-    from app.services.merchant_payment_policy import merchant_cards_available
+    from app.services.merchant_payment_policy import merchant_cards_available, merchant_verified
 
     return {
         "slug": slug.lower(),
         "business_name": owner.business_name or owner.name,
+        "merchant_verified": merchant_verified(owner),
         "description": owner.storefront_description,
         "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL),
         "storefront_cover_url": _presign(owner.storefront_cover_url, expires_in=_PUBLIC_ASSET_TTL),

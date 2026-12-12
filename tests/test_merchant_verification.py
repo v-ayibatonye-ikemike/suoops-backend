@@ -50,6 +50,8 @@ def merchant(db_session, monkeypatch, flow):
     }.items():
         monkeypatch.setattr(settings, key, value)
     user, invoice = _seed(db_session)
+    user.name = "Owner Person"
+    user.business_name = "Owner Biz"
     user.wallet_balance_kobo = 100000
     user.account_name = "OWNER BIZ"
     profile = TaxProfile(
@@ -192,7 +194,32 @@ def test_foreign_or_sandbox_result_cannot_consume_reservation(db_session, mercha
     assert attempt.fee_reserved_kobo == 30000
 
 
+@pytest.mark.parametrize("field,value", [
+    ("name", "Another Person"), ("name", "Owner"), ("business_name", "Other Biz"), ("business_name", ""),
+])
+def test_profile_mismatch_before_reservation(db_session, merchant, field, value):
+    setattr(merchant.user, field, value)
+    db_session.commit()
+    with pytest.raises(VerificationError, match="profile"):
+        begin(db_session, merchant)
+    merchant.gateway.create_link.assert_not_called()
+    assert merchant.user.wallet_balance_kobo == 100000
+
+
+def test_registration_change_blocks_review(db_session, merchant, flow):
+    merchant.user.name = "  OWNER   Person "
+    db_session.commit()
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    merchant.user.name = "Other Person"
+    db_session.commit()
+    with pytest.raises(VerificationError, match="unchanged"):
+        approve(db_session, merchant, attempt)
+    assert not merchant_verified(merchant.user)
+
+
 @pytest.mark.parametrize("attribute,value", [
+    ("name", "Another Person"),
     ("account_number", "9876543210"), ("account_name", "ANOTHER OWNER"), ("business_name", "Another Business"),
     ("flagged_for_review", True),
 ])
@@ -205,6 +232,25 @@ def test_account_or_business_change_revokes_card_capability(db_session, merchant
     setattr(merchant.user, attribute, value)
     assert not merchant_verified(merchant.user)
     assert not merchant_cards_available(merchant.user)
+
+
+def test_storefront_badge_follows_profile_approval(client, db_session, merchant, flow):
+    merchant.user.storefront_slug = "profile-check"
+    merchant.user.storefront_enabled = True
+    merchant.user.store_status = "active"
+    db_session.commit()
+    url = "/public/store/profile-check"
+    assert client.get(url).json()["merchant_verified"] is False
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    approve(db_session, merchant, attempt)
+    assert client.get(url).json()["merchant_verified"] is True
+    merchant.user.name = "Another Person"
+    db_session.commit()
+    result = client.get(url)
+    assert result.status_code == 200
+    assert result.json()["merchant_verified"] is False
+    assert result.json()["international_cards_available"] is False
 
 
 def test_cancelling_unused_link_releases_reservation_once(db_session, merchant, flow):
