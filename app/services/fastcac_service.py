@@ -17,9 +17,10 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import log_audit_event
 from app.core.config import settings
-from app.core.exceptions import InvalidCACError, LookupBalanceExhaustedError, ServiceUnavailableError
+from app.core.exceptions import InvalidCACError, LookupBalanceExhaustedError, ServiceUnavailableError, TaxError
 from app.models.models import User
 from app.models.tax_models import TaxProfile
+from app.services.merchant_payment_policy import business_names_match, profile_name
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +118,15 @@ class FastCACClient:
         return RegistrationMatch(record, result.transaction_id, result.amount_charged)
 
 
+class BusinessNameMismatch(TaxError):
+    def __init__(self) -> None:
+        super().__init__(
+            message="Your profile business name must match the full CAC registered name, including any "
+                    "suffix. Check your profile and registration number. No wallet charge was made.",
+            code="TAX304", status_code=409,
+        )
+
+
 def verify_business_cac(
     db: Session,
     user_id: int,
@@ -143,8 +153,14 @@ def verify_business_cac(
         )
         if profile is None:
             raise ValueError("Save your tax profile before checking registration.")
-        if profile.cac_verified and profile.rc_number == identifier:
+        if not profile_name(user.business_name):
             db.rollback()
+            raise BusinessNameMismatch()
+        if profile.cac_verified and profile.rc_number == identifier and profile.cac_verified_at:
+            matches = business_names_match(user.business_name, profile.cac_registered_name)
+            db.rollback()
+            if not matches:
+                raise BusinessNameMismatch()
             return VerificationResult(profile, 0)
         fee = settings.FASTCAC_CAC_COST_KOBO
         if not _configured():
@@ -158,7 +174,9 @@ def verify_business_cac(
         consent_at = datetime.now(timezone.utc).isoformat()
         try:
             match = (client or FastCACClient()).verify_cac(identifier)
-        except (InvalidCACError, ServiceUnavailableError):
+            if not business_names_match(user.business_name, match.record.name):
+                raise BusinessNameMismatch()
+        except (BusinessNameMismatch, InvalidCACError, ServiceUnavailableError):
             db.commit()
             raise
         user.wallet_balance_kobo = balance - fee

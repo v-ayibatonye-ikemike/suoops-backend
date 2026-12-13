@@ -17,6 +17,7 @@ from typing import Dict, Optional
 from sqlalchemy.orm import Session
 
 from app.models.tax_models import BusinessSize, MonthlyTaxReport, TaxProfile
+from app.services.merchant_payment_policy import business_matches
 
 logger = logging.getLogger(__name__)
 
@@ -208,7 +209,7 @@ class TaxProfileService:
                 "vat_apply_to": profile.vat_apply_to or "all",
                 "withholding_vat_applies": profile.withholding_vat_applies or False,
                 "rc_number": profile.rc_number,
-                "cac_verified": profile.cac_verified or False,
+                "cac_verified": bool(profile.cac_verified and business_matches(profile.user)),
                 "cac_registered_name": profile.cac_registered_name,
             },
             "tax_benefits": self._get_tax_benefits(profile),

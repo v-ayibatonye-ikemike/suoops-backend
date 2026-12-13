@@ -51,7 +51,8 @@ def db():
     Base.metadata.create_all(engine)
     with sessionmaker(bind=engine, expire_on_commit=False)() as session:
         user = User(
-            phone="+2348000000001", email="verification@example.test", name="Test Business", wallet_balance_kobo=100_000
+            phone="+2348000000001", email="verification@example.test", name="Test Business",
+            business_name=" ACME  nigeria Ltd ", wallet_balance_kobo=100_000,
         )
         session.add(user)
         session.flush()
@@ -324,6 +325,45 @@ def test_api_quote_cac_result_and_zero_charge_replay(db, provider, api):
     replay = api.post("/tax/profile/verify-cac", json=body)
     assert replay.status_code == 200
     assert replay.json()["charged_kobo"] == 0
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.parametrize("path", ["/tax/profile/verify-cac", "/merchant-verification/cac"])
+def test_wrong_company_rejected_before_wallet_charge(db, provider, api, path):
+    provider.body["data"][0]["name"] = "Acme Nigeria"
+    response = api.post(path, json={"consent": True, "expected_fee_kobo": FEE, "rc_number": CAC})
+    assert response.status_code == 409, response.text
+    assert "business name" in response.text
+    assert len(provider.requests) == 1
+    assert_uncharged(db)
+    assert db.query(TaxProfile).one().rc_number is None
+
+
+@pytest.mark.parametrize("name", [None, "   "])
+def test_missing_business_name_stops_before_lookup(db, provider, name):
+    db.query(User).one().business_name = name
+    db.commit()
+    with pytest.raises(service.BusinessNameMismatch):
+        verify(db)
+    assert not provider.requests
+    assert_uncharged(db)
+
+
+def test_saved_mismatch_not_verified_or_recharged(db, provider, api):
+    verify(db)
+    user = db.query(User).one()
+    user.business_name = "Other Limited"
+    db.commit()
+    with pytest.raises(service.BusinessNameMismatch):
+        verify(db)
+    assert len(provider.requests) == 1
+    assert user.wallet_balance_kobo == 100_000 - FEE
+    assert not TaxProfileService(db).get_tax_summary(user.id)["registration"]["cac_verified"]
+    status = api.get("/merchant-verification").json()
+    assert status["cac_mismatch"] and not status["business_verified"] and not status["eligible"]
+    user.business_name = "Acme Nigeria Ltd"
+    db.commit()
+    assert verify(db).charged_kobo == 0
     assert len(provider.requests) == 1
 
 

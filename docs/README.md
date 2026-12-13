@@ -57,8 +57,12 @@ check, monitoring, registration or Tax ID operation is performed.
   `GET /tax/profile/verification-options` supplies availability and the quote.
   `POST /tax/profile/verify-cac` requires `rc_number`, `consent: true` and
   `expected_fee_kobo`. Release the backend before the matching frontend.
-- Only one exact register-prefix **and** number match with a registered name
-  and transaction reference counts. Supported registers are BN, RC, IT, LP and
+- Require one exact register-prefix and number match, a transaction reference,
+  and the full saved business name including suffixes. Ignore case and repeated
+  or surrounding whitespace only. Reject missing names before lookup and mismatches
+  before merchant debit (HTTP 409). Recheck saved records on replay and display;
+  a profile rename cannot retain verified status under a different business name.
+  Supported registers are BN, RC, IT, LP and
   LLP. Name-only, fuzzy and first-result matching are not accepted. An incomplete
   search without an exact match is unconfirmed, not proof of non-registration.
 - This confirms a CAC record exists, not ownership, active status, VAT
