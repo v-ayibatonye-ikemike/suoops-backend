@@ -27,7 +27,7 @@ from sqlalchemy import (
     Numeric,
     String,
 )
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base_class import Base
 
@@ -75,17 +75,17 @@ class TaxProfile(Base):
     tin_verified = Column(Boolean, default=False)
     vat_verified = Column(Boolean, default=False)
     verification_status = Column(String(20), default="pending")  # pending, verified, failed
-    verification_attempts = Column(Integer, default=0)
-    last_verification_at = Column(DateTime, nullable=True)
+    verification_attempts: Mapped[int | None] = mapped_column(Integer, default=0, nullable=True)
+    last_verification_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     vat_registered = Column(Boolean, default=False)
     vat_registration_number = Column(String(20), nullable=True)
 
     # CAC registration. Distinct from tin_verified: this confirms the business is a
     # formally registered legal entity, which is itself a meaningful signal
     # even for businesses too small to be VAT-registered.
-    rc_number = Column(String(20), nullable=True, index=True)
+    rc_number: Mapped[str | None] = mapped_column(String(20), nullable=True, index=True)
     cac_verified = Column(Boolean, default=False)
-    cac_registered_name = Column(String(200), nullable=True)
+    cac_registered_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     cac_verified_at = Column(DateTime, nullable=True)
 
     # Business type (for reporting clarity only, not enforcement)

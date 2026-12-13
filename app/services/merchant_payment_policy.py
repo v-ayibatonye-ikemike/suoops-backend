@@ -19,13 +19,16 @@ def profile_name(value: str | None) -> str:
     return " ".join((value or "").casefold().split())
 
 
+def business_names_match(business_name: str | None, registered_name: str | None) -> bool:
+    business = profile_name(business_name)
+    return bool(business and isinstance(registered_name, str) and business == profile_name(registered_name))
+
+
 def business_matches(user: User) -> bool:
     profile = user.tax_profile
     if not profile or not profile.cac_verified or not profile.rc_number or not profile.cac_verified_at:
         return False
-    business = profile_name(user.business_name)
-    registered = profile.cac_registered_name
-    return bool(business and isinstance(registered, str) and business == profile_name(registered))
+    return business_names_match(user.business_name, profile.cac_registered_name)
 
 
 def payout_fingerprint(user: User) -> str:

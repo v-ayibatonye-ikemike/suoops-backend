@@ -26,6 +26,7 @@ def prepare(request, monkeypatch):
     sessions, _ = request.getfixturevalue("postgres")
     owner = merchant(sessions, FEE)
     with sessions() as db:
+        db.query(User).filter_by(id=owner).update({"business_name": "Test Business"})
         db.add(TaxProfile(user_id=owner, tin="1234567890123"))
         db.commit()
     monkeypatch.setattr(settings, "FASTCAC_ENABLED", True)

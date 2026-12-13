@@ -55,6 +55,7 @@ def verification_status(db: Session, user: User) -> dict:
     attempt = latest_attempt(db, user.id)
     profile = user.tax_profile
     tier = merchant_tier(user)
+    matched = business_matches(user)
     order_limit, held_limit = collection_limits(db, user)
     return {
         "tier": tier,
@@ -62,8 +63,9 @@ def verification_status(db: Session, user: User) -> dict:
         "held_limit_naira": held_limit,
         "available": configured(),
         "cac_available": verification_options()["cac"]["available"],
-        "business_verified": bool(profile and profile.cac_verified),
-        "business_matches": business_matches(user),
+        "business_verified": matched,
+        "business_matches": matched,
+        "cac_mismatch": bool(profile and profile.cac_verified and not matched),
         "profile_name": user.name,
         "profile_business": user.business_name,
         "registered_name": profile.cac_registered_name if profile and profile.cac_verified else None,

@@ -1146,12 +1146,13 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
 
     # ── 4. Tax / VAT compliance signal (15%) ──────────────────────────
     from app.models.tax_models import MonthlyTaxReport, TaxProfile
+    from app.services.merchant_payment_policy import business_matches
 
     tax_profile = db.query(TaxProfile).filter(TaxProfile.user_id == user_id).first()
     has_tax_report = db.query(MonthlyTaxReport.id).filter(MonthlyTaxReport.user_id == user_id).first() is not None
     vat_registered = bool(tax_profile.vat_registered) if tax_profile else False
     tin_verified = bool(tax_profile.tin_verified) if tax_profile else False
-    cac_verified = bool(tax_profile.cac_verified) if tax_profile else False
+    cac_verified = bool(tax_profile and tax_profile.cac_verified and business_matches(tax_profile.user))
     mono_verified = tin_verified or cac_verified
     # VAT registration isn't required below Nigeria's ₦25M threshold, so
     # being unregistered is NOT penalised — only evidence of active
@@ -1340,7 +1341,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
             "business_size": tax_profile.business_size if tax_profile else None,
             "tin_verified": tin_verified,
             "cac_verified": cac_verified,
-            "cac_registered_name": tax_profile.cac_registered_name if tax_profile else None,
+            "cac_registered_name": tax_profile.cac_registered_name if cac_verified and tax_profile else None,
         },
         "activity_mix": {
             "billed_invoice_count": billed_row[0] or 0,
