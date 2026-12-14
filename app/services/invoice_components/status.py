@@ -98,6 +98,7 @@ class InvoiceStatusMixin:
                 selectinload(models.Invoice.lines),  # Load lines for inventory processing
             )
             .filter(models.Invoice.invoice_id == invoice_id, models.Invoice.issuer_id == issuer_id)
+            .with_for_update(of=models.Invoice)
             .one_or_none()
         )
         if not invoice:
@@ -106,6 +107,12 @@ class InvoiceStatusMixin:
         previous_status = invoice.status
         if previous_status == status:
             return invoice
+
+        if not via_online and (invoice.currency or "").upper() == "USD":
+            from app.services.usd_checkout import checkout_reserved
+
+            if checkout_reserved(self.db, invoice.id):
+                raise ValueError("A Paystack checkout is already reserved for this invoice. Contact support.")
 
         # ── Invoice status state machine ─────────────────────────────
         # pending             → awaiting_confirmation, paid, cancelled
@@ -315,6 +322,12 @@ class InvoiceStatusMixin:
 
         if invoice.status in {"paid", "awaiting_confirmation"}:
             return invoice
+
+        if (invoice.currency or "").upper() == "USD":
+            from app.services.usd_checkout import checkout_reserved
+
+            if checkout_reserved(self.db, invoice.id):
+                raise ValueError("A Paystack checkout is already reserved for this invoice.")
 
         if invoice.status != "pending":
             raise InvalidInvoiceStatusError(

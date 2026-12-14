@@ -251,6 +251,7 @@ class InvoicePublicOut(BaseModel):
     # True when the issuer has an active Paystack subaccount (can be paid online).
     online_payments_enabled: bool = False
     international_cards_available: bool = False
+    usd_ngn_checkout_available: bool = False
     merchant_verified: bool = False
     merchant_tier: Literal["basic", "identity", "business"] = "basic"
     # True for storefront orders that must be paid online (bank transfer hidden).

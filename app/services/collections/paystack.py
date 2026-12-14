@@ -57,6 +57,7 @@ class PaystackCollectionProvider(CollectionProvider):
                 init_body = {
                     "email": customer_email,
                     "amount": int(amount_kobo),  # kobo
+                    "currency": "NGN",
                     "reference": reference,
                     "callback_url": callback_url,
                     "metadata": metadata,
