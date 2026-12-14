@@ -70,10 +70,24 @@ def merchant_verified(user: User) -> bool:
     return merchant_tier(user) == "business"
 
 
+def merchant_collection_provider(user: User) -> Literal["flutterwave", "paystack"]:
+    trusted_provider = settings.ESCROW_TRUSTED_COLLECTOR_PROVIDER
+    if trusted_provider and merchant_verified(user):
+        return trusted_provider
+    return "flutterwave" if settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave" else "paystack"
+
+
+def merchant_uses_platform_balance(user: User) -> bool:
+    """Keep automatic rail changes independent of provider-specific subaccounts."""
+    return bool(
+        settings.ESCROW_TRUSTED_COLLECTOR_PROVIDER or merchant_collection_provider(user) == "flutterwave"
+    )
+
+
 def merchant_cards_available(user: User) -> bool:
     approved = (
         settings.FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED
-        if settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
+        if merchant_collection_provider(user) == "flutterwave"
         else settings.PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED
     )
     return bool(not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY and approved and merchant_verified(user))

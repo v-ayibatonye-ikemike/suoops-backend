@@ -1,6 +1,6 @@
 """Flutterwave collector — collects to the FW payout balance so funds are held
-there (v3 Standard payments). Off unless ``ESCROW_COLLECTOR_PROVIDER`` is
-``flutterwave`` and ``FLUTTERWAVE_SECRET`` is set.
+there (v3 Standard payments). Selected by the default or trusted-merchant
+collection policy; requires ``FLUTTERWAVE_SECRET``.
 """
 
 from __future__ import annotations

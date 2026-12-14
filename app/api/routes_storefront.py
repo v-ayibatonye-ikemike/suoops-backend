@@ -1002,9 +1002,14 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
     address_parts = [owner.storefront_address, owner.storefront_city, owner.storefront_state]
     full_address = ", ".join(p for p in address_parts if p) or None
 
-    from app.services.collections.flutterwave import international_cards_available
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
-    from app.services.merchant_payment_policy import merchant_cards_available
+    from app.services.merchant_payment_policy import merchant_cards_available, merchant_collection_provider
+
+    flutterwave = merchant_collection_provider(owner) == "flutterwave"
+    provider_ready = bool(
+        settings.ESCROW_ENABLED
+        and (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
+    )
 
     return {
         "slug": slug.lower(),
@@ -1016,7 +1021,7 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         "online_payments_enabled": owner.online_payments_active,
         "international_cards_available": bool(
             owner.online_payments_active and not split_settlement_frozen(owner)
-            and international_cards_available() and merchant_cards_available(owner)
+            and provider_ready and merchant_cards_available(owner)
         ),
         "whatsapp_url": _wa_url(owner),
         "announcement": owner.storefront_announcement,

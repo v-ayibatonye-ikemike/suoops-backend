@@ -74,14 +74,20 @@ async def enable_online_payments(
     from app.services.flutterwave_subaccount_service import (
         FlutterwaveSubaccountError,
     )
+    from app.services.merchant_payment_policy import merchant_collection_provider, merchant_uses_platform_balance
     from app.services.paystack_subaccount_service import (
         PaystackSubaccountService,
         SubaccountError,
     )
 
     try:
-        if settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave":
-            if not settings.FLUTTERWAVE_SECRET or not settings.ESCROW_ENABLED:
+        if merchant_uses_platform_balance(user):
+            secret = (
+                settings.FLUTTERWAVE_SECRET
+                if merchant_collection_provider(user) == "flutterwave"
+                else settings.PAYSTACK_SECRET
+            )
+            if not secret or not settings.ESCROW_ENABLED:
                 raise HTTPException(status_code=503, detail="Online payments are not configured.")
             user.online_payments_opt_in = True
             db.commit()

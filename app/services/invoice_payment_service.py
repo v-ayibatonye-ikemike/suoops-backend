@@ -1,7 +1,7 @@
 """
 Shared invoice online-payment service.
 
-Single source of truth for merchant checkout on the configured collection rail.
+Single source of truth for merchant checkout on the selected merchant collection rail.
 Reused by public invoice links, storefront checkout and WhatsApp. Wallet funding
 and manual invoice fees remain separate from customer collections.
 """
@@ -21,7 +21,12 @@ from app.models.payment_models import (
     PaymentStatus,
     PaymentTransaction,
 )
-from app.services.merchant_payment_policy import merchant_cards_available
+from app.services.merchant_payment_policy import (
+    merchant_cards_available,
+    merchant_collection_provider,
+    merchant_tier,
+    merchant_uses_platform_balance,
+)
 from app.services.paystack_http import paystack_async_client
 
 logger = logging.getLogger(__name__)
@@ -36,7 +41,7 @@ class PaymentInitError(Exception):
         self.status_code = status_code
 
 
-def _prepare_invoice_collection(db: Session, invoice, issuer, *, split: bool = False):
+def _prepare_invoice_collection(db: Session, invoice, issuer, *, collector_name: str, split: bool = False):
     from app.models import models
     from app.services.escrow_service import (
         collection_limit_error,
@@ -49,6 +54,10 @@ def _prepare_invoice_collection(db: Session, invoice, issuer, *, split: bool = F
     issuer = lock_collection_seller(db, issuer.id)
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
 
+    db.expire(issuer, ["merchant_verifications", "tax_profile"])
+    if merchant_collection_provider(issuer) != collector_name:
+        db.rollback()
+        raise PaymentInitError("Merchant payment eligibility changed. Please retry checkout.", 409)
     if (
         locked.issuer_id != issuer.id
         or not issuer.online_payments_active
@@ -117,7 +126,8 @@ async def start_invoice_payment(
     Flutterwave collects to the existing platform balance, with a durable payout
     record before checkout. Storefront protection is preserved. Ordinary invoice
     checkout adds no platform fee: its manual fee was already paid from the wallet.
-    Paystack-only deployments retain their historical subaccount collection.
+    Legacy Paystack-only deployments retain their historical subaccount collection.
+    Trust-routed collections on either rail retain platform-balance protection.
 
     ``charge_amount_kobo`` lets the caller charge the buyer MORE than
     ``invoice.amount`` — storefront orders add the platform service fee (and any
@@ -153,23 +163,30 @@ async def start_invoice_payment(
         int(charge_amount_kobo) if charge_amount_kobo is not None and int(charge_amount_kobo) > 0 else int(amount * 100)
     )
 
-    flutterwave = settings.ESCROW_COLLECTOR_PROVIDER == "flutterwave"
+    collector_name = merchant_collection_provider(issuer)
+    flutterwave = collector_name == "flutterwave"
+    platform_balance = merchant_uses_platform_balance(issuer)
     if not (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET):
         raise PaymentInitError("Online payments are not configured", 503)
 
-    if flutterwave:
+    if platform_balance:
         from app.services.flutterwave_subaccount_service import split_settlement_frozen
 
         if not settings.ESCROW_ENABLED:
             raise PaymentInitError("Online merchant payouts are not configured.", 503)
         if split_settlement_frozen(issuer):
             raise PaymentInitError("Online payments are paused during the settlement-account security cooldown.", 409)
-    elif not flutterwave and not hold and not (
+    elif not hold and not (
         issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
     ):
         raise PaymentInitError("This business needs to enable its settlement account.", 409)
 
-    escrow = await run_in_threadpool(_prepare_invoice_collection, db, invoice, issuer, split=not (flutterwave or hold))
+    escrow = await run_in_threadpool(
+        _prepare_invoice_collection, db, invoice, issuer,
+        collector_name=collector_name, split=not (platform_balance or hold),
+    )
+    if merchant_collection_provider(issuer) != collector_name:
+        raise PaymentInitError("Merchant payment eligibility changed. Please retry checkout.", 409)
     hold = escrow is not None
     amount = invoice.amount
     if escrow is not None:
@@ -216,6 +233,8 @@ async def start_invoice_payment(
             "payment_type": "invoice_payment",
             "invoice_id": invoice.invoice_id,
             "issuer_id": issuer.id,
+            "collector": collector_name,
+            "merchant_tier": merchant_tier(issuer),
         },
     )
     db.add(transaction)
@@ -226,9 +245,9 @@ async def start_invoice_payment(
     # be held and released later. The collector is recorded on the transaction so
     # a refund follows the same rail.
     if hold:
-        from app.services.collections import CollectionError, get_collection_provider
+        from app.services.collections import CollectionError, get_collection_provider_named
 
-        collector = get_collection_provider()
+        collector = get_collection_provider_named(collector_name)
         meta = dict(transaction.payment_metadata or {})
         meta["collector"] = collector.name
         meta["requires_provider_settlement"] = flutterwave and cards_allowed

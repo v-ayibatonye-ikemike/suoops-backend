@@ -1,3 +1,5 @@
+import pytest
+
 from app.core.security import create_access_token
 from app.models import models
 from app.services.paystack_subaccount_service import PaystackSubaccountService
@@ -57,3 +59,22 @@ def test_online_payment_activation_requires_verified_bank_details(client, db_ses
 
     assert response.status_code == 400
     assert "settlement account" in response.json()["detail"].lower()
+
+
+@pytest.mark.parametrize("provider", ["flutterwave", "paystack"])
+def test_routed_activation_uses_neutral_opt_in(client, db_session, monkeypatch, provider):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", provider)
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", "flutterwave")
+    monkeypatch.setattr(settings, "ESCROW_ENABLED", True)
+    monkeypatch.setattr(settings, f"{provider.upper()}_SECRET", "fixture-not-a-secret")
+    user = _create_user(db_session)
+    headers = {"Authorization": "Bearer " + create_access_token(str(user.id))}
+    response = client.post("/invoices/enable-online-payments", headers=headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["subaccount_code"] is None
+    db_session.refresh(user)
+    assert user.online_payments_opt_in
+    assert user.online_payments_active
+    assert not user.paystack_subaccount_code

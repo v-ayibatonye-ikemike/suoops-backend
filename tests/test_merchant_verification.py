@@ -11,6 +11,7 @@ from app.models.models import MerchantVerification, User
 from app.models.tax_models import TaxProfile
 from app.services.merchant_payment_policy import (
     merchant_cards_available,
+    merchant_collection_provider,
     merchant_tier,
     merchant_verified,
     payout_fingerprint,
@@ -106,7 +107,9 @@ def approve(db, merchant, attempt):
 
 
 @pytest.mark.asyncio
-async def test_personal_kyc_requires_own_bank_and_never_approves_a_business(db_session, merchant, flow):
+async def test_personal_kyc_requires_own_bank_and_never_approves_a_business(db_session, merchant, flow, monkeypatch):
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "paystack")
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", "flutterwave")
     user = merchant.user
     user.tax_profile.cac_verified = False
     user.tax_profile.rc_number = None
@@ -126,6 +129,7 @@ async def test_personal_kyc_requires_own_bank_and_never_approves_a_business(db_s
     approve(db_session, merchant, attempt)
     db_session.expire(user, ["merchant_verifications"])
     assert merchant_tier(user) == "identity"
+    assert merchant_collection_provider(user) == "paystack"
     assert not merchant_verified(user)
     assert not merchant_cards_available(user)
     user.account_number = "1234500000"
@@ -136,6 +140,212 @@ def test_registration_alone_never_enables_cards(merchant):
     assert merchant.user.tax_profile.cac_verified
     assert not merchant_verified(merchant.user)
     assert not merchant_cards_available(merchant.user)
+
+
+@pytest.mark.parametrize("default,trusted", [("paystack", "flutterwave"), ("flutterwave", "paystack")])
+def test_collection_route_follows_business_approval(db_session, merchant, flow, monkeypatch, default, trusted):
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", default)
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", trusted)
+    assert merchant_collection_provider(merchant.user) == default
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    assert merchant_collection_provider(merchant.user) == default
+    approve(db_session, merchant, attempt)
+    db_session.expire(merchant.user, ["merchant_verifications"])
+    assert merchant_collection_provider(merchant.user) == trusted
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", default)
+    assert merchant_collection_provider(merchant.user) == default
+
+
+@pytest.mark.parametrize("revocation", ["flag", "bank", "business", "expiry"])
+def test_revocation_removes_trusted_route(db_session, merchant, flow, monkeypatch, revocation):
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "paystack")
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", "flutterwave")
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    approve(db_session, merchant, attempt)
+    db_session.expire(merchant.user, ["merchant_verifications"])
+    assert merchant_collection_provider(merchant.user) == "flutterwave"
+    if revocation == "flag":
+        merchant.user.flagged_for_review = True
+    elif revocation == "bank":
+        merchant.user.account_number = "9876543210"
+    elif revocation == "business":
+        merchant.user.business_name = "Different Business"
+    else:
+        attempt.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    assert merchant_collection_provider(merchant.user) == "paystack"
+    assert not merchant_cards_available(merchant.user)
+
+
+@pytest.mark.parametrize("trusted", ["flutterwave", "paystack"])
+@pytest.mark.parametrize("approved", [True, False])
+def test_public_card_options_follow_selected_rail(
+    client, db_session, merchant, flow, monkeypatch, trusted, approved,
+):
+    default = "paystack" if trusted == "flutterwave" else "flutterwave"
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", default)
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", trusted)
+    monkeypatch.setattr(settings, "ESCROW_ENABLED", True)
+    monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
+    monkeypatch.setattr(settings, "PAYSTACK_SECRET", "fixture-not-a-secret")
+    monkeypatch.setattr(settings, f"{trusted.upper()}_INTERNATIONAL_PAYMENTS_APPROVED", approved)
+    monkeypatch.setattr(settings, f"{default.upper()}_INTERNATIONAL_PAYMENTS_APPROVED", not approved)
+    merchant.user.storefront_slug = "routed-cards"
+    merchant.user.storefront_enabled = True
+    merchant.user.store_status = "active"
+    merchant.invoice.channel = "storefront"
+    db_session.commit()
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    approve(db_session, merchant, attempt)
+    for url in ("/public/store/routed-cards", f"/public/invoices/{merchant.invoice.invoice_id}"):
+        response = client.get(url)
+        assert response.status_code == 200, response.text
+        assert response.json()["international_cards_available"] is approved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trusted", ["flutterwave", "paystack"])
+async def test_trusted_checkout_and_historical_rail_survive_switch(
+    client, db_session, merchant, flow, monkeypatch, trusted,
+):
+    from app.models import models
+    from app.models.payment_models import PaymentTransaction
+    from app.services.collections.flutterwave import FlutterwaveCollectionProvider
+    from app.services.collections.paystack import PaystackCollectionProvider
+    from app.services.escrow_service import _collector_for_charge, refund_escrow
+    from app.services.invoice_payment_service import start_invoice_payment
+
+    default = "paystack" if trusted == "flutterwave" else "flutterwave"
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", default)
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", trusted)
+    monkeypatch.setattr(settings, "ESCROW_ENABLED", True)
+    monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
+    monkeypatch.setattr(settings, "PAYSTACK_SECRET", "fixture-not-a-secret")
+    monkeypatch.setattr(settings, f"{trusted.upper()}_INTERNATIONAL_PAYMENTS_APPROVED", True)
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    approve(db_session, merchant, attempt)
+    merchant.user.paystack_subaccount_active = False
+    merchant.user.paystack_subaccount_code = None
+    merchant.user.online_payments_opt_in = True
+    db_session.commit()
+    cls = FlutterwaveCollectionProvider if trusted == "flutterwave" else PaystackCollectionProvider
+    other_cls = PaystackCollectionProvider if trusted == "flutterwave" else FlutterwaveCollectionProvider
+    with (
+        patch.object(
+            cls, "initialize_hold_charge", return_value=Mock(authorization_url="https://checkout.test")
+        ) as init,
+        patch.object(other_cls, "initialize_hold_charge") as other,
+    ):
+        result = await start_invoice_payment(db_session, merchant.invoice, merchant.user)
+    other.assert_not_called()
+    assert init.call_args.kwargs["metadata"]["cards_allowed"] is True
+    transaction = db_session.query(PaymentTransaction).filter_by(reference=result["reference"]).one()
+    assert transaction.provider.value == trusted
+    assert transaction.payment_metadata["collector"] == trusted
+    assert transaction.payment_metadata["merchant_tier"] == "business"
+    escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=merchant.invoice.id).one()
+    assert escrow.fee_kobo == 0
+    assert escrow.payout_kobo == int(merchant.invoice.amount * 100)
+
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", default)
+    merchant.user.flagged_for_review = True
+    db_session.commit()
+    assert _collector_for_charge(db_session, result["reference"]) == trusted
+    handler = f"app.api.routes_webhooks._handle_{trusted}_invoice_payment"
+    with patch(handler, return_value={"status": "ok"}) as verify:
+        response = client.post(
+            f"/public/invoices/{merchant.invoice.invoice_id}/verify",
+            params={"reference": result["reference"]},
+        )
+    assert response.status_code == 200, response.text
+    verify.assert_called_once()
+    escrow.charge_reference = result["reference"]
+    escrow.status = "held"
+    db_session.commit()
+    with patch.object(cls, "refund", return_value={"status": "success"}) as refund:
+        assert refund_escrow(db_session, escrow)
+    assert refund.call_args.kwargs["reference"] == result["reference"]
+
+
+@pytest.mark.asyncio
+async def test_checkout_rechecks_routing_under_seller_lock(db_session, merchant, flow, monkeypatch):
+    from app.services.escrow_service import lock_collection_seller
+    from app.services.invoice_payment_service import PaymentInitError, start_invoice_payment
+
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "paystack")
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", "flutterwave")
+    monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", "fixture-not-a-secret")
+    monkeypatch.setattr(settings, "ESCROW_ENABLED", True)
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    approve(db_session, merchant, attempt)
+    db_session.expire(merchant.user, ["merchant_verifications"])
+
+    def revoke(db, seller_id):
+        seller = lock_collection_seller(db, seller_id)
+        seller.flagged_for_review = True
+        db.flush()
+        return seller
+
+    monkeypatch.setattr("app.services.escrow_service.lock_collection_seller", revoke)
+    with patch("app.services.collections.get_collection_provider_named") as provider:
+        with pytest.raises(PaymentInitError, match="eligibility changed"):
+            await start_invoice_payment(db_session, merchant.invoice, merchant.user)
+    provider.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["secret", "gateway", "velocity"])
+async def test_routing_failures_never_retry_on_other_rail(db_session, merchant, flow, monkeypatch, failure):
+    from app.models.payment_models import PaymentStatus, PaymentTransaction
+    from app.services.collections import CollectionError
+    from app.services.collections.flutterwave import FlutterwaveCollectionProvider
+    from app.services.collections.paystack import PaystackCollectionProvider
+    from app.services.invoice_payment_service import PaymentInitError, start_invoice_payment
+
+    monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "paystack")
+    monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", "flutterwave")
+    monkeypatch.setattr(settings, "ESCROW_ENABLED", True)
+    monkeypatch.setattr(settings, "FLUTTERWAVE_SECRET", None if failure == "secret" else "fixture-not-a-secret")
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    approve(db_session, merchant, attempt)
+    db_session.expire(merchant.user, ["merchant_verifications"])
+    if failure == "velocity":
+        monkeypatch.setattr("app.services.escrow_service.seller_velocity_hold_reason", lambda *args: "velocity")
+    with (
+        patch.object(
+            FlutterwaveCollectionProvider, "initialize_hold_charge", side_effect=CollectionError("timeout"),
+        ) as flutterwave,
+        patch.object(PaystackCollectionProvider, "initialize_hold_charge") as paystack,
+    ):
+        with pytest.raises(PaymentInitError) as error:
+            await start_invoice_payment(db_session, merchant.invoice, merchant.user)
+    paystack.assert_not_called()
+    if failure == "gateway":
+        flutterwave.assert_called_once()
+        assert error.value.status_code == 502
+        assert db_session.query(PaymentTransaction).one().status == PaymentStatus.FAILED
+    else:
+        flutterwave.assert_not_called()
+        assert error.value.status_code == (503 if failure == "secret" else 409)
+        assert db_session.query(PaymentTransaction).count() == 0
+    if failure == "velocity":
+        db_session.refresh(merchant.user)
+        assert merchant.user.flagged_for_review
+
+
+@pytest.mark.parametrize("provider", ["stripe", "", "Flutterwave"])
+def test_invalid_trusted_provider_is_rejected(provider):
+    from pydantic import ValidationError
+
+    from app.core.config import BaseAppSettings
+
+    with pytest.raises(ValidationError, match="ESCROW_TRUSTED_COLLECTOR_PROVIDER"):
+        BaseAppSettings.model_validate({**settings.model_dump(), "ESCROW_TRUSTED_COLLECTOR_PROVIDER": provider})
 
 
 def test_start_reserves_once_and_replays_same_link(db_session, merchant):
