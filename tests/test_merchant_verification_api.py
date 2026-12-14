@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -91,7 +92,7 @@ def test_status_is_authenticated_and_does_not_infer_approval_from_cac(client, db
 async def test_requires_ownership_structure_evidence_for_company(db_session, merchant):
     attempt = begin(db_session, merchant)
     proof = ReviewSetup(
-        approve=True, business_active_confirmed=True, business_authority_confirmed=True,
+        approve=True, business_authority_confirmed=True,
         evidence_reference="SUPPORT-TICKET-1234",
     )
     with pytest.raises(HTTPException, match="beneficial owners"):
@@ -106,7 +107,7 @@ async def test_review_uses_provider_bank_check_instead_of_manual_checkbox(
     attempt = begin(db_session, merchant)
     apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
     proof = ReviewSetup(
-        approve=True, business_active_confirmed=True, business_authority_confirmed=True,
+        approve=True, business_authority_confirmed=True,
         ownership_structure_confirmed=True, evidence_reference="SUPPORT-TICKET-1234",
     )
     with (
@@ -138,8 +139,25 @@ def test_review_queue_exposes_provider_evidence_summary(client, db_session, merc
     assert response.status_code == 200
     row, = response.json()["items"]
     assert row["identity_verified_at"] and row["identity_expires_at"] and row["cac_checked_at"]
+    assert row["cac_registry_status"] == "active" and row["cac_status_checked_at"]
     assert not row["bank_changed"] and not row["sole_proprietor_evidence_required"]
     assert "account_number" not in row
+
+
+@pytest.mark.parametrize("registry_active,days_old", [(None, 0), (False, 0), (True, 30)])
+def test_company_approval_requires_fresh_active_fastcac(db_session, merchant, flow, registry_active, days_old):
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    profile = merchant.user.tax_profile
+    profile.cac_registry_active = registry_active
+    profile.cac_status_checked_at = datetime.now(timezone.utc) - timedelta(days=days_old)
+    db_session.commit()
+    with pytest.raises(VerificationError, match="fresh FastCAC result"):
+        verification_cases.review_verification(
+            db_session, attempt.id, admin_id=merchant.admin.id,
+            approve=True, evidence_reference="SUPPORT-TICKET-1234",
+        )
+    assert attempt.status == "review"
 
 
 @pytest.mark.parametrize("signature", [None, "hmac-sha256=wrong"])

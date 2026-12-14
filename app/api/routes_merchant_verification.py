@@ -24,7 +24,7 @@ from app.db.session import get_db
 from app.models.admin_models import AdminUser
 from app.models.models import MerchantVerification, User
 from app.services import merchant_verification as service
-from app.services.fastcac_service import verify_business_cac
+from app.services.fastcac_service import registry_status_for_review, verify_business_cac
 from app.services.merchant_payment_policy import business_matches, payout_fingerprint
 from app.services.ninja_identity import NinjaIdentityClient, VerificationError, configured
 from app.services.tax_service import TaxProfileService
@@ -36,6 +36,7 @@ class CACSetup(BaseModel):
     rc_number: str = Field(min_length=3, max_length=20)
     consent: Literal[True]
     expected_fee_kobo: int = Field(ge=1)
+    refresh_status: StrictBool = False
 
 
 class IdentitySetup(BaseModel):
@@ -54,7 +55,6 @@ class BusinessSubmission(BaseModel):
 
 class ReviewSetup(BaseModel):
     approve: bool
-    business_active_confirmed: bool = False
     business_authority_confirmed: bool = False
     ownership_structure_confirmed: bool = False
     sole_proprietor_confirmed: StrictBool = False
@@ -94,8 +94,12 @@ def verify_cac(
     TaxProfileService(db).get_or_create_profile(user_id)
     result = verify_business_cac(
         db, user_id, data.rc_number, consent=data.consent, expected_fee_kobo=data.expected_fee_kobo,
+        refresh_status=data.refresh_status,
     )
-    return {"verified": result.profile.cac_verified, "charged_kobo": result.charged_kobo}
+    return {
+        "verified": result.profile.cac_verified, "charged_kobo": result.charged_kobo,
+        "cac_registry_status": registry_status_for_review(result.profile),
+    }
 
 
 @router.post("/merchant-verification/start")
@@ -243,6 +247,16 @@ def review_queue(
                 if row.business_rc and business_matches(row.user)
                 and row.user.tax_profile.rc_number == row.business_rc else None
             ),
+            "cac_registry_status": (
+                registry_status_for_review(row.user.tax_profile)
+                if row.business_rc and business_matches(row.user)
+                and row.user.tax_profile.rc_number == row.business_rc else "missing"
+            ),
+            "cac_status_checked_at": (
+                row.user.tax_profile.cac_status_checked_at
+                if row.business_rc and business_matches(row.user)
+                and row.user.tax_profile.rc_number == row.business_rc else None
+            ),
             "reference": row.reference, "provider_id": row.provider_id,
             "reserved_kobo": row.fee_reserved_kobo,
         }
@@ -261,9 +275,9 @@ async def review(
         raise HTTPException(404, "Merchant verification was not found.")
     if data.approve:
         if attempt.business_rc and not (
-            data.business_active_confirmed and data.business_authority_confirmed and data.ownership_structure_confirmed
+            data.business_authority_confirmed and data.ownership_structure_confirmed
         ):
-            raise HTTPException(400, "Confirm active CAC, authority, directors and beneficial owners before approval.")
+            raise HTTPException(400, "Confirm authority, directors and beneficial owners before approval.")
         from starlette.concurrency import run_in_threadpool
 
         await run_in_threadpool(service.refresh_verification, db, attempt.user_id)

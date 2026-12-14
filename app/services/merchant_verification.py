@@ -15,7 +15,7 @@ from app.core.audit import log_audit_event
 from app.core.config import settings
 from app.core.encryption import decrypt_value, encrypt_value
 from app.models.models import MerchantVerification, User
-from app.services.fastcac_service import verification_options
+from app.services.fastcac_service import registry_status_for_review, verification_options
 from app.services.merchant_payment_policy import (
     business_matches,
     business_payout_pending,
@@ -122,6 +122,8 @@ def verification_status(db: Session, user: User) -> dict:
         "profile_name": user.name,
         "profile_business": user.business_name,
         "registered_name": profile.cac_registered_name if profile and profile.cac_verified else None,
+        "registered_rc": profile.rc_number if matched else None,
+        "cac_registry_status": registry_status_for_review(profile) if matched else "missing",
         "cac_fee_kobo": settings.FASTCAC_CAC_COST_KOBO,
         "identity_fee_kobo": settings.NINJA_IDENTITY_FEE_KOBO,
         "status": attempt.status if attempt else "not_started",
@@ -480,6 +482,9 @@ def review_verification(
     if not latest or latest.id != attempt.id:
         db.rollback()
         raise VerificationError("This is not the merchant's current verification.", 409)
+    if approve and attempt.business_rc and registry_status_for_review(user.tax_profile) != "active":
+        db.rollback()
+        raise VerificationError("A fresh FastCAC result confirming active CAC registration is required.", 409)
     if approve and (
         attempt.status != "review" or not attempt.identity_verified_at
         or not attempt.expires_at or utc(attempt.expires_at) <= datetime.now(timezone.utc)

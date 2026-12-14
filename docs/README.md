@@ -117,8 +117,13 @@ there is no new monthly verification subscription.
   Require a completed live session, completion timestamp, matching names and
   actual passing face/liveness scores. On approval, SuoOps rechecks the verified
   identity and the linked payout account name. A platform super-admin records an
-  auditable evidence reference and, for businesses, confirms current active CAC
-  registration, authority, and director/beneficial owner or proprietor records.
+  auditable evidence reference and, for businesses, confirms authority and
+  director/beneficial owner or proprietor records. Business approval requires an
+  active FastCAC result less than 30 days old. Missing, stale, and inactive
+  results cannot be overridden. The merchant can consent to recheck from Settings
+  → Verification; opening the admin queue or attempting approval never runs a
+  paid registry lookup. A recent active result is reused, and an inactive result
+  is reused for one day to avoid repeat charges.
   A personal account for a registered business name still requires sole-proprietor
   evidence. The review queue shows the recorded registry lookup separately; it
   does not override missing biometric proof or a changed payout account.
