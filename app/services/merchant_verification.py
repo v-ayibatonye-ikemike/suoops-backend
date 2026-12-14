@@ -93,10 +93,24 @@ def verification_status(db: Session, user: User) -> dict:
     }
 
 
+def _has_one_middle_name(short: str, full: str) -> bool:
+    names = profile_name(short).split()
+    parts = profile_name(full).split()
+    return (
+        len(names) == 2 and len(parts) == 3
+        and names == [parts[0], parts[2]]
+        and all(part.isalpha() for part in parts)
+        and parts[1] not in {"and", "or", "ltd", "limited", "company", "co", "plc"}
+    )
+
+
 def _require_profile_match(user: User, legal_name: str) -> None:
     if user.tax_profile and user.tax_profile.cac_verified and not business_matches(user):
         raise VerificationError("Your profile business name must match the registered CAC name.", 409)
-    if not profile_name(user.name) or profile_name(user.name) != profile_name(legal_name):
+    if not profile_name(user.name) or (
+        profile_name(user.name) != profile_name(legal_name)
+        and not _has_one_middle_name(legal_name, user.name)
+    ):
         raise VerificationError("Your legal first and last names must match your registration profile.", 409)
 
 
@@ -333,15 +347,20 @@ async def verify_payout_bank(db: Session, user: User, legal_name: str) -> str:
     account = normalized(resolved)
     registered = profile.cac_registered_name if profile and profile.cac_verified else None
     business: list[str] = normalized(registered) if isinstance(registered, str) else []
-    person = re.findall(r"\w+", legal_name.casefold())
+    person = profile_name(user.name).split()
     personal_account = not registered or bool(profile and (profile.rc_number or "").upper().startswith("BN"))
-    person_matches = bool(person and sorted(person) == sorted(re.findall(r"\w+", resolved.casefold())))
+    person_matches = bool(person) and (
+        sorted(person) == sorted(profile_name(resolved).split())
+        or _has_one_middle_name(user.name, resolved)
+    )
+    personal_match = personal_account and person_matches and profile_name(resolved) == profile_name(user.account_name)
     if (
         not account or account != normalized(user.account_name)
-        or (account != business and not (personal_account and person_matches))
+        or (account != business and not personal_match)
     ):
         raise VerificationError(
-            "The payout account must belong to the registered business or eligible individual.", 409,
+            "The payout account must belong to the registered business or eligible individual. "
+            "Check your saved bank details. Companies need a matching company account.", 409,
         )
     return fingerprint
 

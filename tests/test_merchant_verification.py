@@ -107,6 +107,33 @@ def approve(db, merchant, attempt):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("profile", "account", "accepted"), [
+    ("Owner Person", "OWNER MIDDLE PERSON", True),
+    ("Owner Middle Person", "OWNER MIDDLE PERSON", True),
+    ("Owner Person", "Other Middle Person", False),
+    ("Owner Person", "Owner Middle Other", False),
+    ("Owner Person", "Owner Person Limited", False),
+    ("Owner Person", "Owner And Person", False),
+    ("Owner Person", "Owner & Person", False),
+    ("Owner Middle Person", "Owner Different Person", False),
+    ("Owner Person", "Owner A B Person", False),
+])
+async def test_personal_bank_middle_name(db_session, merchant, profile, account, accepted):
+    user = merchant.user
+    user.tax_profile.cac_verified = False
+    user.name = profile
+    user.account_name = account
+    with patch("app.services.paystack_subaccount_service.PaystackSubaccountService") as service:
+        service.return_value.resolve_bank_code = AsyncMock(return_value="999")
+        service.return_value.resolve_account = AsyncMock(return_value=account)
+        if accepted:
+            assert await verify_payout_bank(db_session, user, "Owner Person") == payout_fingerprint(user)
+            service.return_value.resolve_account = AsyncMock(return_value="Owner Different Person")
+        with pytest.raises(VerificationError, match="must belong"):
+            await verify_payout_bank(db_session, user, "Owner Person")
+
+
+@pytest.mark.asyncio
 async def test_personal_kyc_requires_own_bank_and_never_approves_a_business(db_session, merchant, flow, monkeypatch):
     monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "paystack")
     monkeypatch.setattr(settings, "ESCROW_TRUSTED_COLLECTOR_PROVIDER", "flutterwave")
@@ -476,6 +503,30 @@ def test_account_or_business_change_revokes_card_capability(db_session, merchant
     assert not merchant_cards_available(merchant.user)
 
 
+def test_personal_badge_never_grants_business_access(client, db_session, merchant, flow):
+    owner = merchant.user
+    owner.tax_profile.cac_verified = False
+    owner.tax_profile.rc_number = None
+    owner.account_name = "Owner Middle Person"
+    owner.storefront_slug = "personal-check"
+    owner.storefront_enabled = True
+    owner.store_status = "active"
+    db_session.commit()
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    approve(db_session, merchant, attempt)
+    urls = ["/public/store/personal-check", f"/public/invoices/{merchant.invoice.invoice_id}"]
+    for url in urls:
+        data = client.get(url).json()
+        assert data["merchant_tier"] == "identity"
+        assert data["merchant_verified"] is False
+        assert data["international_cards_available"] is False
+    owner.flagged_for_review = True
+    db_session.commit()
+    for url in urls:
+        assert client.get(url).json()["merchant_tier"] == "basic"
+
+
 def test_storefront_badge_follows_profile_approval(client, db_session, merchant, flow):
     merchant.user.storefront_slug = "profile-check"
     merchant.user.storefront_enabled = True
@@ -490,11 +541,13 @@ def test_storefront_badge_follows_profile_approval(client, db_session, merchant,
     approve(db_session, merchant, attempt)
     assert client.get(url).json()["merchant_verified"] is True
     assert client.get(invoice_url).json()["merchant_verified"] is True
+    assert client.get(invoice_url).json()["merchant_tier"] == "business"
     merchant.user.name = "Another Person"
     db_session.commit()
     result = client.get(url)
     assert result.status_code == 200
     assert result.json()["merchant_verified"] is False
+    assert result.json()["merchant_tier"] == "basic"
     assert result.json()["international_cards_available"] is False
     assert client.get(invoice_url).json()["merchant_verified"] is False
 

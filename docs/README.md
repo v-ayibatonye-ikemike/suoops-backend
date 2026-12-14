@@ -198,6 +198,26 @@ canceled by the storefront abandoned-order cleanup.
 Settings, directory visibility and operator counts recognise both historical
 Paystack opt-ins and new Flutterwave opt-ins.
 
+#### Storefront search visibility
+
+`GET /admin/storefronts` uses the public directory's SQL checks. Active, enabled,
+unflagged stores need a link, logo, description, state, online payments and a
+shopper-ready product. `not_live_reasons` is empty only for discoverable stores.
+`verification_reasons` separately explains why a basic merchant has no badge.
+On storefronts, search and public invoices, `merchant_tier` is `basic` (no badge),
+`identity` (Verified Seller) or `business` (Verified Business). The legacy
+`merchant_verified` flag remains business-only. Eligibility is recomputed on read.
+Listing never grants higher limits, faster settlement, card access or AI access.
+Use `criteria=live`, `hidden` or `live_unverified` (a subset of live) before
+pagination. Counts reflect the name and moderation filters, before criteria.
+`counts.truncated=1` means the admin list cap was reached; narrow the search.
+Direct store links and active moderation status do not imply search eligibility.
+
+For eligible personal accounts the bank may include one middle name between
+the submitted first and last names. A middle name already on the profile must
+match the bank. The saved bank name must match a fresh lookup; provider identity
+checks and reviewer approval still apply. Companies require a company account.
+
 #### Automatic merchant routing
 
 Set `ESCROW_TRUSTED_COLLECTOR_PROVIDER=flutterwave` to opt in to trust-based

@@ -70,6 +70,11 @@ def merchant_verified(user: User) -> bool:
     return merchant_tier(user) == "business"
 
 
+def public_verification(user: User) -> dict[str, str | bool]:
+    tier = merchant_tier(user)
+    return {"merchant_tier": tier, "merchant_verified": tier == "business"}
+
+
 def merchant_collection_provider(user: User) -> Literal["flutterwave", "paystack"]:
     trusted_provider = settings.ESCROW_TRUSTED_COLLECTOR_PROVIDER
     if trusted_provider and merchant_verified(user):
