@@ -295,7 +295,11 @@ and `amex`; it estimates 3.9% + NGN 100 or 4.5%, not a guaranteed bank credit.
 `USD_NGN_CHECKOUT_ENABLED` (off by default) allows eligible USD revenue invoices
 to use the verified-business Paystack balance route. The customer sees the USD
 invoice and accepts a five-minute NGN quote before redirecting. Quotes use a
-recent provider reference rate, without markup or analytics fallbacks. Paystack
+latest published CBN NFEM weighted-average rate, with the rate date shown to the
+buyer and no markup or analytics fallback. New quotes pause if the CBN feed is
+unavailable or its latest observation is older than the previous weekday (Lagos
+time, including after public holidays until a fresh rate is published). Existing
+initialized checkouts retain their locked amounts. Paystack
 charges NGN; the invoice stays USD, while the verified charge, escrow, refund
 and payout use NGN. An initialized checkout keeps its original amount and
 reference when resumed. If initialization has an uncertain outcome, reconcile

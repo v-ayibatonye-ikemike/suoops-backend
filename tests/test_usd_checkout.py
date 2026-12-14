@@ -1,3 +1,4 @@
+from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -22,7 +23,10 @@ def usd_invoice(db_session, monkeypatch):
     invoice.amount = Decimal("100.01")
     invoice.invoice_type = "revenue"
     db_session.commit()
-    monkeypatch.setattr(usd_checkout, "get_checkout_rate", lambda: Decimal("1500.1234"))
+    monkeypatch.setattr(
+        usd_checkout, "get_checkout_rate",
+        lambda: exchange_rate.CheckoutRate(Decimal("1500.1234"), date(2026, 12, 14)),
+    )
     return merchant, invoice
 
 
@@ -30,6 +34,8 @@ def test_quote_is_bound_to_original_invoice(usd_invoice):
     _, invoice = usd_invoice
     quote, token = usd_checkout.issue_quote(invoice)
     assert quote["ngn_kobo"] == 15_002_734
+    assert quote["rate_date"] == "2026-12-14"
+    assert quote["rate_source"] == "CBN NFEM weighted average"
     assert usd_checkout.read_quote(token, invoice) == quote
     for changed in (
         SimpleNamespace(invoice_id="OTHER", issuer_id=invoice.issuer_id, amount=invoice.amount),
@@ -39,12 +45,27 @@ def test_quote_is_bound_to_original_invoice(usd_invoice):
             usd_checkout.read_quote(token, changed)
 
 
-def test_stale_rate_never_falls_back(monkeypatch):
-    monkeypatch.setattr(exchange_rate, "_checkout_cache", None)
+def test_cbn_uses_latest_weighted_average_and_keeps_friday_for_monday(monkeypatch):
+    rows = [
+        {"ratedate": "December-10-2026", "weightedAvgRate": "1395.2853"},
+        {"ratedate": "December-11-2026", "weightedAvgRate": "1396.4937", "closingrate": "1397.5000"},
+    ]
     response = Mock()
-    response.json.return_value = {"rates": {"NGN": 1500}, "time_last_update_unix": 1}
-    monkeypatch.setattr(exchange_rate.httpx, "get", lambda *args, **kwargs: response)
-    assert exchange_rate.get_checkout_rate() is None
+    response.json.return_value = rows
+    get = Mock(return_value=response)
+    monkeypatch.setattr(exchange_rate.httpx, "get", get)
+    monday = date(2026, 12, 14)
+    assert exchange_rate._fetch_cbn_checkout_rate(monday) == exchange_rate.CheckoutRate(
+        Decimal("1396.4937"), date(2026, 12, 11),
+    )
+    get.assert_called_once_with(exchange_rate._CBN_NFEM_URL, timeout=5)
+    assert exchange_rate._fetch_cbn_checkout_rate(date(2026, 12, 15)) is None
+    rows.insert(0, {"ratedate": "December-14-2026", "weightedAvgRate": "1397.5317"})
+    assert exchange_rate._fetch_cbn_checkout_rate(monday) == exchange_rate.CheckoutRate(
+        Decimal("1397.5317"), monday,
+    )
+    rows[0]["weightedAvgRate"] = "NaN"
+    assert exchange_rate._fetch_cbn_checkout_rate(monday) is None
 
 
 @pytest.mark.asyncio
