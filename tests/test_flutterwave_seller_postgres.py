@@ -128,6 +128,7 @@ def test_platform_collection_opt_in_migration_preserves_existing_users(request):
 def test_parallel_invoice_checkout_reuses_one_zero_fee_payout_record(request):
     from app.models.models import Customer, Invoice
     from app.services.invoice_payment_service import _prepare_invoice_collection
+    from app.services.merchant_payment_policy import merchant_collection_provider
 
     sessions, _ = request.getfixturevalue("postgres")
     with sessions() as db:
@@ -159,7 +160,9 @@ def test_parallel_invoice_checkout_reuses_one_zero_fee_payout_record(request):
         with sessions() as db:
             invoice, owner = db.get(Invoice, invoice_id), db.get(User, owner_id)
             barrier.wait(timeout=20)
-            return _prepare_invoice_collection(db, invoice, owner).id
+            return _prepare_invoice_collection(
+                db, invoice, owner, collector_name=merchant_collection_provider(owner),
+            ).id
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         ids = list(pool.map(run, range(2)))
