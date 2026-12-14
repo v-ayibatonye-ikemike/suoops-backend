@@ -23,6 +23,7 @@ from app.models.schemas.ai_governance import (
     AIGovernanceOverviewOut,
 )
 from app.models.schemas.dispute_ai import DisputeAssistantOut
+from app.services import payout_probe
 from app.services.business_health import business_health_score
 from app.utils.feature_gate import INVOICE_PACK_SIZE
 
@@ -5851,6 +5852,57 @@ class RetryPayoutIn(BaseModel):
 
 
 _ADMIN_MONEY_OTP_PURPOSE = "admin_money_action"
+_PROBE_PURPOSE = "corporate_payout_probe"
+
+
+class ProbeConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    otp: str = Field(pattern=r"^[0-9]{6}$")
+    confirmation: str = Field(pattern=r"^NGN100-UBA-8294$")
+
+
+@router.get("/payment-infrastructure")
+def probe_status(db: Session = Depends(get_db), admin_user=Depends(get_current_admin)) -> dict:
+    _require_super_admin(admin_user)
+    return payout_probe.snapshot(db)
+
+
+@router.post("/payment-infrastructure/otp")
+@limiter.limit("3/minute")
+def probe_code(request: Request, db: Session = Depends(get_db), admin_user=Depends(get_current_admin)) -> dict:
+    from app.services.otp_service import OTPService
+
+    _require_super_admin(admin_user)
+    payout_probe.preflight(db)
+    if not admin_user.email:
+        raise HTTPException(428, "Admin email required.")
+    try:
+        OTPService().send_code(admin_user.email, purpose=_PROBE_PURPOSE)
+    except ValueError as exc:
+        raise HTTPException(429, "Could not send code. Wait before requesting another.") from exc
+    log_audit_event("admin.payout_probe.code_requested", user_id=admin_user.id)
+    return {"ok": True}
+
+
+@router.post("/payment-infrastructure/submit")
+@limiter.limit("5/minute")
+def run_probe(
+    request: Request, body: ProbeConfirmation, db: Session = Depends(get_db), admin_user=Depends(get_current_admin)
+) -> dict:
+    from app.services.otp_service import OTPService
+
+    _require_super_admin(admin_user)
+    if not admin_user.email or not OTPService().verify_otp(admin_user.email, body.otp, purpose=_PROBE_PURPOSE):
+        log_audit_event("admin.payout_probe.denied", user_id=admin_user.id, status="denied")
+        raise HTTPException(428, "Fresh payout test code required.")
+    return payout_probe.submit(db, admin_user.id)
+
+
+@router.post("/payment-infrastructure/check")
+@limiter.limit("10/minute")
+def check_probe(request: Request, db: Session = Depends(get_db), admin_user=Depends(get_current_admin)) -> dict:
+    _require_super_admin(admin_user)
+    return payout_probe.reconcile(db, admin_user.id)
 
 
 def _require_super_admin(admin_user) -> None:

@@ -96,6 +96,7 @@ class BaseAppSettings(BaseSettings):
         return str(v)
 
     PAYSTACK_SECRET: str | None = None
+    PAYSTACK_TEST_UBA_ACCOUNT: str = ""
     PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED: bool = False
     # Static-IP egress proxy for ALL Paystack API calls. When Paystack's secret
     # key has an "Allowed IP addresses" restriction, every request must originate

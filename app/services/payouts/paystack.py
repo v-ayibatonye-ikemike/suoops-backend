@@ -128,6 +128,16 @@ class PaystackPayoutProvider(PayoutProvider):
     ) -> PayoutResult:
         try:
             recipient = self._ensure_recipient(db, seller)
+        except PayoutError as exc:
+            raise PayoutNotSubmitted(str(exc)) from exc
+        return self.transfer_to_recipient(
+            recipient=recipient, amount_kobo=amount_kobo, reference=reference, reason=reason
+        )
+
+    def transfer_to_recipient(
+        self, *, recipient: str, amount_kobo: int, reference: str, reason: str
+    ) -> PayoutResult:
+        try:
             headers = _headers()
         except PayoutError as exc:
             raise PayoutNotSubmitted(str(exc)) from exc

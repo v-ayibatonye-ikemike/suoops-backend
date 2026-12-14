@@ -5,6 +5,21 @@ WhatsApp-first invoicing platform for micro and informal businesses.
 **Live at**: https://suoops.com  
 **API**: https://api.suoops.com
 
+## One-time corporate payout test
+
+Apply migration `20261213_payout_probe` before deploying the admin page.
+Leave `PAYSTACK_TEST_UBA_ACCOUNT` unset to disable submission. Only configure it
+privately in production with the verified SUOOPS LTD UBA account ending 8294.
+The test uses the existing Paystack integration, not the merchant routing switch.
+
+Under **Admin > Payment Infrastructure**, a super-admin can request a dedicated
+email code and explicitly send NGN 100 plus fees once. The NGN 10 fee is an
+estimate. The first reservation locks all subsequent sends, including on timeout.
+Use **Check transfer status** to verify the existing reference; never clear the
+record or retry with another reference. For ambiguous results, reconcile against
+Paystack and the company bank statement. Remove the test account setting after
+the run. A successful test does not prove that card collections settle to balance.
+
 ## Stack
 FastAPI, SQLAlchemy, PostgreSQL, Redis (tasks), Celery, ReportLab (PDF), Paystack (payment abstraction), S3-compatible storage.
 

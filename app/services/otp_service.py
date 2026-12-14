@@ -318,6 +318,8 @@ class OTPService:
             current_year=datetime.now(timezone.utc).year,
         )
         action = "complete your signup" if purpose == "signup" else "login securely"
+        if purpose == "corporate_payout_probe":
+            action = "authorize one live NGN 100 transfer plus fees to SUOOPS LTD at UBA ending 8294"
         plain_body = (
             "SuoOps Verification Code\n\n"
             f"Your OTP is {otp}.\n\n"
