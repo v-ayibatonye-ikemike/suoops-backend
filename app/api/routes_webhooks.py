@@ -710,11 +710,24 @@ def _handle_paystack_invoice_payment(payload: dict, db: Session, signature: str 
         return {"status": "error", "message": "amount or currency mismatch"}
 
     meta = (transaction.payment_metadata or {}) if transaction else {}
-    if (
-        meta.get("requires_merchant_verification")
-        and ((status.raw or {}).get("data") or {}).get("channel") == "bank_transfer"
-    ):
-        transaction.payment_metadata = {**meta, "requires_merchant_verification": False}
+    if transaction is not None and meta.get("requires_merchant_verification"):
+        verified = (status.raw or {}).get("data") or {}
+        if meta.get("requires_provider_settlement"):
+            from app.services.international_pricing import verified_pricing
+
+            if verified.get("reference") != reference or status.amount_kobo != transaction.amount:
+                logger.error("Paystack held charge verification mismatch ref=%s", reference)
+                return {"status": "error", "message": "held charge mismatch"}
+            meta = {
+                **meta,
+                "provider_transaction_id": status.provider_tx_id,
+                "requires_provider_settlement": verified.get("channel") != "bank_transfer",
+            }
+            if meta["requires_provider_settlement"] and "verified_pricing" not in meta:
+                meta["verified_pricing"] = verified_pricing(verified)
+        if verified.get("channel") == "bank_transfer":
+            meta = {**meta, "requires_merchant_verification": False}
+        transaction.payment_metadata = meta
 
     # Confirmed genuine — record dedup (only now) then finalize.
     if _record_webhook(db, "paystack:invoice_payment", reference, signature) and _invoice_payment_completed(

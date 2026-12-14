@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
@@ -41,6 +41,17 @@ class InvoiceWhatsAppDeliveryOut(BaseModel):
     status: DeliveryState
     pdf_awaiting_reply: bool
     confirmed_at: str | None
+
+
+@router.get("/international-quote")
+def international_quote(
+    current_user_id: CurrentUserDep,
+    target_kobo: Annotated[int, Query(gt=0, le=100_000_000_000)],
+    amex: bool = False,
+) -> dict[str, int]:
+    from app.services.international_pricing import quote
+
+    return quote(target_kobo, amex)
 
 
 @router.get("/online-payments-status", response_model=OnlinePaymentsStatusOut)

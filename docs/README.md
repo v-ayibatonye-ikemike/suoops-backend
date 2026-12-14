@@ -261,16 +261,36 @@ Each transaction records its collector and merchant tier. Verification, refunds
 and payouts continue on the recorded rails even after routing configuration or
 merchant eligibility changes. Invoice wallets remain on Paystack.
 
+Paystack verified-business rollout: deploy the settlement checks to API and
+payout workers first. Before activation reconcile an authorized live foreign-card
+NGN charge against its successful main-account settlement and the corresponding
+net Paystack balance credit. The [Settlement API](https://paystack.com/docs/api/settlement/)
+proves membership, not the destination. Confirm Settle to Balance separately.
+Do not enable if this reconciliation fails or if transfer access is unavailable.
+
+Keep escrow on and the ordinary collector on Flutterwave. Set
+`ESCROW_TRUSTED_COLLECTOR_PROVIDER=paystack`,
+`PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED=true` and
+`ESCROW_HOLD_BANK_TRANSFER_ONLY=false` consistently across API and workers.
+Leave Flutterwave card approval off. Verify invoice and storefront readiness
+and reconcile one authorized NGN payout to the verified account after holds.
+Restore transfer-only mode and prior routing to pause new card checkouts.
+Outstanding Paystack cards still require exact live NGN settlement membership
+(reference, verified transaction ID and gross kobo) for single and batch payouts.
+Only a verified bank_transfer channel skips this additional card check.
+
 Routing does not promise faster processing or instant settlement, shorten existing
 buyer-protection windows, or bypass risk, cooldown or settlement-evidence checks.
 The existing stronger track-record rules for exposure limits and protection
 windows are unchanged. Leave the trusted collector setting unset to preserve
 legacy single-provider/subaccount behavior.
 
-Ordinary business invoices keep the existing manual wallet fee at creation and
-pay only their invoice value at checkout: no second SuoOps fee is added.
-Storefront buyers pay goods plus the existing service/delivery fees; merchant
-payout remains goods value and the platform retains its fee.
+Domestic pricing is unchanged. For verified foreign-issued Paystack cards,
+deduct the verified processing cost from seller proceeds. Credit the manual
+wallet fee up to the storefront commission; storefront checkout already covers
+that commission. Preserve gross refund amounts. Missing pricing evidence holds
+the payout. The authenticated `/invoices/international-quote` takes `target_kobo`
+and `amex`; it estimates 3.9% + NGN 100 or 4.5%, not a guaranteed bank credit.
 
 Keep `ESCROW_HOLD_BANK_TRANSFER_ONLY=true` until card acceptance is approved.
 For the approved account set it to `false` to request exactly `card,banktransfer`,

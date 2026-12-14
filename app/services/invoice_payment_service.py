@@ -253,7 +253,7 @@ async def start_invoice_payment(
         collector = get_collection_provider_named(collector_name)
         meta = dict(transaction.payment_metadata or {})
         meta["collector"] = collector.name
-        meta["requires_provider_settlement"] = flutterwave and cards_allowed
+        meta["requires_provider_settlement"] = cards_allowed
         meta["requires_merchant_verification"] = cards_allowed
         transaction.payment_metadata = meta
         db.commit()
