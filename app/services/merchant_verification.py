@@ -482,9 +482,6 @@ def review_verification(
     if not latest or latest.id != attempt.id:
         db.rollback()
         raise VerificationError("This is not the merchant's current verification.", 409)
-    if approve and attempt.business_rc and registry_status_for_review(user.tax_profile) != "active":
-        db.rollback()
-        raise VerificationError("A fresh FastCAC result confirming active CAC registration is required.", 409)
     if approve and (
         attempt.status != "review" or not attempt.identity_verified_at
         or not attempt.expires_at or utc(attempt.expires_at) <= datetime.now(timezone.utc)
