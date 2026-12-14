@@ -18,6 +18,7 @@ from app.models.models import MerchantVerification, User
 from app.services.fastcac_service import verification_options
 from app.services.merchant_payment_policy import (
     business_matches,
+    business_payout_pending,
     merchant_tier,
     payout_fingerprint,
     profile_name,
@@ -49,6 +50,41 @@ def latest_attempt(db: Session, user_id: int) -> MerchantVerification | None:
     )
 
 
+def _bank_words(value: str | None) -> list[str]:
+    aliases = {"LIMITED": "LTD", "COMPANY": "CO"}
+    return [aliases.get(word, word) for word in re.findall(r"[A-Z0-9]+", (value or "").upper())]
+
+
+def bank_requirement(user: User) -> str:
+    profile = user.tax_profile
+    if not profile or not profile.cac_verified:
+        return "personal"
+    if re.fullmatch(r"BN[0-9]{2,17}", (profile.rc_number or "").upper()):
+        return "business_or_sole_proprietor"
+    return "corporate"
+
+
+def _identity_current(attempt: MerchantVerification | None) -> bool:
+    return bool(
+        attempt and attempt.status in {"review", "approved"}
+        and attempt.identity_verified_at and attempt.provider_id
+        and attempt.provider_status == "completed" and attempt.provider_outcome == "verified"
+        and attempt.expires_at and utc(attempt.expires_at) > datetime.now(timezone.utc)
+        and attempt.fee_charged_kobo and not attempt.fee_reserved_kobo
+    )
+
+
+def can_resubmit_business(user: User, attempt: MerchantVerification | None) -> bool:
+    if not attempt or not _identity_current(attempt) or not business_matches(user) or user.flagged_for_review:
+        return False
+    if attempt.business_rc and attempt.business_rc != user.tax_profile.rc_number:
+        return False
+    if attempt.business_rc and attempt.payout_fingerprint == payout_fingerprint(user):
+        return False
+    names = json.loads(decrypt_value(attempt.encrypted_name) or "[]")
+    return len(names) == 2 and _owner_matches(user, " ".join(names))
+
+
 def verification_status(db: Session, user: User) -> dict:
     from app.services.escrow_service import collection_limits
 
@@ -57,8 +93,25 @@ def verification_status(db: Session, user: User) -> dict:
     tier = merchant_tier(user)
     matched = business_matches(user)
     order_limit, held_limit = collection_limits(db, user)
+    requirement = bank_requirement(user)
+    bank_linked = bool(user.bank_name and user.account_number and user.account_name)
     return {
         "tier": tier,
+        "provider_status": attempt.provider_status if attempt else None,
+        "provider_review": bool(attempt and attempt.status == "review" and attempt.provider_outcome == "review"),
+        "last_provider_update": attempt.provider_updated_at if attempt else None,
+        "payout_frozen_until": user.payout_frozen_until,
+        "identity_on_file": _identity_current(attempt),
+        "business_payout_pending": business_payout_pending(user),
+        "bank_requirement": requirement,
+        "bank_linked": bank_linked,
+        "business_bank_matches": bool(
+            matched and bank_linked and profile and _bank_words(user.account_name)
+            and _bank_words(user.account_name) == _bank_words(profile.cac_registered_name)
+        ),
+        "can_resubmit_business": can_resubmit_business(user, attempt),
+        "identity_expired": bool(attempt and attempt.identity_verified_at and attempt.expires_at
+                                 and utc(attempt.expires_at) <= datetime.now(timezone.utc)),
         "order_limit_naira": order_limit,
         "held_limit_naira": held_limit,
         "available": configured(),
@@ -79,7 +132,7 @@ def verification_status(db: Session, user: User) -> dict:
         "charged_kobo": attempt.fee_charged_kobo if attempt else 0,
         "verification_url": (
             decrypt_value(attempt.encrypted_url)
-            if attempt and attempt.status == "pending" and attempt.encrypted_url
+            if attempt and attempt.status == "pending" and not attempt.fee_charged_kobo and attempt.encrypted_url
             and attempt.expires_at and utc(attempt.expires_at) > datetime.now(timezone.utc)
             else None
         ),
@@ -104,13 +157,16 @@ def _has_one_middle_name(short: str, full: str) -> bool:
     )
 
 
+def _owner_matches(user: User, legal_name: str) -> bool:
+    return bool(profile_name(user.name)) and (
+        profile_name(user.name) == profile_name(legal_name) or _has_one_middle_name(legal_name, user.name)
+    )
+
+
 def _require_profile_match(user: User, legal_name: str) -> None:
     if user.tax_profile and user.tax_profile.cac_verified and not business_matches(user):
         raise VerificationError("Your profile business name must match the registered CAC name.", 409)
-    if not profile_name(user.name) or (
-        profile_name(user.name) != profile_name(legal_name)
-        and not _has_one_middle_name(legal_name, user.name)
-    ):
+    if not _owner_matches(user, legal_name):
         raise VerificationError("Your legal first and last names must match your registration profile.", 409)
 
 
@@ -147,12 +203,18 @@ def start_verification(
     if previous and merchant_tier(user) != "basic":
         db.rollback()
         return previous
-    if previous and (previous.status not in _TERMINAL or previous.fee_reserved_kobo):
+    if can_resubmit_business(user, previous):
+        raise VerificationError("Submit your current identity for business review instead of paying again.", 409)
+    expired_review = bool(
+        previous and previous.status == "review" and previous.identity_verified_at
+        and previous.expires_at and utc(previous.expires_at) <= datetime.now(timezone.utc)
+    )
+    if previous and ((previous.status not in _TERMINAL and not expired_review) or previous.fee_reserved_kobo):
         db.rollback()
         raise VerificationError("Refresh or finish your existing verification before starting another.", 409)
     profile = user.tax_profile
     _require_profile_match(user, " ".join(names))
-    if not (user.bank_name and user.account_number and user.account_name):
+    if not business_matches(user) and not (user.bank_name and user.account_number and user.account_name):
         db.rollback()
         raise VerificationError("Save your business payout account before verification.", 409)
     if verified_payout_fingerprint != payout_fingerprint(user):
@@ -220,6 +282,8 @@ def apply_snapshot(
         db.rollback()
         logger.info("Ignored older merchant identity result attempt_id=%s", attempt_id)
         return attempt
+    if attempt.status == "rejected" and attempt.reviewed_by is not None and attempt.fee_charged_kobo:
+        return attempt
     if snapshot.submitted and not attempt.fee_reserved_kobo and not attempt.fee_charged_kobo:
         attempt.status = "rejected" if attempt.reviewed_by is not None else "review"
         attempt.identity_verified_at = None
@@ -263,11 +327,11 @@ def apply_snapshot(
         attempt.status = "rejected" if snapshot.status == "failed" else snapshot.status
         attempt.identity_verified_at = None
         attempt.reviewed_by = None
-    elif snapshot.status == "completed":
+    elif snapshot.status == "completed" or attempt.identity_verified_at:
         attempt.status = "review"
         attempt.identity_verified_at = None
         attempt.reviewed_by = None
-    if attempt.payout_fingerprint != payout_fingerprint(user) and attempt.status != "rejected":
+    if attempt.payout_fingerprint != payout_fingerprint(user) and attempt.status == "approved":
         attempt.status = "review"
         attempt.reviewed_by = None
     db.commit()
@@ -323,7 +387,9 @@ def cancel_verification(
     )
 
 
-async def verify_payout_bank(db: Session, user: User, legal_name: str) -> str:
+async def verify_payout_bank(
+    db: Session, user: User, legal_name: str, *, allow_bn_personal: bool = False,
+) -> str:
     from app.services.paystack_subaccount_service import PaystackSubaccountService, SubaccountError
 
     profile = user.tax_profile
@@ -340,22 +406,21 @@ async def verify_payout_bank(db: Session, user: User, legal_name: str) -> str:
             "Payout account ownership could not be confirmed. No new identity fee was reserved.", 409,
         ) from exc
 
-    def normalized(value: str) -> list[str]:
-        aliases = {"LIMITED": "LTD", "COMPANY": "CO"}
-        return [aliases.get(word, word) for word in re.findall(r"[A-Z0-9]+", value.upper())]
-
-    account = normalized(resolved)
+    account = _bank_words(resolved)
     registered = profile.cac_registered_name if profile and profile.cac_verified else None
-    business: list[str] = normalized(registered) if isinstance(registered, str) else []
+    business = _bank_words(registered)
     person = profile_name(user.name).split()
-    personal_account = not registered or bool(profile and (profile.rc_number or "").upper().startswith("BN"))
+    requirement = bank_requirement(user)
+    personal_account = requirement == "personal" or (
+        requirement == "business_or_sole_proprietor" and allow_bn_personal
+    )
     person_matches = bool(person) and (
         sorted(person) == sorted(profile_name(resolved).split())
         or _has_one_middle_name(user.name, resolved)
     )
     personal_match = personal_account and person_matches and profile_name(resolved) == profile_name(user.account_name)
     if (
-        not account or account != normalized(user.account_name)
+        not account or account != _bank_words(user.account_name)
         or (account != business and not personal_match)
     ):
         raise VerificationError(
@@ -363,6 +428,31 @@ async def verify_payout_bank(db: Session, user: User, legal_name: str) -> str:
             "Check your saved bank details. Companies need a matching company account.", 409,
         )
     return fingerprint
+
+
+def submit_business_review(db: Session, user_id: int, reference: str, fingerprint: str) -> None:
+    user = db.query(User).filter_by(id=user_id).populate_existing().with_for_update().one()
+    attempt = (
+        db.query(MerchantVerification).filter_by(user_id=user_id)
+        .order_by(MerchantVerification.id.desc()).populate_existing().with_for_update().first()
+    )
+    db.expire(user, ["tax_profile"])
+    if (
+        not attempt or attempt.reference != reference or not can_resubmit_business(user, attempt)
+        or fingerprint != payout_fingerprint(user)
+    ):
+        raise VerificationError("Verification or payout details changed. Refresh before submitting.", 409)
+    profile = user.tax_profile
+    if not profile or not profile.rc_number or not profile.cac_registered_name:
+        raise VerificationError("Confirm your CAC registration first.", 409)
+    attempt.status = "review"
+    attempt.reviewed_by = None
+    attempt.review_reference = None
+    attempt.business_rc = profile.rc_number
+    attempt.business_name = profile.cac_registered_name
+    attempt.payout_fingerprint = fingerprint
+    db.commit()
+    log_audit_event("merchant.business_review_requested", user_id=user_id, attempt_id=attempt.id)
 
 
 def review_verification(

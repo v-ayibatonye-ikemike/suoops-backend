@@ -22,6 +22,7 @@ from app.models.payment_models import (
     PaymentTransaction,
 )
 from app.services.merchant_payment_policy import (
+    business_payout_pending,
     merchant_cards_available,
     merchant_collection_provider,
     merchant_tier,
@@ -91,7 +92,9 @@ def _prepare_invoice_collection(db: Session, invoice, issuer, *, collector_name:
         raise PaymentInitError(error, 409)
     reason = seller_velocity_hold_reason(db, issuer, locked.amount)
     if split and escrow is None and not (locked.channel == "storefront" and settings.ESCROW_ENABLED):
-        if reason or not (issuer.paystack_subaccount_active and issuer.paystack_subaccount_code):
+        if reason or business_payout_pending(issuer) or not (
+            issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
+        ):
             db.rollback()
             raise PaymentInitError("Online settlement is temporarily unavailable for this business.", 409)
         # Keep the seller lock until the caller commits the pending split.

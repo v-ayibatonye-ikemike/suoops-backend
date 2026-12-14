@@ -648,13 +648,15 @@ _BANK_CHANGED = "Settlement bank changed after payment"
 
 
 def _check_payout_controls(seller: models.User) -> None:
-    from app.services.merchant_payment_policy import utc
+    from app.services.merchant_payment_policy import business_payout_pending, utc
 
     frozen = seller.payout_frozen_until
     if frozen and utc(frozen) > dt.datetime.now(dt.timezone.utc):
         raise EscrowError(f"Payouts frozen for seller {seller.id} until {frozen.isoformat()}")
     if seller.flagged_for_review:
         raise EscrowError(f"Seller {seller.id} flagged for review")
+    if business_payout_pending(seller):
+        raise EscrowError("Business approval required before settlement")
 
 
 def _retry_requires_review(order: models.StorefrontOrderEscrow) -> bool:
@@ -687,7 +689,7 @@ def _payout_destination(
     mismatch = False
     try:
         if tier != "basic":
-            asyncio.run(verify_payout_bank(db, seller, seller.name))
+            asyncio.run(verify_payout_bank(db, seller, seller.name, allow_bn_personal=tier == "business"))
         else:
             # A stale approval must not silently become an unchecked Basic payout.
             mismatch = any(a.status == "approved" for a in seller.merchant_verifications)

@@ -121,14 +121,22 @@ there is no new monthly verification subscription.
 - Without a verified CAC record, explicitly request `identity_only: true` for
   personal verification against the individual's own payout account. An empty
   `business_rc` denotes this scope. Personal approval never confers business
-  status. Adding CAC changes the fingerprint and requires fresh verification.
-  Starting with CAC avoids a second paid identity submission.
+  status. Adding CAC pauses company payouts until business approval. Owners
+  can complete identity before linking the corporate account. Reuse current,
+  provider-confirmed identity through `/merchant-verification/business-review`
+  with consent and a fresh bank lookup; no new identity fee or expiry extension.
+  Personal BN accounts require explicit sole-proprietor evidence.
+- A completed `review` outcome is not identity approval. If detail lacks an
+  environment flag, require a unique matching verification ID, reference and
+  flow in the live-filtered provider list. Webhooks still require an explicit
+  live flag. Refresh the existing attempt rather than starting another.
 - Hosted limits (per order / outstanding): Basic NGN 200,000 / 500,000;
   Identity NGN 400,000 / 1,000,000. Business approval alone does not confer
   trust exemptions. The dashboard uses server limits. These caps do not
   restrict invoice creation or transfers made directly to a merchant.
-- Current Business approval is required for directory placement, shopping
-  recommendations and verification badges on public invoices and stores.
+- Directory placement does not require verification. Personal approval earns
+  Verified Seller; business approval earns Verified Business and is required
+  for shopping recommendations.
   A direct storefront link remains usable without approval. Buyers can
   report a merchant via the support email link.
 - First Basic payouts and payouts after a bank change require beneficiary

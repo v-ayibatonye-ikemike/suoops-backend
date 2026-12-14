@@ -40,6 +40,11 @@ def payout_fingerprint(user: User) -> str:
         profile.cac_registered_name if profile else None,
         utc(verified_at).isoformat() if isinstance(verified_at, datetime) else None,
     ]
+    # Legacy personal-account BN approvals did not require sole-owner evidence.
+    if profile and (profile.rc_number or "").upper().startswith("BN") and (
+        profile_name(user.account_name) != profile_name(profile.cac_registered_name)
+    ):
+        values.append("bn-sole-owner-review-v1")
     return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -68,6 +73,11 @@ def merchant_tier(user: User) -> Literal["basic", "identity", "business"]:
 
 def merchant_verified(user: User) -> bool:
     return merchant_tier(user) == "business"
+
+
+def business_payout_pending(user: User) -> bool:
+    profile = getattr(user, "tax_profile", None)
+    return bool(profile and profile.cac_verified and not merchant_verified(user))
 
 
 def public_verification(user: User) -> dict[str, str | bool]:
