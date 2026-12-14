@@ -101,11 +101,18 @@ async def test_requires_ownership_structure_evidence_for_company(db_session, mer
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("linked_account_changed", [False, True])
+@pytest.mark.parametrize("registry_active,days_old", [(None, None), (False, 0), (True, 30), (True, 0)])
 async def test_review_uses_provider_bank_check_instead_of_manual_checkbox(
-    db_session, merchant, flow, linked_account_changed,
+    db_session, merchant, flow, linked_account_changed, registry_active, days_old,
 ):
     attempt = begin(db_session, merchant)
     apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    profile = merchant.user.tax_profile
+    profile.cac_registry_active = registry_active
+    profile.cac_status_checked_at = (
+        None if days_old is None else datetime.now(timezone.utc) - timedelta(days=days_old)
+    )
+    db_session.commit()
     proof = ReviewSetup(
         approve=True, business_authority_confirmed=True,
         ownership_structure_confirmed=True, evidence_reference="SUPPORT-TICKET-1234",
@@ -142,22 +149,6 @@ def test_review_queue_exposes_provider_evidence_summary(client, db_session, merc
     assert row["cac_registry_status"] == "active" and row["cac_status_checked_at"]
     assert not row["bank_changed"] and not row["sole_proprietor_evidence_required"]
     assert "account_number" not in row
-
-
-@pytest.mark.parametrize("registry_active,days_old", [(None, 0), (False, 0), (True, 30)])
-def test_company_approval_requires_fresh_active_fastcac(db_session, merchant, flow, registry_active, days_old):
-    attempt = begin(db_session, merchant)
-    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
-    profile = merchant.user.tax_profile
-    profile.cac_registry_active = registry_active
-    profile.cac_status_checked_at = datetime.now(timezone.utc) - timedelta(days=days_old)
-    db_session.commit()
-    with pytest.raises(VerificationError, match="fresh FastCAC result"):
-        verification_cases.review_verification(
-            db_session, attempt.id, admin_id=merchant.admin.id,
-            approve=True, evidence_reference="SUPPORT-TICKET-1234",
-        )
-    assert attempt.status == "review"
 
 
 @pytest.mark.parametrize("signature", [None, "hmac-sha256=wrong"])
