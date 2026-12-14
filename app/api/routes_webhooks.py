@@ -608,6 +608,19 @@ def _finalize_invoice_payment(
         raise HTTPException(status_code=503, detail="Payment invoice could not be found. Retry later.") from None
 
     db.refresh(invoice, with_for_update=True)
+    usd_quote = (transaction.payment_metadata or {}).get("usd_checkout") if transaction else None
+    if usd_quote:
+        from decimal import Decimal
+
+        escrow = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one_or_none()
+        if (
+            invoice.currency != "USD" or invoice.amount != Decimal(usd_quote["usd_amount"])
+            or not escrow or escrow.charge_reference != reference or escrow.seller_id != issuer.id
+            or transaction.amount != escrow.gross_kobo or transaction.amount != usd_quote["ngn_kobo"]
+        ):
+            db.rollback()
+            logger.error("USD invoice quote or escrow mismatch ref=%s", reference)
+            return {"status": "error", "message": "USD checkout requires reconciliation"}
     if invoice.status != "paid":
         try:
             service.update_status(issuer.id, invoice_id, "paid", via_online=True)
@@ -677,6 +690,9 @@ def _handle_paystack_invoice_payment(payload: dict, db: Session, signature: str 
     invoice_id = metadata.get("invoice_id") or (
         (transaction.payment_metadata or {}).get("invoice_id") if transaction else None
     )
+    stored = (transaction.payment_metadata or {}) if transaction else {}
+    if stored.get("usd_checkout"):
+        invoice_id = stored["invoice_id"]
     if not invoice_id:
         logger.error("INVPAY webhook missing invoice_id (ref=%s): %s", reference, metadata)
         return {"status": "error", "message": "Missing invoice_id"}
@@ -721,11 +737,12 @@ def _handle_paystack_invoice_payment(payload: dict, db: Session, signature: str 
             meta = {
                 **meta,
                 "provider_transaction_id": status.provider_tx_id,
-                "requires_provider_settlement": verified.get("channel") != "bank_transfer",
+                "requires_provider_settlement": bool(meta.get("usd_checkout"))
+                or verified.get("channel") != "bank_transfer",
             }
-            if meta["requires_provider_settlement"] and "verified_pricing" not in meta:
+            if verified.get("channel") != "bank_transfer" and "verified_pricing" not in meta:
                 meta["verified_pricing"] = verified_pricing(verified)
-        if verified.get("channel") == "bank_transfer":
+        if verified.get("channel") == "bank_transfer" and not meta.get("usd_checkout"):
             meta = {**meta, "requires_merchant_verification": False}
         transaction.payment_metadata = meta
 

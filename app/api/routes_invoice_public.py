@@ -1,17 +1,23 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.api.rate_limit import limiter
 from app.core.config import settings
 from app.db.session import get_db
-from app.models import schemas
+from app.models import models, schemas
+from app.services import usd_checkout
 from app.services.invoice_service import build_invoice_service
 from app.utils.invoice_delivery import invoice_has_contact, is_online_only
 
 router = APIRouter(tags=["invoices-public"])
+
+
+class CheckoutRequest(BaseModel):
+    quote_token: str | None = Field(default=None, max_length=2048)
 
 
 def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
@@ -47,6 +53,8 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         channel=getattr(invoice, "channel", None),
     )
     currency = getattr(invoice, "currency", "NGN") or "NGN"
+    usd_available = usd_checkout.eligible(invoice, issuer)
+    only_online = only_online or usd_available
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
     from app.services.merchant_payment_policy import (
         merchant_cards_available,
@@ -86,6 +94,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "account_number": None if only_online else getattr(issuer, "account_number", None),
         "account_name": None if only_online else getattr(issuer, "account_name", None),
         "online_payments_enabled": online_enabled,
+        "usd_ngn_checkout_available": usd_available,
         "international_cards_available": bool(
             online_enabled and (not only_online or platform_balance) and merchant_cards_available(issuer)
         ),
@@ -117,7 +126,7 @@ def confirm_transfer(request: Request, invoice_id: str, db: Session = Depends(ge
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if is_online_only(
+    if usd_checkout.eligible(invoice, issuer) or is_online_only(
         issuer,
         has_contact=invoice_has_contact(invoice),
         channel=getattr(invoice, "channel", None),
@@ -133,9 +142,35 @@ def confirm_transfer(request: Request, invoice_id: str, db: Session = Depends(ge
     return schemas.InvoicePublicOut.model_validate(_public_invoice_payload(invoice, issuer))
 
 
+@router.get("/{invoice_id}/ngn-quote")
+@limiter.limit("10/minute")
+def get_ngn_quote(request: Request, response: Response, invoice_id: str, db: Session = Depends(get_db)) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        invoice, issuer = build_invoice_service(db).get_public_invoice(invoice_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not usd_checkout.eligible(invoice, issuer):
+        raise HTTPException(status_code=409, detail="NGN checkout is unavailable for this invoice.")
+    escrow = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one_or_none()
+    if escrow:
+        previous = usd_checkout.reserved_transaction(db, escrow)
+        meta = previous.payment_metadata if previous else None
+        if meta and meta.get("usd_checkout") and meta.get("authorization_url") and escrow.status == "pending":
+            return {**meta["usd_checkout"], "resume": True}
+        raise HTTPException(status_code=409, detail="A checkout is already reserved. Check again or contact support.")
+    result = usd_checkout.issue_quote(invoice)
+    if result is None:
+        raise HTTPException(status_code=503, detail="An NGN quote is unavailable right now. Please try again later.")
+    quote, token = result
+    return {**quote, "quote_token": token, "resume": False}
+
+
 @router.post("/{invoice_id}/pay")
 @limiter.limit("5/minute")
-async def initialize_invoice_payment(request: Request, invoice_id: str, db: Session = Depends(get_db)) -> dict:
+async def initialize_invoice_payment(
+    request: Request, invoice_id: str, db: Session = Depends(get_db), checkout: CheckoutRequest | None = None,
+) -> dict:
     """
     Public: start an online payment on the configured merchant collection rail.
     Reuses the shared invoice_payment_service.
@@ -188,7 +223,10 @@ async def initialize_invoice_payment(request: Request, invoice_id: str, db: Sess
         )
 
     try:
-        return await start_invoice_payment(db, invoice, issuer, hold=held, charge_amount_kobo=charge_kobo)
+        return await start_invoice_payment(
+            db, invoice, issuer, hold=held, charge_amount_kobo=charge_kobo,
+            quote_token=checkout.quote_token if checkout else None,
+        )
     except PaymentInitError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 

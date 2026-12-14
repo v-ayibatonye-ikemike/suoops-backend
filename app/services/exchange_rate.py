@@ -44,20 +44,42 @@ def _extract_nested(data: dict, dotted_path: str):
     return data
 
 
-def _fetch_live_rate() -> Decimal | None:
+def _fetch_live_rate(*, require_fresh: bool = False) -> Decimal | None:
     """Try each API in order and return the first successful NGN rate."""
     for api in _APIS:
         try:
             resp = httpx.get(api["url"], timeout=5)
             resp.raise_for_status()
-            raw = _extract_nested(resp.json(), api["path"])
+            payload = resp.json()
+            if require_fresh:
+                updated = payload.get("time_last_update_unix", payload.get("time_last_updated"))
+                if type(updated) is not int or not 0 <= time.time() - updated < 26 * 3600:
+                    logger.warning("Checkout FX source %s has no recent observation", api["name"])
+                    continue
+            raw = _extract_nested(payload, api["path"])
             if raw is not None:
                 rate = Decimal(str(raw))
+                if not rate.is_finite() or rate <= 0:
+                    continue
                 logger.info("Fetched live NGN/USD rate %s from %s", rate, api["name"])
                 return rate
         except (httpx.HTTPError, KeyError, ValueError, InvalidOperation, TypeError) as exc:
             logger.warning("Exchange rate fetch from %s failed: %s", api["name"], exc)
     return None
+
+
+_checkout_cache: tuple[Decimal, float] | None = None
+
+
+def get_checkout_rate() -> Decimal | None:
+    global _checkout_cache  # noqa: PLW0603
+    now = time.monotonic()
+    if _checkout_cache and now < _checkout_cache[1]:
+        return _checkout_cache[0]
+    rate = _fetch_live_rate(require_fresh=True)
+    if rate is not None:
+        _checkout_cache = (rate, now + 60)
+    return rate
 
 
 def _get_env_fallback() -> Decimal:

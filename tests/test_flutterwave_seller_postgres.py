@@ -160,9 +160,13 @@ def test_parallel_invoice_checkout_reuses_one_zero_fee_payout_record(request):
         with sessions() as db:
             invoice, owner = db.get(Invoice, invoice_id), db.get(User, owner_id)
             barrier.wait(timeout=20)
-            return _prepare_invoice_collection(
+            escrow, quote, resumed = _prepare_invoice_collection(
                 db, invoice, owner, collector_name=merchant_collection_provider(owner),
-            ).id
+            )
+            assert escrow is not None
+            assert escrow.fee_kobo == 0
+            assert quote is None and resumed is None
+            return escrow.id
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         ids = list(pool.map(run, range(2)))

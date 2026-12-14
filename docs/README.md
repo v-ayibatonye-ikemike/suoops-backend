@@ -292,6 +292,15 @@ that commission. Preserve gross refund amounts. Missing pricing evidence holds
 the payout. The authenticated `/invoices/international-quote` takes `target_kobo`
 and `amex`; it estimates 3.9% + NGN 100 or 4.5%, not a guaranteed bank credit.
 
+`USD_NGN_CHECKOUT_ENABLED` (off by default) allows eligible USD revenue invoices
+to use the verified-business Paystack balance route. The customer sees the USD
+invoice and accepts a five-minute NGN quote before redirecting. Quotes use a
+recent provider reference rate, without markup or analytics fallbacks. Paystack
+charges NGN; the invoice stays USD, while the verified charge, escrow, refund
+and payout use NGN. An initialized checkout keeps its original amount and
+reference when resumed. If initialization has an uncertain outcome, reconcile
+that reference before replacing the invoice; do not generate a second charge.
+
 Keep `ESCROW_HOLD_BANK_TRANSFER_ONLY=true` until card acceptance is approved.
 For the approved account set it to `false` to request exactly `card,banktransfer`,
 and set `FLUTTERWAVE_INTERNATIONAL_PAYMENTS_APPROVED=true` for foreign-card

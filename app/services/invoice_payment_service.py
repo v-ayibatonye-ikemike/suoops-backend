@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import logging
 import uuid
+from decimal import Decimal
 
 import httpx
+import jwt
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -21,6 +23,7 @@ from app.models.payment_models import (
     PaymentStatus,
     PaymentTransaction,
 )
+from app.services import usd_checkout
 from app.services.merchant_payment_policy import (
     business_payout_pending,
     merchant_cards_available,
@@ -42,7 +45,10 @@ class PaymentInitError(Exception):
         self.status_code = status_code
 
 
-def _prepare_invoice_collection(db: Session, invoice, issuer, *, collector_name: str, split: bool = False):
+def _prepare_invoice_collection(
+    db: Session, invoice, issuer, *, collector_name: str, split: bool = False,
+    quote_token: str | None = None,
+):
     from app.models import models
     from app.services.escrow_service import (
         collection_limit_error,
@@ -84,13 +90,42 @@ def _prepare_invoice_collection(db: Session, invoice, issuer, *, collector_name:
         db.rollback()
         raise PaymentInitError("This checkout is no longer payable. Check its payment status.", 409)
     gross = int(locked.amount * 100)
-    if (locked.currency or "NGN").upper() != "NGN" or (escrow is not None and gross != escrow.gross_kobo):
+    quote = None
+    currency = (locked.currency or "NGN").upper()
+    if currency == "USD" and not split and usd_checkout.eligible(locked, issuer):
+        if previous := usd_checkout.reserved_transaction(db, escrow):
+            meta = previous.payment_metadata or {}
+            existing = meta.get("usd_checkout")
+            if existing and quote_token:
+                try:
+                    same_amount = usd_checkout.read_quote(quote_token, locked)["ngn_kobo"] == existing["ngn_kobo"]
+                except jwt.InvalidTokenError:
+                    same_amount = False
+            else:
+                same_amount = bool(existing)
+            url = meta.get("authorization_url")
+            if same_amount and url and previous.status == PaymentStatus.PENDING:
+                return escrow, None, {"authorization_url": url, "reference": previous.reference,
+                                      "amount": previous.amount / 100}
+            db.rollback()
+            raise PaymentInitError("A checkout is already reserved. Refresh the quote or contact support.", 409)
+        if escrow is not None:
+            db.rollback()
+            raise PaymentInitError("This invoice already has a payment record.", 409)
+        try:
+            quote = usd_checkout.read_quote(quote_token or "", locked)
+        except jwt.InvalidTokenError as exc:
+            db.rollback()
+            raise PaymentInitError("This quote expired or is no longer valid. Get a new quote.", 409) from exc
+        gross = quote["ngn_kobo"]
+    elif currency != "NGN" or (escrow is not None and gross != escrow.gross_kobo):
         db.rollback()
         raise PaymentInitError("The invoice changed after checkout was prepared. Please contact the business.", 409)
     if error := collection_limit_error(db, issuer, gross, locked.id):
         db.rollback()
         raise PaymentInitError(error, 409)
-    reason = seller_velocity_hold_reason(db, issuer, locked.amount)
+    gross_naira = Decimal(gross) / 100
+    reason = seller_velocity_hold_reason(db, issuer, gross_naira)
     if split and escrow is None and not (locked.channel == "storefront" and settings.ESCROW_ENABLED):
         if reason or business_payout_pending(issuer) or not (
             issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
@@ -98,13 +133,13 @@ def _prepare_invoice_collection(db: Session, invoice, issuer, *, collector_name:
             db.rollback()
             raise PaymentInitError("Online settlement is temporarily unavailable for this business.", 409)
         # Keep the seller lock until the caller commits the pending split.
-        return None
+        return None, None, None
     if escrow is None:
         if locked.channel == "storefront":
             db.rollback()
             raise PaymentInitError("Buyer protection is not ready for this order.", 409)
         escrow = create_order_escrow(
-            db, invoice=locked, seller=issuer, gross_naira=locked.amount,
+            db, invoice=locked, seller=issuer, gross_naira=gross_naira,
             customer_lat=None, customer_lng=None, no_delivery=True, checkout_fee_kobo=0,
             review_reason=reason, commit=False,
         )
@@ -112,8 +147,9 @@ def _prepare_invoice_collection(db: Session, invoice, issuer, *, collector_name:
         issuer.flagged_for_review = True
         escrow.held_for_review = True
         escrow.review_reason = escrow.review_reason or reason
-    db.commit()
-    return escrow
+    if quote is None:
+        db.commit()
+    return escrow, quote, None
 
 
 async def start_invoice_payment(
@@ -122,6 +158,8 @@ async def start_invoice_payment(
     issuer,
     hold: bool = False,
     charge_amount_kobo: int | None = None,
+    *,
+    quote_token: str | None = None,
 ) -> dict:
     """
     Initialize a payment for ``invoice`` on the configured collecting rail.
@@ -144,7 +182,7 @@ async def start_invoice_payment(
         raise PaymentInitError(f"Invoice is already {invoice.status}", 400)
 
     currency = (getattr(invoice, "currency", "NGN") or "NGN").upper()
-    if currency != "NGN":
+    if currency != "NGN" and not usd_checkout.eligible(invoice, issuer):
         raise PaymentInitError(
             "Online checkout supports naira-priced invoices only. Foreign cards are charged the NGN equivalent "
             "by their issuing bank; foreign-currency invoices are not converted automatically.",
@@ -184,10 +222,14 @@ async def start_invoice_payment(
     ):
         raise PaymentInitError("This business needs to enable its settlement account.", 409)
 
-    escrow = await run_in_threadpool(
+    escrow, usd_quote, resumed = await run_in_threadpool(
         _prepare_invoice_collection, db, invoice, issuer,
         collector_name=collector_name, split=not (platform_balance or hold),
+        quote_token=quote_token,
     )
+    if resumed:
+        db.rollback()
+        return resumed
     if merchant_collection_provider(issuer) != collector_name:
         raise PaymentInitError("Merchant payment eligibility changed. Please retry checkout.", 409)
     hold = escrow is not None
@@ -225,7 +267,7 @@ async def start_invoice_payment(
         user_id=issuer.id,
         reference=reference,
         amount=charge_kobo,  # kobo — the total the buyer is charged
-        currency=currency,
+        currency="NGN",
         plan_before=issuer_plan,
         plan_after=issuer_plan,
         provider=PaymentProvider.FLUTTERWAVE if flutterwave else PaymentProvider.PAYSTACK,
@@ -238,8 +280,13 @@ async def start_invoice_payment(
             "issuer_id": issuer.id,
             "collector": collector_name,
             "merchant_tier": merchant_tier(issuer),
+            **({"usd_checkout": usd_quote, "requires_provider_settlement": True,
+                "requires_merchant_verification": True} if usd_quote else {}),
         },
     )
+    if usd_quote:
+        # Reserve one provider reference while the invoice is still locked.
+        escrow.charge_reference = reference
     db.add(transaction)
     db.commit()
 
@@ -277,10 +324,16 @@ async def start_invoice_payment(
                 },
             )
         except CollectionError as exc:
-            transaction.status = PaymentStatus.FAILED
+            if not usd_quote:
+                transaction.status = PaymentStatus.FAILED
             db.commit()
             logger.error("Escrow collection init error (ref=%s): %s", reference, exc)
             raise PaymentInitError("Payment gateway error. Please try again.", 502) from exc
+        if usd_quote:
+            db.refresh(transaction, with_for_update=True)
+            transaction.payment_metadata = {**(transaction.payment_metadata or {}),
+                                            "authorization_url": charge.authorization_url}
+            db.commit()
         return {
             "authorization_url": charge.authorization_url,
             "reference": reference,
