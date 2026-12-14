@@ -14,7 +14,8 @@ from app.api.routes_merchant_verification import ReviewSetup, review, router
 from app.core.config import settings
 from app.core.csrf import CSRFMiddleware
 from app.core.security import create_access_token
-from app.services.merchant_verification import verification_status
+from app.services.merchant_payment_policy import payout_fingerprint
+from app.services.merchant_verification import apply_snapshot, verification_status
 from app.services.ninja_identity import NinjaIdentityClient, VerificationError
 from tests import test_merchant_verification as verification_cases
 from tests.test_merchant_verification import begin, snapshot
@@ -91,10 +92,54 @@ async def test_requires_ownership_structure_evidence_for_company(db_session, mer
     attempt = begin(db_session, merchant)
     proof = ReviewSetup(
         approve=True, business_active_confirmed=True, business_authority_confirmed=True,
-        bank_ownership_confirmed=True, evidence_reference="SUPPORT-TICKET-1234",
+        evidence_reference="SUPPORT-TICKET-1234",
     )
     with pytest.raises(HTTPException, match="beneficial owners"):
         await review(attempt.id, proof, db_session, merchant.admin)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("linked_account_changed", [False, True])
+async def test_review_uses_provider_bank_check_instead_of_manual_checkbox(
+    db_session, merchant, flow, linked_account_changed,
+):
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    proof = ReviewSetup(
+        approve=True, business_active_confirmed=True, business_authority_confirmed=True,
+        ownership_structure_confirmed=True, evidence_reference="SUPPORT-TICKET-1234",
+    )
+    with (
+        patch("app.services.merchant_verification.refresh_verification", return_value=attempt) as refresh,
+        patch(
+            "app.services.merchant_verification.verify_payout_bank",
+            return_value="changed" if linked_account_changed else payout_fingerprint(merchant.user),
+        ) as bank,
+    ):
+        if linked_account_changed:
+            with pytest.raises(VerificationError, match="updated bank details"):
+                await review(attempt.id, proof, db_session, merchant.admin)
+            assert attempt.status == "review"
+        else:
+            result = await review(attempt.id, proof, db_session, merchant.admin)
+            assert result["status"] == "approved"
+        refresh.assert_called_once_with(db_session, merchant.user.id)
+        bank.assert_awaited_once()
+
+
+def test_review_queue_exposes_provider_evidence_summary(client, db_session, merchant, flow):
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    client.app.dependency_overrides[get_current_admin] = lambda: merchant.admin
+    try:
+        response = client.get("/admin/merchant-verifications")
+    finally:
+        client.app.dependency_overrides.pop(get_current_admin)
+    assert response.status_code == 200
+    row, = response.json()["items"]
+    assert row["identity_verified_at"] and row["identity_expires_at"] and row["cac_checked_at"]
+    assert not row["bank_changed"] and not row["sole_proprietor_evidence_required"]
+    assert "account_number" not in row
 
 
 @pytest.mark.parametrize("signature", [None, "hmac-sha256=wrong"])

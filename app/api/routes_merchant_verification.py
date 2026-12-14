@@ -57,7 +57,6 @@ class ReviewSetup(BaseModel):
     business_active_confirmed: bool = False
     business_authority_confirmed: bool = False
     ownership_structure_confirmed: bool = False
-    bank_ownership_confirmed: bool = False
     sole_proprietor_confirmed: StrictBool = False
     evidence_reference: str = Field(min_length=10, max_length=200)
 
@@ -234,9 +233,16 @@ def review_queue(
             "legal_names": json.loads(decrypt_value(row.encrypted_name) or "[]"),
             "business_name": row.business_name, "business_rc": row.business_rc,
             "identity_verified_at": row.identity_verified_at,
+            "identity_expires_at": row.expires_at,
             "provider_status": row.provider_status,
             "provider_review": row.provider_outcome == "review",
             "bank_changed": row.payout_fingerprint != payout_fingerprint(row.user),
+            "sole_proprietor_evidence_required": service.needs_sole_proprietor_evidence(row.user),
+            "cac_checked_at": (
+                row.user.tax_profile.cac_verified_at
+                if row.business_rc and business_matches(row.user)
+                and row.user.tax_profile.rc_number == row.business_rc else None
+            ),
             "reference": row.reference, "provider_id": row.provider_id,
             "reserved_kobo": row.fee_reserved_kobo,
         }
@@ -254,8 +260,6 @@ async def review(
     if not attempt:
         raise HTTPException(404, "Merchant verification was not found.")
     if data.approve:
-        if not data.bank_ownership_confirmed:
-            raise HTTPException(400, "Confirm payout account ownership before approval.")
         if attempt.business_rc and not (
             data.business_active_confirmed and data.business_authority_confirmed and data.ownership_structure_confirmed
         ):
