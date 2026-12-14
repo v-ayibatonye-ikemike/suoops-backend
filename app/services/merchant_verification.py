@@ -190,7 +190,9 @@ def start_verification(
     except ValueError as exc:
         raise VerificationError("A valid verification request reference is required.", 400) from exc
     gateway = client or NinjaIdentityClient()
-    gateway.validate_flow(settings.NINJA_FLOW_ID or "")
+    flow = gateway.validate_flow(settings.NINJA_FLOW_ID or "")
+    if flow.id_types != ["bvn"]:
+        raise VerificationError("The live identity flow must require BVN for new checks.", 503)
     user = db.query(User).filter_by(id=user_id).populate_existing().with_for_update().one()
     collision = db.query(MerchantVerification).filter_by(reference=reference).one_or_none()
     if collision and collision.user_id != user_id:

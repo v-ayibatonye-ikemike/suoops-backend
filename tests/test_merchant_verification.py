@@ -31,7 +31,7 @@ from tests.test_invoice_payment_service import _seed
 @pytest.fixture
 def flow():
     return IdentityFlow.model_validate({
-        "id": "vf_fixture1", "status": "active", "sandbox": False, "id_types": ["nin"],
+        "id": "vf_fixture1", "status": "active", "sandbox": False, "id_types": ["bvn"],
         "rules": {
             "min_age": 18, "accept_score": 0.9,
             "fields": [
@@ -83,6 +83,15 @@ def begin(db, merchant):
         consent=True, expected_fee_kobo=30000,
         verified_payout_fingerprint=payout_fingerprint(merchant.user), client=merchant.gateway,
     )
+
+
+def test_new_identity_check_rejects_nin_flow_before_reserving(db_session, merchant, flow):
+    merchant.gateway.validate_flow.return_value = flow.model_copy(update={"id_types": ["nin"]})
+    with pytest.raises(VerificationError, match="must require BVN") as exc:
+        begin(db_session, merchant)
+    assert exc.value.status_code == 503
+    assert merchant.user.wallet_balance_kobo == 100000
+    merchant.gateway.create_link.assert_not_called()
 
 
 def snapshot(attempt, **changes):

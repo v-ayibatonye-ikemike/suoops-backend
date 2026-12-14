@@ -107,10 +107,12 @@ there is no new monthly verification subscription.
   the storefront badge. Tax ID is optional; local transfers remain available.
 - Keep `NINJA_ENABLED=false` until SuoOps has live provider approval, a live
   `sk_` key, approved `vf_` flow, and a per-flow signing secret of at least
-  32 characters. The flow must require NIN, exact business-sourced legal names,
+  32 characters. The flow must require BVN only for new checks, exact business-sourced legal names,
   age 18+, mandatory face/liveness thresholds of at least 85/90, and no paid AML
   add-ons. Revalidate the actual flow on each operation. Configure the provider's
-  signed callback to `/webhooks/ninja`.
+  signed callback to `/webhooks/ninja`. Existing attempts can still reconcile
+  against their original NIN-only flow. During a transition, keep any previously
+  used flow and its webhook configuration available for outstanding attempts.
 - A provisional registry `outcome=verified` is **not** completed identity.
   Require a completed live session, completion timestamp, matching names and
   actual passing face/liveness scores. Then a platform super-admin must review
