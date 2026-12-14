@@ -252,6 +252,7 @@ class InvoicePublicOut(BaseModel):
     online_payments_enabled: bool = False
     international_cards_available: bool = False
     merchant_verified: bool = False
+    merchant_tier: Literal["basic", "identity", "business"] = "basic"
     # True for storefront orders that must be paid online (bank transfer hidden).
     online_only: bool = False
     # Present only once the invoice is paid, so customers can download it.

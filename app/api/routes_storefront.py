@@ -19,7 +19,7 @@ from urllib.parse import quote_plus
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func
-from sqlalchemy.orm import Query, Session, selectinload
+from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_data_owner_id
 from app.api.rate_limit import limiter
@@ -31,7 +31,7 @@ from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
 from app.services.ai.buyer import BuyerShoppingAssistantService
-from app.services.merchant_payment_policy import merchant_verified
+from app.services.merchant_payment_policy import merchant_verified, public_verification
 
 logger = logging.getLogger(__name__)
 
@@ -1014,7 +1014,7 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
     return {
         "slug": slug.lower(),
         "business_name": owner.business_name or owner.name,
-        "merchant_verified": merchant_verified(owner),
+        **public_verification(owner),
         "description": owner.storefront_description,
         "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL),
         "storefront_cover_url": _presign(owner.storefront_cover_url, expires_in=_PUBLIC_ASSET_TTL),
@@ -1100,45 +1100,31 @@ async def ask_storefront_shopping_assistant(
     return BuyerShoppingResponse(**result)
 
 
+def storefront_search_checks(db: Session):
+    """Select these predicates for admin diagnostics and filter by them for shoppers."""
+    user = models.User
+    products = db.query(Product.user_id).filter(*_listable_product_conditions()).distinct()
+    return {
+        "Storefront turned off": user.storefront_enabled.is_(True),
+        "Store not active": user.store_status == "active",
+        "Owner flagged for review": user.flagged_for_review.is_(False),
+        "No storefront link": func.trim(user.storefront_slug) != "",
+        "No logo": func.trim(user.logo_url) != "",
+        "Online payments not set up": user.online_payments_active,
+        "No shopper-ready product (needs an active item with a photo and description)": user.id.in_(products),
+        "No store description": func.trim(user.storefront_description) != "",
+        "No location set": func.trim(user.storefront_state) != "",
+    }
+
+
 def live_storefronts_query(db: Session):
-    """SQL candidates for discovery, before the current merchant policy check.
-
-    "Live" means a shopper can find the store via the global marketplace search.
-    A store must be opted-in, not suspended/delisted, and have ALL of:
-      • a logo
-      • online payments (active merchant settlement account)
-      • at least one shopper-visible product (active + photo + description)
-      • a store description
-      • a location (state, captured via GPS)
-    ``list_public_stores`` REUSES this exact query, so the admin "Live in search"
-    metric and what customers actually see on the landing page can never differ.
-    """
-    product_owner_ids = db.query(Product.user_id).filter(*_listable_product_conditions()).distinct().subquery()
-    return db.query(models.User).filter(
-        models.User.storefront_enabled.is_(True),
-        models.User.store_status == "active",
-        models.User.storefront_slug.isnot(None),
-        models.User.logo_url.isnot(None),
-        models.User.online_payments_active,
-        models.User.storefront_description.isnot(None),
-        models.User.storefront_description != "",
-        models.User.storefront_state.isnot(None),
-        models.User.storefront_state != "",
-        models.User.id.in_(db.query(product_owner_ids)),
-    )
-
-
-def _verified_storefronts(candidates: Query[models.User]):
-    # Expiry and the current payout fingerprint cannot be inferred from approval alone.
-    candidates = candidates.populate_existing().options(
-        selectinload(models.User.tax_profile), selectinload(models.User.merchant_verifications)
-    )
-    return (owner for owner in candidates.yield_per(100) if merchant_verified(owner))
+    """Discovery is independent of business verification and financial privileges."""
+    return db.query(models.User).filter(*storefront_search_checks(db).values())
 
 
 def count_live_storefronts(db: Session) -> int:
     """Number of storefronts visible in the public marketplace/global search."""
-    return sum(1 for _ in _verified_storefronts(live_storefronts_query(db)))
+    return live_storefronts_query(db).count()
 
 
 @public_router.get("/stores", dependencies=[Depends(_no_store)])
@@ -1152,8 +1138,8 @@ def list_public_stores(
 ) -> dict:
     """Public marketplace directory + global search across ALL stores.
 
-    Trust gate: only currently verified businesses that opted in AND have a logo AND verified bank
-    (active Paystack subaccount) AND a shopper-visible product AND a description
+    Listing gate: active, unflagged businesses that opted in AND have a logo AND online
+    payments AND a shopper-visible product AND a description
     AND a location are listed — the SAME gate as the admin "Live in search"
     metric (``live_storefronts_query``). When ``q`` is given it searches business
     name, description, city/state and product names + categories across every
@@ -1177,7 +1163,7 @@ def list_public_stores(
             db.query(Product.user_id)
             .outerjoin(ProductCategory, Product.category_id == ProductCategory.id)
             .filter(
-                Product.is_active.is_(True),
+                *_listable_product_conditions(),
                 or_(Product.name.ilike(like), ProductCategory.name.ilike(like)),
             )
             .distinct()
@@ -1195,12 +1181,13 @@ def list_public_stores(
         )
 
     start = (page - 1) * page_size
-    owners = []
-    total = 0
-    for owner in _verified_storefronts(base.order_by(models.User.storefront_slug.asc())):
-        if start <= total < start + page_size:
-            owners.append(owner)
-        total += 1
+    total = base.count()
+    owners = (
+        base.populate_existing()
+        .options(selectinload(models.User.tax_profile), selectinload(models.User.merchant_verifications))
+        .order_by(models.User.storefront_slug.asc(), models.User.id)
+        .offset(start).limit(page_size).all()
+    )
 
     # For search results, surface up to 3 matching product names per store.
     matched: dict[int, list[str]] = {}
@@ -1211,7 +1198,7 @@ def list_public_stores(
             .outerjoin(ProductCategory, Product.category_id == ProductCategory.id)
             .filter(
                 Product.user_id.in_([o.id for o in owners]),
-                Product.is_active.is_(True),
+                *_listable_product_conditions(),
                 or_(Product.name.ilike(like), ProductCategory.name.ilike(like)),
             )
             .all()
@@ -1229,6 +1216,7 @@ def list_public_stores(
         "stores": [
             {
                 "slug": o.storefront_slug,
+                **public_verification(o),
                 "business_name": o.business_name or o.name,
                 "logo_url": _presign(o.logo_url),
                 "description": o.storefront_description,

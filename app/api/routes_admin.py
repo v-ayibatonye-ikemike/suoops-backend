@@ -6,7 +6,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, case, desc, func, or_
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.api.rate_limit import limiter
 from app.api.routes_admin_auth import get_current_admin
@@ -4704,6 +4704,8 @@ class StorefrontMetricItem(BaseModel):
     risk_flags: list[str]
     # Exactly which live-search requirements this store is missing (empty = live).
     not_live_reasons: list[str]
+    verification_reasons: list[str]
+    merchant_tier: Literal["basic", "identity", "business"]
 
 
 class StorefrontListResponse(BaseModel):
@@ -4715,6 +4717,33 @@ class StorefrontListResponse(BaseModel):
     counts: dict[str, int]
 
 
+def _verification_blockers(owner: models.User) -> list[str]:
+    from app.services.merchant_payment_policy import business_matches, payout_fingerprint, utc
+
+    reasons = []
+    if owner.flagged_for_review:
+        reasons.append("Owner flagged for review")
+    if not owner.merchant_verifications:
+        return [*reasons, "Business verification not submitted"]
+    attempt = owner.merchant_verifications[0]
+    if attempt.status != "approved":
+        status = {"review": "awaiting review", "pending": "in progress", "rejected": "rejected"}
+        return [*reasons, f"Business verification {status.get(attempt.status, 'incomplete')}"]
+    if not attempt.business_rc:
+        reasons.append("Identity review only; business verification required")
+    elif not business_matches(owner) or attempt.business_rc != owner.tax_profile.rc_number:
+        reasons.append("Business registration or name does not match the approval")
+    if not attempt.expires_at or utc(attempt.expires_at) <= dt.datetime.now(dt.timezone.utc):
+        reasons.append("Business verification expired" if attempt.expires_at else "Verification expiry missing")
+    if not (owner.bank_name and owner.account_number and owner.account_name):
+        reasons.append("Payout account incomplete")
+    elif attempt.payout_fingerprint != payout_fingerprint(owner):
+        reasons.append("Profile or payout details changed; re-verification required")
+    if not attempt.identity_verified_at or attempt.reviewed_by is None or not attempt.review_reference:
+        reasons.append("Identity or reviewer confirmation incomplete")
+    return reasons or ["Current business verification required"]
+
+
 @router.get("/storefronts", response_model=StorefrontListResponse)
 def list_storefronts(
     page: int = Query(1, ge=1),
@@ -4722,7 +4751,7 @@ def list_storefronts(
     status_filter: str = Query("all", pattern="^(all|active|suspended|delisted)$"),
     criteria: str | None = Query(
         None,
-        pattern="^(no_products|no_logo|no_online_payments|no_sales|low_rating|thin_profile|flagged_owner)$",
+        pattern="^(live|hidden|live_unverified|low_quality|no_products|no_logo|no_online_payments|no_sales|low_rating|thin_profile|flagged_owner)$",
     ),
     sort_by: str = Query(
         "quality_score",
@@ -4746,7 +4775,16 @@ def list_storefronts(
 
     # Base: anyone who has ever turned on a storefront (regardless of status, so
     # suspended/delisted stores remain visible to admins).
-    q = db.query(models.User).filter(models.User.storefront_slug.isnot(None))
+    from app.api.routes_storefront import storefront_search_checks
+    from app.services.merchant_payment_policy import merchant_tier
+
+    checks = storefront_search_checks(db)
+    q = (
+        db.query(models.User, *checks.values())
+        .filter(models.User.storefront_slug.isnot(None) | models.User.storefront_enabled.is_(True))
+        .populate_existing()
+        .options(selectinload(models.User.tax_profile), selectinload(models.User.merchant_verifications))
+    )
 
     if status_filter != "all":
         q = q.filter(models.User.store_status == status_filter)
@@ -4759,25 +4797,10 @@ def list_storefronts(
             | (models.User.storefront_slug.ilike(term))
         )
 
-    owners = q.limit(ADMIN_LIST_CAP).all()
-    owner_ids = [u.id for u in owners]
-
-    # Owners with at least one SHOPPER-READY product (active + photo + description)
-    # — the exact rule the public live-search gate uses. Distinct from "active"
-    # products (which may lack a photo/description and so aren't listable).
-    from app.api.routes_storefront import _listable_product_conditions
-
-    listable_owner_ids: set[int] = set()
-    if owner_ids:
-        listable_owner_ids = {
-            r[0]
-            for r in (
-                db.query(Product.user_id)
-                .filter(Product.user_id.in_(owner_ids), *_listable_product_conditions())
-                .distinct()
-                .all()
-            )
-        }
+    owners = q.order_by(models.User.id).limit(ADMIN_LIST_CAP + 1).all()
+    truncated = len(owners) > ADMIN_LIST_CAP
+    owners = owners[:ADMIN_LIST_CAP]
+    owner_ids = [row[0].id for row in owners]
 
     # ── Aggregate products per owner ──
     prod_map: dict[int, Any] = {}
@@ -4830,7 +4853,7 @@ def list_storefronts(
         sales_map = {r.issuer_id: r for r in sales_rows}
 
     items: list[StorefrontMetricItem] = []
-    for u in owners:
+    for u, *results in owners:
         p = prod_map.get(u.id)
         r = review_map.get(u.id)
         s = sales_map.get(u.id)
@@ -4868,26 +4891,8 @@ def list_storefronts(
         if u.flagged_for_review:
             flags.append("flagged_owner")
 
-        # ── Exactly why this store is NOT live in public search ──
-        # Mirrors live_storefronts_query one-for-one so the reasons always match
-        # what the marketplace actually gates on. Empty list == live.
-        has_live_description = bool((u.storefront_description or "").strip())
-        has_live_location = bool((u.storefront_state or "").strip())
-        not_live_reasons: list[str] = []
-        if not u.storefront_enabled:
-            not_live_reasons.append("Storefront turned off")
-        if u.store_status != "active":
-            not_live_reasons.append(f"Store {u.store_status}")
-        if not has_logo:
-            not_live_reasons.append("No logo")
-        if not online:
-            not_live_reasons.append("Online payments not set up")
-        if u.id not in listable_owner_ids:
-            not_live_reasons.append("No shopper-ready product (needs a photo + description)")
-        if not has_live_description:
-            not_live_reasons.append("No store description")
-        if not has_live_location:
-            not_live_reasons.append("No location set")
+        not_live_reasons = [label for label, passed in zip(checks, results, strict=True) if not passed]
+        tier = merchant_tier(u)
 
         # ── Quality score (0-100) ──
         score = 50
@@ -4940,26 +4945,33 @@ def list_storefronts(
                 quality_score=score,
                 risk_flags=flags,
                 not_live_reasons=not_live_reasons,
+                merchant_tier=tier,
+                verification_reasons=_verification_blockers(u) if tier == "basic" else [],
             )
         )
 
     # Aggregate status counts across the (unpaginated) matched set.
-    from app.api.routes_storefront import count_live_storefronts
-
     counts = {
         "total": len(items),
         "active": sum(1 for i in items if i.store_status == "active"),
         "suspended": sum(1 for i in items if i.store_status == "suspended"),
         "delisted": sum(1 for i in items if i.store_status == "delisted"),
         "low_quality": sum(1 for i in items if i.quality_score < 40),
-        # Live = discoverable in public global search. Use the SAME query the
-        # marketplace/landing page uses (live_storefronts_query) so this metric
-        # always matches what customers actually see — never the inline
-        # approximation, which over-counted disabled/incomplete stores.
-        "live": count_live_storefronts(db),
+        "live": sum(not i.not_live_reasons for i in items),
+        "hidden": sum(bool(i.not_live_reasons) for i in items),
+        "live_unverified": sum(not i.not_live_reasons and i.merchant_tier == "basic" for i in items),
+        "truncated": int(truncated),
     }
 
-    if criteria:
+    if criteria == "live":
+        items = [i for i in items if not i.not_live_reasons]
+    elif criteria == "hidden":
+        items = [i for i in items if i.not_live_reasons]
+    elif criteria == "live_unverified":
+        items = [i for i in items if not i.not_live_reasons and i.merchant_tier == "basic"]
+    elif criteria == "low_quality":
+        items = [i for i in items if i.quality_score < 40]
+    elif criteria:
         items = [i for i in items if criteria in i.risk_flags]
 
     reverse = sort_order == "desc"

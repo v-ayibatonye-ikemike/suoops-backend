@@ -52,7 +52,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         merchant_cards_available,
         merchant_collection_provider,
         merchant_uses_platform_balance,
-        merchant_verified,
+        public_verification,
     )
 
     flutterwave = merchant_collection_provider(issuer) == "flutterwave"
@@ -78,7 +78,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "paid_at": invoice.paid_at,
         "customer_name": customer_name,
         "business_name": getattr(issuer, "business_name", None),
-        "merchant_verified": merchant_verified(issuer),
+        **public_verification(issuer),
         "business_logo_url": logo_url,
         # Online-only invoices never expose bank details so they cannot be paid
         # offline (which would bypass the platform commission).

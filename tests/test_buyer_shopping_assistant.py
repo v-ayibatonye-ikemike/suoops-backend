@@ -196,6 +196,48 @@ def approved_store(db_session, buyer_store):
     return approval
 
 
+def test_admin_search_visibility_matches_directory(client, db_session, buyer_store, approved_store, monkeypatch):
+    from app.api.routes_admin_auth import get_current_admin
+
+    monkeypatch.setitem(client.app.dependency_overrides, get_current_admin, lambda: object())
+    owner, _ = buyer_store
+
+    def listing(criteria):
+        response = client.get(f"/admin/storefronts?search=helpful-store&criteria={criteria}")
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert listing("live")["storefronts"][0]["not_live_reasons"] == []
+    assert listing("hidden")["total"] == 0
+    owner.tax_profile.cac_verified = False
+    approved_store.business_rc = ""
+    db_session.commit()
+    assert listing("live")["storefronts"][0]["merchant_tier"] == "identity"
+    assert listing("live_unverified")["total"] == 0
+    assert client.get("/public/stores").json()["stores"][0]["merchant_tier"] == "identity"
+    owner.tax_profile.cac_verified = True
+    approved_store.business_rc = owner.tax_profile.rc_number
+    approved_store.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db_session.commit()
+    assert count_live_storefronts(db_session) == 1
+    assert listing("live_unverified")["storefronts"][0]["verification_reasons"] == ["Business verification expired"]
+    db_session.delete(approved_store)
+    db_session.commit()
+    result = listing("live")
+    assert result["counts"]["live_unverified"] == result["counts"]["live"] == 1
+    assert result["storefronts"][0]["not_live_reasons"] == []
+    assert result["storefronts"][0]["verification_reasons"] == ["Business verification not submitted"]
+    owner.flagged_for_review = True
+    db_session.commit()
+    assert count_live_storefronts(db_session) == 0
+    assert listing("hidden")["storefronts"][0]["not_live_reasons"] == ["Owner flagged for review"]
+    owner.flagged_for_review = False
+    owner.logo_url = None
+    db_session.commit()
+    assert listing("live_unverified")["total"] == 0
+    assert listing("hidden")["storefronts"][0]["not_live_reasons"] == ["No logo"]
+
+
 def test_directory_and_assistant_recheck_approval(client, db_session, buyer_store, approved_store):
     owner, _ = buyer_store
     other = models.User(
@@ -215,12 +257,16 @@ def test_directory_and_assistant_recheck_approval(client, db_session, buyer_stor
     for url in ("/public/stores?page_size=1", "/public/stores?page_size=1&q=soap"):
         result = client.get(url)
         assert result.headers["cache-control"] == "no-store"
-        assert result.json()["total"] == count_live_storefronts(db_session) == 1
-        assert [s["slug"] for s in result.json()["stores"]] == ["helpful-store"]
+        assert result.json()["total"] == count_live_storefronts(db_session) == 2
+        assert [(s["slug"], s["merchant_verified"]) for s in result.json()["stores"]] == [("aaa-shop", False)]
+        second = client.get(f"{url}&page=2").json()["stores"]
+        assert [(s["slug"], s["merchant_verified"]) for s in second] == [("helpful-store", True)]
 
     approved_store.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
     db_session.commit()
-    assert client.get("/public/stores?page_size=1&q=soap").json()["total"] == count_live_storefronts(db_session) == 0
+    expired = client.get("/public/stores?q=soap").json()
+    assert expired["total"] == count_live_storefronts(db_session) == 2
+    assert all(not s["merchant_verified"] for s in expired["stores"])
     direct = client.get("/public/store/helpful-store")
     assert direct.headers["cache-control"] == "no-store"
     assert direct.json()["merchant_verified"] is False
