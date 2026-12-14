@@ -19,6 +19,37 @@ from app.services.ninja_identity import NinjaIdentityClient, VerificationError
 from tests import test_merchant_verification as verification_cases
 from tests.test_merchant_verification import begin, snapshot
 
+
+def test_missing_environment_requires_matching_live_listing(db_session, merchant, flow):
+    from app.services import merchant_verification as service
+
+    attempt = begin(db_session, merchant)
+    detail = snapshot(attempt, outcome="review").model_dump(exclude={"sandbox"})
+    with patch.object(NinjaIdentityClient, "_request", side_effect=[detail, [detail]]) as request:
+        result = NinjaIdentityClient().snapshot(attempt.provider_id)
+        assert request.call_args.kwargs["params"] == {
+            "sandbox": "false", "customer_ref": attempt.reference, "limit": 100,
+        }
+    for _ in range(2):
+        service.apply_snapshot(db_session, attempt.id, result, flow)
+    status = service.verification_status(db_session, merchant.user)
+    assert status["provider_review"] and not status["identity_on_file"]
+    assert status["charged_kobo"] == 30000 and status["reserved_kobo"] == 0
+    assert status["tier"] == "basic" and not status["verification_url"]
+
+
+@pytest.mark.parametrize("change", [
+    {"sandbox": True}, {"sandbox": "false"}, {"sandbox": None}, {"id": "vs_other"},
+    {"flow_id": "different"}, {"customer_ref": "other"}, "duplicate", "missing",
+])
+def test_unconfirmed_live_listing_is_blocked(db_session, merchant, change):
+    attempt = begin(db_session, merchant)
+    detail = snapshot(attempt).model_dump(exclude={"sandbox"})
+    rows = [detail, detail] if change == "duplicate" else [] if change == "missing" else [{**detail, **change}]
+    with patch.object(NinjaIdentityClient, "_request", side_effect=[detail, rows]), pytest.raises(VerificationError):
+        NinjaIdentityClient().snapshot(attempt.provider_id)
+    assert attempt.fee_reserved_kobo == 30000
+
 flow = verification_cases.flow
 merchant = verification_cases.merchant
 

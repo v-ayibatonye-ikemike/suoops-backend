@@ -25,6 +25,7 @@ from app.models.admin_models import AdminUser
 from app.models.models import MerchantVerification, User
 from app.services import merchant_verification as service
 from app.services.fastcac_service import verify_business_cac
+from app.services.merchant_payment_policy import business_matches, payout_fingerprint
 from app.services.ninja_identity import NinjaIdentityClient, VerificationError, configured
 from app.services.tax_service import TaxProfileService
 
@@ -46,12 +47,18 @@ class IdentitySetup(BaseModel):
     expected_fee_kobo: int = Field(ge=1)
 
 
+class BusinessSubmission(BaseModel):
+    reference: UUID
+    consent: Literal[True]
+
+
 class ReviewSetup(BaseModel):
     approve: bool
     business_active_confirmed: bool = False
     business_authority_confirmed: bool = False
     ownership_structure_confirmed: bool = False
     bank_ownership_confirmed: bool = False
+    sole_proprietor_confirmed: StrictBool = False
     evidence_reference: str = Field(min_length=10, max_length=200)
 
 
@@ -104,7 +111,12 @@ async def start(
         raise HTTPException(404, "User not found.")
     if data.identity_only == bool(user.tax_profile and user.tax_profile.cac_verified):
         raise VerificationError("Registration status changed. Refresh and confirm the verification type.", 409)
-    fingerprint = await service.verify_payout_bank(db, user, f"{data.first_name} {data.last_name}")
+    # Company identity is collected before settlement readiness. Personal sellers
+    # still need their own confirmed bank before the paid identity check.
+    fingerprint = (
+        payout_fingerprint(user) if business_matches(user)
+        else await service.verify_payout_bank(db, user, f"{data.first_name} {data.last_name}")
+    )
     from starlette.concurrency import run_in_threadpool
 
     await run_in_threadpool(
@@ -113,6 +125,31 @@ async def start(
         reference=str(data.reference), consent=data.consent, expected_fee_kobo=data.expected_fee_kobo,
         verified_payout_fingerprint=fingerprint,
     )
+    db.expire(user, ["merchant_verifications"])
+    return service.verification_status(db, user)
+
+
+@router.post("/merchant-verification/business-review")
+@limiter.limit("3/minute")
+async def submit_business(
+    request: Request, data: BusinessSubmission, user_id: AdminUserDep, db: Session = Depends(get_db),
+) -> dict:
+    from starlette.concurrency import run_in_threadpool
+
+    if not configured():
+        raise VerificationError("Identity confirmation is temporarily unavailable.", 503)
+    attempt = service.latest_attempt(db, user_id)
+    if not attempt or attempt.reference != str(data.reference):
+        raise VerificationError("Refresh your verification before submitting.", 409)
+    attempt = await run_in_threadpool(service.refresh_verification, db, user_id)
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(404, "User not found.")
+    if attempt.reference != str(data.reference) or not service.can_resubmit_business(user, attempt):
+        raise VerificationError("A current identity check and matching CAC registration are required.", 409)
+    names = json.loads(decrypt_value(attempt.encrypted_name) or "[]")
+    fingerprint = await service.verify_payout_bank(db, user, " ".join(names), allow_bn_personal=True)
+    service.submit_business_review(db, user_id, str(data.reference), fingerprint)
     db.expire(user, ["merchant_verifications"])
     return service.verification_status(db, user)
 
@@ -197,6 +234,9 @@ def review_queue(
             "legal_names": json.loads(decrypt_value(row.encrypted_name) or "[]"),
             "business_name": row.business_name, "business_rc": row.business_rc,
             "identity_verified_at": row.identity_verified_at,
+            "provider_status": row.provider_status,
+            "provider_review": row.provider_outcome == "review",
+            "bank_changed": row.payout_fingerprint != payout_fingerprint(row.user),
             "reference": row.reference, "provider_id": row.provider_id,
             "reserved_kobo": row.fee_reserved_kobo,
         }
@@ -227,7 +267,11 @@ async def review(
         if user is None:
             raise HTTPException(404, "User not found.")
         names = json.loads(decrypt_value(attempt.encrypted_name) or "[]")
-        await service.verify_payout_bank(db, user, " ".join(names))
+        fingerprint = await service.verify_payout_bank(
+            db, user, " ".join(names), allow_bn_personal=data.sole_proprietor_confirmed,
+        )
+        if fingerprint != attempt.payout_fingerprint:
+            raise VerificationError("The merchant must submit their updated bank details for review.", 409)
     result = service.review_verification(
         db, attempt_id, admin_id=admin.id, approve=data.approve, evidence_reference=data.evidence_reference,
     )

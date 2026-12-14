@@ -174,24 +174,55 @@ class NinjaIdentityClient:
     def snapshot(self, provider_id: str) -> IdentitySnapshot:
         if not provider_id.startswith("vs_") or not provider_id.removeprefix("vs_").isalnum():
             raise VerificationError("Invalid identity verification reference.", 400)
+        data = self._request("GET", f"/api/verifications/{provider_id}")
+        if isinstance(data, dict) and "sandbox" not in data:
+            # Live detail responses can omit this field. Live keys can also
+            # read sandbox sessions, so corroborate the exact session first.
+            reference = data.get("customer_ref")
+            if data.get("id") != provider_id or not isinstance(reference, str) or not reference:
+                raise VerificationError("The identity session could not be confirmed.")
+            rows = self._request(
+                "GET", "/api/verifications", params={"sandbox": "false", "customer_ref": reference, "limit": 100},
+            )
+            matches = [
+                row for row in rows if isinstance(row, dict) and row.get("customer_ref") == reference
+            ] if isinstance(rows, list) else []
+            if (
+                len(matches) != 1 or matches[0].get("id") != provider_id
+                or matches[0].get("flow_id") != data.get("flow_id")
+                or matches[0].get("sandbox", False) is not False
+            ):
+                raise VerificationError("The live identity session could not be confirmed.")
+            data = {**data, "sandbox": False}
         try:
-            return IdentitySnapshot.model_validate(self._request("GET", f"/api/verifications/{provider_id}"))
-        except ValidationError as exc:
-            raise VerificationError("The identity result could not be validated.") from exc
+            return IdentitySnapshot.model_validate(data)
+        except ValidationError:
+            raise VerificationError("The identity result could not be validated.") from None
 
     def find_reference(self, reference: str) -> IdentitySnapshot | None:
-        data = self._request("GET", "/api/verifications", params={"customer_ref": reference, "limit": 100})
+        data = self._request(
+            "GET", "/api/verifications", params={"customer_ref": reference, "sandbox": "false", "limit": 100},
+        )
         if not isinstance(data, list):
             raise VerificationError("The identity provider returned an invalid session list.")
         matches = [item for item in data if isinstance(item, dict) and item.get("customer_ref") == reference]
         if not matches:
             return None
-        if len(matches) != 1:
+        if len(matches) != 1 or len(data) >= 100:
             raise VerificationError("Multiple identity sessions need support reconciliation.", 409)
+        row = matches[0]
+        if "sandbox" not in row and isinstance(row.get("id"), str):
+            result = self.snapshot(row["id"])
+            if (
+                result.sandbox or result.customer_ref != reference
+                or result.id != row["id"] or result.flow_id != row.get("flow_id")
+            ):
+                raise VerificationError("The recovered live identity session does not match.", 409)
+            return result
         try:
-            return IdentitySnapshot.model_validate(matches[0])
-        except ValidationError as exc:
-            raise VerificationError("The recovered identity session could not be validated.") from exc
+            return IdentitySnapshot.model_validate(row)
+        except ValidationError:
+            raise VerificationError("The recovered identity session could not be validated.") from None
 
     def cancel(self, provider_id: str) -> None:
         if not provider_id.startswith("vs_") or not provider_id.removeprefix("vs_").isalnum():

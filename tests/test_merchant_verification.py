@@ -438,6 +438,29 @@ def test_incomplete_or_weak_proofs_cannot_be_approved(db_session, merchant, flow
     assert not merchant_verified(merchant.user)
 
 
+def test_owner_before_bank_can_reuse_identity_once(db_session, merchant, flow):
+    from app.services import merchant_verification as service
+
+    user = merchant.user
+    bank = user.bank_name, user.account_number, user.account_name
+    user.bank_name = user.account_number = user.account_name = None
+    db_session.commit()
+    attempt = begin(db_session, merchant)
+    apply_snapshot(db_session, attempt.id, snapshot(attempt), flow)
+    expiry = attempt.expires_at
+    state = service.verification_status(db_session, user)
+    assert state["identity_on_file"] and state["business_payout_pending"] and not state["bank_linked"]
+    user.bank_name, user.account_number, user.account_name = bank
+    db_session.commit()
+    assert service.can_resubmit_business(user, attempt)
+    fingerprint = payout_fingerprint(user)
+    service.submit_business_review(db_session, user.id, attempt.reference, fingerprint)
+    assert attempt.status == "review" and service.utc(attempt.expires_at) == service.utc(expiry)
+    assert user.wallet_balance_kobo == 70000
+    with pytest.raises(service.VerificationError):
+        service.submit_business_review(db_session, user.id, attempt.reference, fingerprint)
+
+
 def test_complete_identity_still_requires_business_review(db_session, merchant, flow):
     attempt = begin(db_session, merchant)
     proof = snapshot(attempt)
