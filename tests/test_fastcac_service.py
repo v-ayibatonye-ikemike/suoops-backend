@@ -2,6 +2,7 @@
 
 import copy
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import httpx
@@ -21,6 +22,7 @@ from app.db.session import get_db
 from app.models.models import User
 from app.models.tax_models import TaxProfile
 from app.services import fastcac_service as service
+from app.services.merchant_payment_policy import payout_fingerprint
 from app.services.tax_service import TaxProfileService
 from app.utils.validators import normalize_tax_id
 
@@ -150,7 +152,30 @@ def test_record_presence_does_not_claim_active_status(db, provider):
     result = verify(db)
     assert result.profile.cac_verified
     assert result.registry_status == "INACTIVE"
+    assert service.registry_status_for_review(result.profile) == "inactive"
+    assert verify(db, refresh_status=True).charged_kobo == 0
+    assert len(provider.requests) == 1
     assert not result.profile.tin_verified
+
+
+@pytest.mark.parametrize("age_days", [None, 29, 30])
+def test_status_refresh_preserves_registration_and_charges_only_for_a_new_lookup(db, provider, age_days):
+    profile = verify(db).profile
+    user = db.query(User).one()
+    before = payout_fingerprint(user)
+    if age_days is None:
+        profile.cac_registry_active = None
+        profile.cac_status_checked_at = None
+    else:
+        profile.cac_status_checked_at = datetime.now(timezone.utc) - timedelta(days=age_days)
+    db.commit()
+    assert service.registry_status_for_review(profile) == {None: "missing", 29: "active", 30: "stale"}[age_days]
+    assert verify(db).charged_kobo == 0
+    result = verify(db, refresh_status=True)
+    assert result.charged_kobo == (0 if age_days == 29 else FEE)
+    assert len(provider.requests) == (1 if age_days == 29 else 2)
+    assert service.registry_status_for_review(result.profile) == "active"
+    assert payout_fingerprint(user) == before
 
 
 @pytest.mark.parametrize("number", ["RC 1234567", "rc-1234567", " RC1234567 "])

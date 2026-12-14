@@ -87,6 +87,8 @@ class TaxProfile(Base):
     cac_verified = Column(Boolean, default=False)
     cac_registered_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     cac_verified_at = Column(DateTime, nullable=True)
+    cac_registry_active: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    cac_status_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Business type (for reporting clarity only, not enforcement)
     business_type = Column(String(20), default="mixed")  # goods, services, mixed

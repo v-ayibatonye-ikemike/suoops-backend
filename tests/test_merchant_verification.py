@@ -63,6 +63,7 @@ def merchant(db_session, monkeypatch, flow):
     profile = TaxProfile(
         user_id=user.id, rc_number="RC1234567", cac_verified=True,
         cac_registered_name="OWNER BIZ", cac_verified_at=datetime.now(timezone.utc),
+        cac_registry_active=True, cac_status_checked_at=datetime.now(timezone.utc),
     )
     db_session.add(profile)
     admin = AdminUser(name="Reviewer", email="reviewer@example.test", hashed_password="fixture", is_super_admin=True)

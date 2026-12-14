@@ -6,7 +6,7 @@ import hashlib
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Literal
 
@@ -20,7 +20,7 @@ from app.core.config import settings
 from app.core.exceptions import InvalidCACError, LookupBalanceExhaustedError, ServiceUnavailableError, TaxError
 from app.models.models import User
 from app.models.tax_models import TaxProfile
-from app.services.merchant_payment_policy import business_names_match, profile_name
+from app.services.merchant_payment_policy import business_names_match, profile_name, utc
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +67,15 @@ def verification_options() -> dict:
         "tin": {"available": False, "fee_kobo": None},
         "cac": {"available": _configured(), "fee_kobo": settings.FASTCAC_CAC_COST_KOBO},
     }
+
+
+def registry_status_for_review(profile: TaxProfile | None) -> Literal["active", "inactive", "stale", "missing"]:
+    if not profile or profile.cac_registry_active is None or not profile.cac_status_checked_at:
+        return "missing"
+    age = datetime.now(timezone.utc) - utc(profile.cac_status_checked_at)
+    if age < timedelta(0) or age >= timedelta(days=30):
+        return "stale"
+    return "active" if profile.cac_registry_active else "inactive"
 
 
 def _normalize_cac(number: str) -> str:
@@ -134,6 +143,7 @@ def verify_business_cac(
     *,
     consent: bool,
     expected_fee_kobo: int,
+    refresh_status: bool = False,
     client: FastCACClient | None = None,
 ) -> VerificationResult:
     if consent is not True:
@@ -158,10 +168,17 @@ def verify_business_cac(
             raise BusinessNameMismatch()
         if profile.cac_verified and profile.rc_number == identifier and profile.cac_verified_at:
             matches = business_names_match(user.business_name, profile.cac_registered_name)
-            db.rollback()
             if not matches:
+                db.rollback()
                 raise BusinessNameMismatch()
-            return VerificationResult(profile, 0)
+            status = registry_status_for_review(profile)
+            # Reuse a recent inactive result for one day to avoid charging for repeated submissions.
+            if not refresh_status or status == "active" or (
+                status == "inactive" and profile.cac_status_checked_at
+                and datetime.now(timezone.utc) - utc(profile.cac_status_checked_at) < timedelta(days=1)
+            ):
+                db.rollback()
+                return VerificationResult(profile, 0)
         fee = settings.FASTCAC_CAC_COST_KOBO
         if not _configured():
             raise ServiceUnavailableError("FastCAC", reason="Live registration lookup is not configured yet.")
@@ -180,9 +197,15 @@ def verify_business_cac(
             db.commit()
             raise
         user.wallet_balance_kobo = balance - fee
-        profile.rc_number = identifier
-        profile.cac_registered_name = match.record.name.strip()
-        profile.mark_verified(cac=True)
+        if not (
+            profile.cac_verified and profile.cac_verified_at and profile.rc_number == identifier
+            and business_names_match(profile.cac_registered_name, match.record.name)
+        ):
+            profile.rc_number = identifier
+            profile.cac_registered_name = match.record.name.strip()
+            profile.mark_verified(cac=True)
+        profile.cac_registry_active = match.record.active
+        profile.cac_status_checked_at = datetime.now(timezone.utc)
         profile.last_verification_at = datetime.now(timezone.utc)
         db.commit()
         db.refresh(profile)
