@@ -389,6 +389,14 @@ def cancel_verification(
     )
 
 
+def needs_sole_proprietor_evidence(user: User) -> bool:
+    profile = user.tax_profile
+    return bool(
+        profile and bank_requirement(user) == "business_or_sole_proprietor"
+        and _bank_words(user.account_name) != _bank_words(profile.cac_registered_name)
+    )
+
+
 async def verify_payout_bank(
     db: Session, user: User, legal_name: str, *, allow_bn_personal: bool = False,
 ) -> str:

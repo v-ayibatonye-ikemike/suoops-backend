@@ -115,11 +115,13 @@ there is no new monthly verification subscription.
   used flow and its webhook configuration available for outstanding attempts.
 - A provisional registry `outcome=verified` is **not** completed identity.
   Require a completed live session, completion timestamp, matching names and
-  actual passing face/liveness scores. Then a platform super-admin must review
-  payout ownership and, for businesses, current active CAC registration, the
-  person's authority and current director/beneficial owner or proprietor records,
-  with an auditable supporting-ticket reference. The support console's Merchant
-  Verification page has no override for missing biometric proof.
+  actual passing face/liveness scores. On approval, SuoOps rechecks the verified
+  identity and the linked payout account name. A platform super-admin records an
+  auditable evidence reference and, for businesses, confirms current active CAC
+  registration, authority, and director/beneficial owner or proprietor records.
+  A personal account for a registered business name still requires sole-proprietor
+  evidence. The review queue shows the recorded registry lookup separately; it
+  does not override missing biometric proof or a changed payout account.
 - Without a verified CAC record, explicitly request `identity_only: true` for
   personal verification against the individual's own payout account. An empty
   `business_rc` denotes this scope. Personal approval never confers business
