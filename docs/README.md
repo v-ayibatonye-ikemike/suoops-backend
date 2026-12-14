@@ -198,6 +198,39 @@ canceled by the storefront abandoned-order cleanup.
 Settings, directory visibility and operator counts recognise both historical
 Paystack opt-ins and new Flutterwave opt-ins.
 
+#### Automatic merchant routing
+
+Set `ESCROW_TRUSTED_COLLECTOR_PROVIDER=flutterwave` to opt in to trust-based
+collection routing. Business-verified merchants use that provider; basic and
+identity-only merchants use `ESCROW_COLLECTOR_PROVIDER`. The business tier requires
+approved, unexpired identity review, matching CAC/business and payout details,
+and no review flag. Eligibility is re-evaluated for each new payment, including
+under the checkout lock. Losing verification returns new payments to the default
+rail and disables cards; it does not migrate existing payments.
+
+For a Flutterwave-first launch set both collector settings to `flutterwave`.
+After Paystack approval and acceptance testing, change only
+`ESCROW_TRUSTED_COLLECTOR_PROVIDER=paystack` to move business-verified merchants'
+new payments to Paystack while other tiers remain on Flutterwave. Each selected
+rail needs its secret and working verification, refund and payout configuration.
+Missing configuration fails explicitly; there is no automatic retry on the other
+provider after a gateway failure.
+
+With routing enabled, both rails collect into their own platform balance using
+the existing escrow/payout records and provider-neutral merchant opt-in. No new
+seller subaccount is required when the trusted route changes. Card availability
+uses the selected provider's international approval flag and still requires
+business verification and `ESCROW_HOLD_BANK_TRANSFER_ONLY=false`.
+Each transaction records its collector and merchant tier. Verification, refunds
+and payouts continue on the recorded rails even after routing configuration or
+merchant eligibility changes. Invoice wallets remain on Paystack.
+
+Routing does not promise faster processing or instant settlement, shorten existing
+buyer-protection windows, or bypass risk, cooldown or settlement-evidence checks.
+The existing stronger track-record rules for exposure limits and protection
+windows are unchanged. Leave the trusted collector setting unset to preserve
+legacy single-provider/subaccount behavior.
+
 Ordinary business invoices keep the existing manual wallet fee at creation and
 pay only their invoice value at checkout: no second SuoOps fee is added.
 Storefront buyers pay goods plus the existing service/delivery fees; merchant

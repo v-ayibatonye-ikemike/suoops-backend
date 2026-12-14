@@ -233,6 +233,9 @@ class BaseAppSettings(BaseSettings):
     # Held funds remain in the platform balance; non-held payments split to the
     # issuer's provider-specific bank subaccount. Refunds follow the collector.
     ESCROW_COLLECTOR_PROVIDER: str = "paystack"
+    # Opt in to automatic business-tier routing. Other tiers use the collector
+    # above; both rails retain platform-balance holds and buyer protection.
+    ESCROW_TRUSTED_COLLECTOR_PROVIDER: Literal["flutterwave", "paystack"] | None = None
     # Consolidate a seller's multiple due held orders into ONE payout transfer
     # per settlement run (fewer provider fees; the seller sees a single credit
     # instead of dozens). OFF by default — enable only after verifying batched
