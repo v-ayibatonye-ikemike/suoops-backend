@@ -492,14 +492,11 @@ class InvoiceStatusMixin:
         settle_bank = getattr(user, "payout_bank_name", None) or getattr(user, "bank_name", None)
         settle_to = f"your {settle_bank} account" if settle_bank else "your bank account"
         is_storefront = getattr(invoice, "channel", None) == "storefront"
-        # Buyer-protection HELD order? (an escrow row exists for this invoice)
-        held_escrow = None
-        if is_storefront:
-            held_escrow = (
-                self.db.query(models.StorefrontOrderEscrow)
-                .filter(models.StorefrontOrderEscrow.invoice_id == invoice.id)
-                .first()
-            )
+        from app.services.merchant_settlements import international_fees, seller_settlements
+
+        row = seller_settlements(self.db, user.id).filter(models.StorefrontOrderEscrow.invoice_id == invoice.id).first()
+        held_escrow = row[0] if row else None
+        fees = international_fees(row[2], row[0]) if row else None
         # Automated courier order? The courier collects and delivers using the
         # buyer's contact + address it already holds, so the seller doesn't need
         # (and shouldn't receive) the buyer's phone or home address.
@@ -511,9 +508,8 @@ class InvoiceStatusMixin:
             header = "🛒 New paid order — payment confirmed ✅"
             if is_service:
                 footer = (
-                    "✅ No delivery needed — this is a service order. You'll be paid your "
-                    "full amount automatically after the buyer-protection window, or "
-                    f"sooner when the buyer confirms.\n🔗 Order details:\n{order_link}"
+                    "✅ No delivery needed — this is a service order. Buyer confirmation "
+                    f"can end protection early.\n🔗 Order details:\n{order_link}"
                 )
             elif held_escrow is not None:
                 footer = (
@@ -532,7 +528,17 @@ class InvoiceStatusMixin:
                 "📦 No action needed — your customer already has the receipt.\n" f"🔗 Invoice details:\n{order_link}"
             )
         # Settlement copy differs for held (buyer-protection) vs normal orders.
-        if held_escrow is not None:
+        if fees:
+            settle_line = (
+                f"International payment — gross ₦{fees['gross_kobo'] / 100:,.2f}\n"
+                f"Processor fee: −₦{fees['processor_kobo'] / 100:,.2f}\n"
+                f"Platform fee: −₦{fees['platform_kobo'] / 100:,.2f}\n"
+                f"Already covered (prepaid or storefront): +₦{fees['credit_kobo'] / 100:,.2f}\n"
+                f"Net payout: ₦{fees['net_kobo'] / 100:,.2f} to {settle_to} after provider settlement"
+                + (" and buyer protection" if is_storefront else "")
+                + ".\n\n"
+            )
+        elif held_escrow is not None and is_storefront and held_escrow.payout_kobo == held_escrow.gross_kobo:
             _confirm_clause = (
                 "sooner when the buyer confirms it's done" if is_service else "sooner if the buyer confirms delivery"
             )
@@ -542,6 +548,8 @@ class InvoiceStatusMixin:
                 f"buyer-protection window passes — {_confirm_clause}. (The service "
                 "fee was paid by the buyer.)\n\n"
             )
+        elif held_escrow is not None:
+            settle_line = "💰 Check your dashboard for payout details and settlement status.\n\n"
         else:
             settle_line = (
                 f"💰 Your full payment settles to {settle_to} by the next business "

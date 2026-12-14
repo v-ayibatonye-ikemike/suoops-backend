@@ -567,6 +567,12 @@ def activate_escrow_on_payment(
     escrow.settle_at = next_settlement_after(paid_at)
     if charge_reference:
         escrow.charge_reference = charge_reference
+        from app.models.payment_models import PaymentTransaction
+        from app.services.international_pricing import apply_pricing
+
+        payment = db.query(PaymentTransaction).filter_by(reference=charge_reference).one_or_none()
+        if payment is not None:
+            apply_pricing(payment, invoice, escrow)
     if card_fingerprint:
         escrow.card_fingerprint = card_fingerprint
     # A blocked/over-velocity card (or any supplied reason) → hold for review so
@@ -602,8 +608,8 @@ def activate_escrow_on_payment(
 
 def _provider_settlement_cleared(db: Session, escrow, cache: dict | None = None) -> bool:
     from app.models.payment_models import PaymentTransaction
+    from app.services import flutterwave_settlements, paystack_settlements
     from app.services.collections.base import CollectionError
-    from app.services.flutterwave_settlements import settled_charges
 
     transaction = db.query(PaymentTransaction).filter_by(reference=escrow.charge_reference).one_or_none()
     if transaction is None and escrow.charge_reference and not settings.ESCROW_HOLD_BANK_TRANSFER_ONLY:
@@ -619,21 +625,37 @@ def _provider_settlement_cleared(db: Session, escrow, cache: dict | None = None)
         if seller is None or not merchant_verified(seller):
             logger.warning("Card payout remains held: merchant verification is not current escrow=%s", escrow.id)
             return False
+    pricing = meta.get("verified_pricing")
+    if pricing is not None and pricing.get("kind") != "domestic":
+        from app.services.merchant_settlements import international_fees
+
+        if not international_fees(meta, escrow):
+            logger.error("Missing reconciled international pricing for escrow=%s", escrow.id)
+            return False
     if not meta.get("requires_provider_settlement") or meta.get("provider_settlement_confirmed"):
         return True
     provider_id = meta.get("provider_transaction_id")
-    if meta.get("collector") != "flutterwave" or not provider_id:
+    collector = meta.get("collector")
+    if collector not in ("flutterwave", "paystack") or not provider_id:
         logger.error("Cannot confirm card settlement for escrow=%s: collection identity missing", escrow.id)
         return False
     start = transaction.created_at.date()
     cache = {} if cache is None else cache
+    cache_key = (collector, start)
+    end = dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=1)
     try:
-        if start not in cache:
-            cache[start] = settled_charges(start, dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=1))
+        if cache_key not in cache:
+            if collector == "paystack":
+                cache[cache_key] = paystack_settlements.settled_charges(start, end)
+            else:
+                cache[cache_key] = flutterwave_settlements.settled_charges(start, end)
     except CollectionError:
         logger.exception("Card settlement verification unavailable for escrow=%s; payout remains held", escrow.id)
         return False
-    settlement_id = cache[start].get((escrow.charge_reference, str(provider_id)))
+    identity = (escrow.charge_reference, str(provider_id))
+    settlement_id = cache[cache_key].get(
+        (*identity, transaction.amount) if collector == "paystack" else identity
+    )
     if not settlement_id:
         logger.info("Card collection has not settled; escrow=%s remains held", escrow.id)
         return False

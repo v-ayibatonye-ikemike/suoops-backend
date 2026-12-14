@@ -282,6 +282,7 @@ async def test_trusted_checkout_and_historical_rail_survive_switch(
     transaction = db_session.query(PaymentTransaction).filter_by(reference=result["reference"]).one()
     assert transaction.provider.value == trusted
     assert transaction.payment_metadata["collector"] == trusted
+    assert transaction.payment_metadata["requires_provider_settlement"] is True
     assert transaction.payment_metadata["merchant_tier"] == "business"
     escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=merchant.invoice.id).one()
     assert escrow.fee_kobo == 0
@@ -778,6 +779,7 @@ def test_only_authoritative_paystack_bank_transfer_bypasses_new_identity_gate(
     meta = {"invoice_id": merchant.invoice.invoice_id, "collector": "paystack"}
     if required is not None:
         meta["requires_merchant_verification"] = required
+        meta["requires_provider_settlement"] = required
     transaction = PaymentTransaction(
         user_id=merchant.user.id, reference="INVPAY-MERCHANT-FIXTURE", amount=1100000,
         currency="NGN", payment_metadata=meta, plan_before=merchant.user.plan, plan_after=merchant.user.plan,
@@ -791,9 +793,13 @@ def test_only_authoritative_paystack_bank_transfer_bypasses_new_identity_gate(
         patch("app.api.routes_webhooks._finalize_invoice_payment", return_value={"status": "ok"}),
     ):
         provider.return_value.verify_charge.return_value = ChargeStatus(
-            status="successful", amount_kobo=1100000, currency="NGN", raw={"data": {"channel": channel}},
+            status="successful", amount_kobo=1100000, currency="NGN", provider_tx_id="17",
+            raw={"data": {"channel": channel, "reference": transaction.reference}},
         )
         _handle_paystack_invoice_payment({
             "event": "charge.success", "data": {"reference": transaction.reference},
         }, db_session, None)
     assert transaction.payment_metadata.get("requires_merchant_verification") is expected
+    assert transaction.payment_metadata.get("requires_provider_settlement") is expected
+    if required:
+        assert transaction.payment_metadata["provider_transaction_id"] == "17"

@@ -126,7 +126,8 @@ def test_settlement_reads_every_declared_page(monkeypatch):
 
 
 @pytest.mark.parametrize("batch", [False, True])
-def test_card_payout_waits_for_matching_provider_settlement(db_session, monkeypatch, batch):
+@pytest.mark.parametrize("rail", ["paystack", "flutterwave"])
+def test_card_payout_waits_for_matching_provider_settlement(db_session, monkeypatch, batch, rail):
     from app.services import escrow_service as es
 
     issuer, invoice = _seed(db_session)
@@ -149,13 +150,13 @@ def test_card_payout_waits_for_matching_provider_settlement(db_session, monkeypa
         reference=reference,
         amount=int(invoice.amount * 100),
         currency="NGN",
-        provider=PaymentProvider.FLUTTERWAVE,
+        provider=PaymentProvider.PAYSTACK if rail == "paystack" else PaymentProvider.FLUTTERWAVE,
         status=PaymentStatus.SUCCESS,
         plan_before="free",
         plan_after="free",
         customer_email="fixture@example.com",
         payment_metadata={
-            "collector": "flutterwave",
+            "collector": rail,
             "requires_provider_settlement": True,
             "provider_transaction_id": "17",
         },
@@ -163,14 +164,14 @@ def test_card_payout_waits_for_matching_provider_settlement(db_session, monkeypa
     db_session.add(transaction)
     db_session.commit()
     provider = _fake_provider()
-    provider.name = "flutterwave"
+    provider.name = rail
     monkeypatch.setattr("app.services.payouts.get_payout_provider_named", lambda name: provider)
     evidence = {}
-    monkeypatch.setattr("app.services.flutterwave_settlements.settled_charges", lambda *args: evidence)
+    monkeypatch.setattr(f"app.services.{rail}_settlements.settled_charges", lambda *args: evidence)
 
     def release():
         return (
-            es.release_seller_batch(db_session, [escrow], provider_name="flutterwave")
+            es.release_seller_batch(db_session, [escrow], provider_name=rail)
             if batch
             else es.release_escrow(
                 db_session,
@@ -180,10 +181,13 @@ def test_card_payout_waits_for_matching_provider_settlement(db_session, monkeypa
 
     assert not release()
     assert not provider.sent and escrow.transfer_reference is None
-    evidence[(reference, "18")] = 11
+    amount = (transaction.amount,) if rail == "paystack" else ()
+    evidence[(reference, "18", *amount)] = 11
+    if rail == "paystack":
+        evidence[(reference, "17", transaction.amount - 1)] = 11
     assert not release()
     assert not provider.sent
-    evidence[(reference, "17")] = 11
+    evidence[(reference, "17", *amount)] = 11
     assert release()
     assert len(provider.sent) == 1
     assert provider.sent[0][1] == int(invoice.amount * 100)

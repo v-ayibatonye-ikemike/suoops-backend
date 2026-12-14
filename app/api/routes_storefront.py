@@ -16,7 +16,7 @@ from decimal import Decimal
 from typing import Annotated
 from urllib.parse import quote_plus
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
@@ -32,6 +32,7 @@ from app.models.inventory_models import storefront_product_conditions as _listab
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.merchant_payment_policy import merchant_verified, public_verification
+from app.services.merchant_settlements import international_fees, seller_settlements, settlement_item
 
 logger = logging.getLogger(__name__)
 
@@ -652,11 +653,48 @@ def _load_owner_escrow(db: Session, user_id: int, invoice_public_id: str):
     return row  # (escrow, customer) or None
 
 
+@router.get("/storefront/escrow/history")
+def escrow_history(
+    current_user_id: Annotated[int, Depends(get_current_user_id)],
+    db: Annotated[Session, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict:
+    """Seller only, newest first. Optional international_fees amounts are integer kobo."""
+    escrow = models.StorefrontOrderEscrow
+    rows = (
+        seller_settlements(db, current_user_id)
+        .order_by(escrow.created_at.desc(), escrow.id.desc())
+        .offset(offset)
+        .limit(limit + 1)
+        .all()
+    )
+    return {"items": [settlement_item(*row) for row in rows[:limit]], "has_more": len(rows) > limit}
+
+
+@router.get("/storefront/orders/{invoice_id}/settlement-receipt")
+def settlement_receipt(
+    invoice_id: str,
+    current_user_id: Annotated[int, Depends(get_current_user_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Seller-only receipt for a released payout; never a customer payment receipt."""
+    row = (
+        seller_settlements(db, current_user_id)
+        .filter(models.Invoice.invoice_id == invoice_id, models.StorefrontOrderEscrow.status == "released")
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Settlement receipt not found")
+    return settlement_item(*row)
+
+
 @router.get("/storefront/orders/{invoice_id}")
 def get_order_escrow(
     invoice_id: str,
     data_owner_id: Annotated[int, Depends(get_data_owner_id)],
     db: Annotated[Session, Depends(get_db)],
+    current_user_id: Annotated[int, Depends(get_current_user_id)],
 ) -> dict:
     """Business: buyer-protection status for one of your storefront orders.
 
@@ -668,6 +706,10 @@ def get_order_escrow(
         return {"escrow": None}
     escrow, buyer = row
     summary = _escrow_summary(escrow, buyer)
+    if current_user_id == escrow.seller_id and escrow.charge_reference:
+        row = seller_settlements(db, current_user_id).filter(models.StorefrontOrderEscrow.id == escrow.id).first()
+        if row and (fees := international_fees(row[2], escrow)):
+            summary["international_fees"] = fees
     # Buyer/system messages the seller hasn't opened yet (for the unread badge).
     summary["unread_messages"] = (
         db.query(func.count(models.OrderMessage.id))
