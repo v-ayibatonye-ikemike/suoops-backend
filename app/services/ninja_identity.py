@@ -96,7 +96,7 @@ class IdentityFlow(BaseModel):
     def require_live_biometrics(self) -> None:
         fields = {rule.field: rule for rule in self.rules.fields}
         if (
-            self.sandbox or self.id_types != ["nin"]
+            self.sandbox or self.id_types not in (["nin"], ["bvn"])
             or not self.selfie_required or not self.liveness_required
             or self.global_aml or self.local_aml
             or any(

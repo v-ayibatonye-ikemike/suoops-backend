@@ -165,12 +165,13 @@ def test_platform_staff_permission_is_distinct_from_merchant_administrator(clien
         client.app.dependency_overrides.pop(get_current_admin)
 
 
-def test_live_flow_contract_and_no_redirects(merchant, flow):
+@pytest.mark.parametrize("id_type", ["nin", "bvn"])
+def test_live_flow_contract_and_no_redirects(merchant, flow, id_type):
     requests = []
 
     def respond(request):
         requests.append(request)
-        return httpx.Response(200, json=[flow.model_dump()])
+        return httpx.Response(200, json=[{**flow.model_dump(), "id_types": [id_type]}])
 
     client = httpx.Client(transport=httpx.MockTransport(respond))
     with patch("app.services.ninja_identity.httpx.Client", return_value=client):
@@ -190,6 +191,7 @@ def test_live_flow_contract_and_no_redirects(merchant, flow):
 @pytest.mark.parametrize("changes", [
     {"sandbox": True}, {"selfie_required": False}, {"liveness_required": False},
     {"global_aml": True}, {"local_aml": True}, {"selfie_threshold": 84}, {"liveness_threshold": 89},
+    {"id_types": ["nin", "bvn"]}, {"id_types": ["passport"]},
 ])
 def test_modified_or_billable_addon_flow_is_rejected_before_reserving(db_session, merchant, flow, changes):
     with patch.object(NinjaIdentityClient, "_request", return_value=[{**flow.model_dump(), **changes}]):
