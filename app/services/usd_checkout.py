@@ -19,6 +19,8 @@ class Quote(TypedDict):
     usd_amount: str
     ngn_kobo: int
     rate: str
+    rate_source: str
+    rate_date: str
     expires_at: int
 
 
@@ -37,15 +39,19 @@ def eligible(invoice: Invoice, issuer: User) -> bool:
 
 
 def issue_quote(invoice: Invoice) -> tuple[Quote, str] | None:
-    rate = get_checkout_rate()
-    if rate is None:
+    observation = get_checkout_rate()
+    if observation is None:
         return None
+    rate = observation.rate
     usd = Decimal(str(invoice.amount))
     kobo = int((usd * rate * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
     if not 0 < kobo <= 2_147_483_647:
         return None
     expires = int(datetime.now(timezone.utc).timestamp()) + 300
-    quote = Quote(usd_amount=str(usd), ngn_kobo=kobo, rate=str(rate), expires_at=expires)
+    quote = Quote(
+        usd_amount=str(usd), ngn_kobo=kobo, rate=str(rate), expires_at=expires,
+        rate_source="CBN NFEM weighted average", rate_date=observation.rate_date.isoformat(),
+    )
     token = jwt.encode(
         {**quote, "exp": expires, "aud": "usd-ngn-checkout", "sub": invoice.invoice_id, "issuer": invoice.issuer_id},
         settings.JWT_SECRET,
@@ -58,13 +64,16 @@ def read_quote(token: str, invoice: Invoice) -> Quote:
     claims = jwt.decode(
         token, settings.JWT_SECRET, algorithms=["HS256"], audience="usd-ngn-checkout",
         subject=invoice.invoice_id,
-        options={"require": ["exp", "sub", "issuer", "usd_amount", "ngn_kobo", "rate", "expires_at"]},
+        options={"require": [
+            "exp", "sub", "issuer", "usd_amount", "ngn_kobo", "rate", "rate_source", "rate_date", "expires_at",
+        ]},
     )
     if claims["issuer"] != invoice.issuer_id or Decimal(claims["usd_amount"]) != invoice.amount:
         raise jwt.InvalidTokenError("Invoice amount or issuer changed")
     return Quote(
         usd_amount=claims["usd_amount"], ngn_kobo=claims["ngn_kobo"],
-        rate=claims["rate"], expires_at=claims["expires_at"],
+        rate=claims["rate"], rate_source=claims["rate_source"], rate_date=claims["rate_date"],
+        expires_at=claims["expires_at"],
     )
 
 

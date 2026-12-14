@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 import httpx
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -44,18 +47,13 @@ def _extract_nested(data: dict, dotted_path: str):
     return data
 
 
-def _fetch_live_rate(*, require_fresh: bool = False) -> Decimal | None:
+def _fetch_live_rate() -> Decimal | None:
     """Try each API in order and return the first successful NGN rate."""
     for api in _APIS:
         try:
             resp = httpx.get(api["url"], timeout=5)
             resp.raise_for_status()
             payload = resp.json()
-            if require_fresh:
-                updated = payload.get("time_last_update_unix", payload.get("time_last_updated"))
-                if type(updated) is not int or not 0 <= time.time() - updated < 26 * 3600:
-                    logger.warning("Checkout FX source %s has no recent observation", api["name"])
-                    continue
             raw = _extract_nested(payload, api["path"])
             if raw is not None:
                 rate = Decimal(str(raw))
@@ -68,15 +66,62 @@ def _fetch_live_rate(*, require_fresh: bool = False) -> Decimal | None:
     return None
 
 
-_checkout_cache: tuple[Decimal, float] | None = None
+@dataclass(frozen=True)
+class CheckoutRate:
+    rate: Decimal
+    rate_date: date
 
 
-def get_checkout_rate() -> Decimal | None:
+_CBN_NFEM_URL = "https://www.cbn.gov.ng/api/GetAllNFEM_Rates"
+_LAGOS = ZoneInfo("Africa/Lagos")
+_checkout_cache: tuple[CheckoutRate, float] | None = None
+
+
+def _oldest_checkout_rate_date(today: date) -> date:
+    previous_weekday = today - timedelta(days=1)
+    while previous_weekday.weekday() >= 5:
+        previous_weekday -= timedelta(days=1)
+    return previous_weekday
+
+
+def _fetch_cbn_checkout_rate(today: date) -> CheckoutRate | None:
+    try:
+        response = httpx.get(_CBN_NFEM_URL, timeout=5)
+        response.raise_for_status()
+        rows = response.json()
+        if not isinstance(rows, list):
+            raise ValueError("expected a list of NFEM observations")
+        dated = [
+            (datetime.strptime(row["ratedate"], "%B-%d-%Y").date(), row)
+            for row in rows
+        ]
+        latest = max(
+            ((day, row) for day, row in dated if day <= today),
+            key=lambda item: item[0],
+            default=None,
+        )
+        if latest is None or latest[0] < _oldest_checkout_rate_date(today):
+            logger.warning("CBN NFEM has no recent observation for checkout")
+            return None
+        day, row = latest
+        rate = Decimal(str(row["weightedAvgRate"]))
+        if not rate.is_finite() or rate <= 0:
+            raise ValueError("invalid NFEM weighted-average rate")
+        return CheckoutRate(rate=rate, rate_date=day)
+    except (httpx.HTTPError, KeyError, ValueError, InvalidOperation, TypeError) as exc:
+        logger.warning("CBN NFEM checkout rate unavailable: %s", exc)
+        return None
+
+
+def get_checkout_rate() -> CheckoutRate | None:
     global _checkout_cache  # noqa: PLW0603
     now = time.monotonic()
-    if _checkout_cache and now < _checkout_cache[1]:
+    today = datetime.now(_LAGOS).date()
+    if _checkout_cache and now < _checkout_cache[1] and (
+        _checkout_cache[0].rate_date >= _oldest_checkout_rate_date(today)
+    ):
         return _checkout_cache[0]
-    rate = _fetch_live_rate(require_fresh=True)
+    rate = _fetch_cbn_checkout_rate(today)
     if rate is not None:
         _checkout_cache = (rate, now + 60)
     return rate
