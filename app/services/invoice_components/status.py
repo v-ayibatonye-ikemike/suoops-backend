@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app import metrics
 from app.core.exceptions import InvalidInvoiceStatusError, InvoiceNotFoundError
 from app.models import models
+from app.utils.invoice_money import display_total
 from app.utils.async_utils import run_async
 from app.utils.invoice_delivery import invoice_has_contact, is_online_only
 
@@ -118,7 +119,9 @@ class InvoiceStatusMixin:
                 or checkout.reference != invoice.bitnob_checkout_reference
             ):
                 raise ValueError("A reconciled Bitnob conversion is required.")
-        elif invoice.bitnob_checkout_reference:
+        elif invoice.bitnob_checkout_reference or (
+            invoice.currency == "USDT" and status in {"paid", "awaiting_confirmation"}
+        ):
             raise ValueError("This invoice is reserved for USDT checkout. Contact support.")
 
         if not via_online and (invoice.currency or "").upper() == "USD":
@@ -340,7 +343,7 @@ class InvoiceStatusMixin:
         if invoice.status in {"paid", "awaiting_confirmation"}:
             return invoice
 
-        if invoice.bitnob_checkout_reference:
+        if invoice.bitnob_checkout_reference or invoice.currency == "USDT":
             raise ValueError("This invoice is reserved for USDT checkout. Contact support.")
 
         if (invoice.currency or "").upper() == "USD":
@@ -619,7 +622,7 @@ class InvoiceStatusMixin:
             f"{header}\n\n"
             f"👤 {customer_name}"
             + (f" ({customer_phone})" if (customer_phone and not is_courier) else "")
-            + f"\n💵 ₦{invoice.amount:,.2f} — paid online\n"
+            + f"\n💵 {display_total(invoice)} — paid online\n"
             + settle_line
             + f"{items}"
             f"{delivery_block}\n\n"
@@ -697,7 +700,7 @@ class InvoiceStatusMixin:
             f"💰 Payment Notification!\n\n"
             f"Customer reported a bank transfer for:\n\n"
             f"📄 Invoice: {invoice.invoice_id}\n"
-            f"💵 Amount: ₦{invoice.amount:,.2f}\n"
+            f"💵 Amount: {display_total(invoice)}\n"
             f"👤 Customer: {customer_name}\n\n"
             f"🔗 Verify & Mark as Paid:\n{verify_link}\n\n"
             f"✅ Please verify the funds in your bank account "
@@ -735,7 +738,7 @@ class InvoiceStatusMixin:
                                 f"💰 Payment Notification!\n\n"
                                 f"Customer reported a bank transfer for:\n\n"
                                 f"📄 Invoice: {invoice.invoice_id}\n"
-                                f"💵 Amount: ₦{invoice.amount:,.2f}\n"
+                                f"💵 Amount: {display_total(invoice)}\n"
                             )
                             if invoice.customer:
                                 whatsapp_message += f"👤 Customer: {invoice.customer.name}\n"
@@ -793,7 +796,7 @@ class InvoiceStatusMixin:
             receipt_message = (
                 f"✅ Invoice Paid!\n\n"
                 f"📄 Invoice: {invoice.invoice_id}\n"
-                f"💵 Amount: ₦{invoice.amount:,.2f}\n"
+                f"💵 Amount: {display_total(invoice)}\n"
                 f"👤 Customer: {customer_name}\n\n"
                 f"Share this receipt with your customer."
             )
@@ -806,7 +809,7 @@ class InvoiceStatusMixin:
                     user.phone,
                     invoice.pdf_url,
                     f"Receipt_{invoice.invoice_id}.pdf",
-                    f"🧾 Receipt for {customer_name} - ₦{invoice.amount:,.2f}",
+                    f"🧾 Receipt for {customer_name} - {display_total(invoice)}",
                 )
 
             logger.info("Receipt PDF sent to business %s for invoice %s", user.id, invoice.invoice_id)

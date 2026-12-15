@@ -581,7 +581,7 @@ def winback_churned_businesses() -> dict[str, Any]:
                 db.query(
                     Invoice.issuer_id,
                     func.count(Invoice.id).label("cnt"),
-                    func.sum(Invoice.amount).label("total_revenue"),
+                    func.sum(Invoice.reporting_amount()).label("total_revenue"),
                     func.count(Invoice.id).filter(Invoice.status == "paid").label("paid_cnt"),
                     # Exclude abandoned storefront carts from the "still pending"
                     # count so the winback email doesn't overstate unpaid invoices.

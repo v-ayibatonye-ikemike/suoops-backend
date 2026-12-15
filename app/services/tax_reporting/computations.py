@@ -321,7 +321,7 @@ def compute_expenses_by_date_range(
     expense_date = func.coalesce(Invoice.due_date, Invoice.created_at)
 
     result = (
-        db.query(func.sum(Invoice.amount))
+        db.query(func.sum(Invoice.reporting_amount()))
         .filter(
             Invoice.issuer_id == user_id,
             Invoice.invoice_type == "expense",  # Only expense invoices
@@ -354,7 +354,7 @@ def compute_expense_evidence_breakdown(
     )
 
     def total(*extra_filters) -> Decimal:
-        value = db.query(func.sum(Invoice.amount)).filter(*base_filters, *extra_filters).scalar()
+        value = db.query(func.sum(Invoice.reporting_amount())).filter(*base_filters, *extra_filters).scalar()
         return value or Decimal("0")
 
     unflagged = Invoice.expense_flag_reason.is_(None)

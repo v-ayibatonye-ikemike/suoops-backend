@@ -14,6 +14,7 @@ from reportlab.pdfgen import canvas
 
 from app.core.config import settings
 from app.models.models import Invoice
+from app.utils.invoice_money import display_value, invoice_symbol
 
 if TYPE_CHECKING:  # pragma: no cover - for type hints only
     from app.models.tax_models import MonthlyTaxReport
@@ -93,8 +94,10 @@ class PDFService:
         c.drawString(40, 800, f"Invoice {invoice.invoice_id}")
         c.setFont("Helvetica", 12)
         c.drawString(40, 780, f"Customer: {invoice.customer.name}")
-        _sym = "$" if getattr(invoice, "currency", "NGN") == "USD" else "₦"
-        c.drawString(40, 760, f"Amount: {_sym}{invoice.amount:,.2f}")
+        _sym = invoice_symbol(invoice)
+        if getattr(invoice, "currency", None) == "USDT":
+            bank_details = None
+        c.drawString(40, 760, f"Amount: {_sym}{display_value(invoice, invoice.amount):,.2f}")
 
         # Add bank transfer details
         if bank_details:
@@ -129,7 +132,8 @@ class PDFService:
         c.setFont("Helvetica", 10)
         y -= 20
         for line in invoice.lines:
-            c.drawString(50, y, f"- {line.description} x{line.quantity} @ {_sym}{line.unit_price:,.2f}")
+            price = display_value(invoice, line.unit_price)
+            c.drawString(50, y, f"- {line.description} x{line.quantity} @ {_sym}{price:,.2f}")
             y -= 20
         c.showPage()
         c.save()
@@ -193,8 +197,7 @@ class PDFService:
                     confirmed_by_name = invoice.status_updated_by.name
 
                 # Determine currency symbol from invoice
-                currency = getattr(invoice, "currency", "NGN") or "NGN"
-                currency_symbol = "$" if currency == "USD" else "₦"
+                currency_symbol = invoice_symbol(invoice)
 
                 html_str = template.render(
                     invoice=invoice,
@@ -229,8 +232,8 @@ class PDFService:
         y = 775
         c.drawString(40, y, f"Customer: {getattr(invoice.customer, 'name', 'Customer')}")
         y -= 15
-        _sym = "$" if getattr(invoice, "currency", "NGN") == "USD" else "₦"
-        c.drawString(40, y, f"Amount Paid: {_sym}{invoice.amount:,.2f}")
+        _sym = invoice_symbol(invoice)
+        c.drawString(40, y, f"Amount Paid: {_sym}{display_value(invoice, invoice.amount):,.2f}")
         y -= 15
         c.drawString(40, y, "Status: PAID")
         y -= 15
@@ -309,7 +312,9 @@ class PDFService:
 
         # Determine currency symbol from invoice
         currency = getattr(invoice, "currency", "NGN") or "NGN"
-        currency_symbol = "$" if currency == "USD" else "₦"
+        currency_symbol = invoice_symbol(invoice)
+        if currency == "USDT":
+            bank_details = None
 
         return template.render(
             invoice=invoice,

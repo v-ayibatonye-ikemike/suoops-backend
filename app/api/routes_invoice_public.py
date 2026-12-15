@@ -57,7 +57,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
     bitnob_reserved = bool(invoice.bitnob_checkout_reference)
     from app.services.bitnob_checkout import available as bitnob_available
 
-    only_online = only_online or usd_available or bitnob_reserved
+    only_online = only_online or usd_available or bitnob_reserved or currency == "USDT"
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
     from app.services.merchant_payment_policy import (
         merchant_cards_available,
@@ -98,7 +98,9 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "account_number": None if only_online else getattr(issuer, "account_number", None),
         "account_name": None if only_online else getattr(issuer, "account_name", None),
         "online_payments_enabled": online_enabled,
-        "usdt_checkout_available": currency == "NGN" and invoice.status == "pending" and bitnob_available(issuer),
+        "usdt_checkout_available": (
+            currency in ("NGN", "USDT") and invoice.status == "pending" and bitnob_available(issuer)
+        ),
         "usdt_checkout_reserved": bitnob_reserved,
         "usd_ngn_checkout_available": usd_available,
         "international_cards_available": bool(
@@ -132,7 +134,7 @@ def confirm_transfer(request: Request, invoice_id: str, db: Session = Depends(ge
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if usd_checkout.eligible(invoice, issuer) or is_online_only(
+    if getattr(invoice, "currency", None) == "USDT" or usd_checkout.eligible(invoice, issuer) or is_online_only(
         issuer,
         has_contact=invoice_has_contact(invoice),
         channel=getattr(invoice, "channel", None),

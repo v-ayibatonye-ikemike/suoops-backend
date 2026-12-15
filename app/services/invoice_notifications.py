@@ -12,6 +12,7 @@ import logging
 from sqlalchemy.orm import Session
 
 from app.models import models
+from app.utils.invoice_money import display_total
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +78,7 @@ def notify_business_of_customer_confirmation(db: Session, invoice: models.Invoic
         f"💰 Payment Notification!\n\n"
         f"Customer reported a bank transfer for:\n\n"
         f"📄 Invoice: {invoice.invoice_id}\n"
-        f"💵 Amount: ₦{invoice.amount:,.2f}\n"
+        f"💵 Amount: {display_total(invoice)}\n"
         f"👤 Customer: {customer_name}\n\n"
         f"🔗 Verify & Mark as Paid:\n{verify_link}\n\n"
         f"✅ Please verify the funds in your bank account "
@@ -113,7 +114,7 @@ def notify_business_of_customer_confirmation(db: Session, invoice: models.Invoic
                         f"💰 Payment Notification!\n\n"
                         f"Customer reported a bank transfer for:\n\n"
                         f"📄 Invoice: {invoice.invoice_id}\n"
-                        f"💵 Amount: ₦{invoice.amount:,.2f}\n"
+                        f"💵 Amount: {display_total(invoice)}\n"
                     )
                     if invoice.customer:
                         whatsapp_message += f"👤 Customer: {invoice.customer.name}\n"

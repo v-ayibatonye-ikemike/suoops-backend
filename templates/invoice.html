@@ -248,8 +248,8 @@
           <tr>
             <td>{{ line.description }}</td>
             <td>{{ line.quantity }}</td>
-            <td>{{ currency_symbol }}{{ "{:,.2f}".format(line.unit_price) }}</td>
-            <td>{{ currency_symbol }}{{ "{:,.2f}".format(line.unit_price * line.quantity) }}</td>
+            <td>{{ currency_symbol }}{{ "{:,.2f}".format((line.unit_price) / 100 if invoice.currency == "USDT" else (line.unit_price)) }}</td>
+            <td>{{ currency_symbol }}{{ "{:,.2f}".format((line.unit_price * line.quantity) / 100 if invoice.currency == "USDT" else (line.unit_price * line.quantity)) }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -270,7 +270,7 @@
           {% endif %}
           <div class="totals-row grand-total">
             <span>Total</span>
-            <span>{{ currency_symbol }}{{ "{:,.2f}".format(invoice.amount) }}</span>
+            <span>{{ currency_symbol }}{{ "{:,.2f}".format((invoice.amount) / 100 if invoice.currency == "USDT" else (invoice.amount)) }}</span>
           </div>
         </div>
       </div>
@@ -331,7 +331,7 @@
         <table class="tax-table">
           <tr><th>VAT Category</th><td>{{ (invoice.vat_category or 'standard')|upper }}</td></tr>
           <tr><th>VAT Rate</th><td>{{ (invoice.vat_rate if invoice.vat_rate is not none else 7.5) }}%</td></tr>
-          <tr><th>VAT Amount</th><td>{{ currency_symbol }}{{ "{:,.2f}".format(invoice.vat_amount or 0) }}</td></tr>
+          <tr><th>VAT Amount</th><td>{{ currency_symbol }}{{ "{:,.2f}".format((invoice.vat_amount or 0) / 100 if invoice.currency == "USDT" else (invoice.vat_amount or 0)) }}</td></tr>
           <tr><th>Fiscal Code</th><td>{{ invoice.fiscal_code or '&mdash;' }}</td></tr>
         </table>
       </div>

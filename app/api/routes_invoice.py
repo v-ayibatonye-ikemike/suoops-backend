@@ -187,6 +187,11 @@ async def create_invoice(
 
     # Require bank details before creating revenue invoices
     user = db.query(models.User).filter(models.User.id == data_owner_id).one_or_none()
+    if data.currency == "USDT":
+        from app.services.bitnob_checkout import available as bitnob_available
+
+        if not user or not bitnob_available(user):
+            raise HTTPException(status_code=403, detail="USDT invoices require an eligible verified business.")
     if user and (not user.bank_name or not user.account_number):
         raise HTTPException(
             status_code=400,

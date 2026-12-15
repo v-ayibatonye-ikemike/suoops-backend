@@ -646,7 +646,7 @@ def get_dashboard_stats(
     # GMV = gross value of REVENUE paid this month (volume flowing through Suoops).
     monthly_gmv = (
         _guard(
-            db.query(func.sum(models.Invoice.amount)).filter(
+            db.query(func.sum(models.Invoice.reporting_amount())).filter(
                 models.Invoice.invoice_type == "revenue",
                 models.Invoice.status == "paid",
                 models.Invoice.paid_at >= month_start,

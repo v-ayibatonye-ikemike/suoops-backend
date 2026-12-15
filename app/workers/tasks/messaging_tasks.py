@@ -1005,7 +1005,7 @@ def send_mark_paid_nudges() -> dict[str, Any]:
                 db.query(
                     Invoice.issuer_id,
                     sqlfunc.count(Invoice.id).label("pending_count"),
-                    sqlfunc.sum(Invoice.amount).label("pending_total"),
+                    sqlfunc.sum(Invoice.reporting_amount()).label("pending_total"),
                     sqlfunc.min(Invoice.created_at).label("oldest"),
                 )
                 .filter(

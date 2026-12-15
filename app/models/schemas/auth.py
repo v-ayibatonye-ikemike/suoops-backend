@@ -106,6 +106,7 @@ class UserOut(BaseModel):
     subscription_started_at: dt.datetime | None = None
     is_influencer: bool = False
     online_payments_enabled: bool = False
+    usdt_invoice_enabled: bool = False
     storefront_enabled: bool = False
     has_invoiced: bool = False
 

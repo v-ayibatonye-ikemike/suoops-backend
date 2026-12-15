@@ -168,7 +168,7 @@ def get_revenue_by_customer(
     top_customers = (
         db.query(
             models.Customer.name,
-            func.sum(models.Invoice.amount).label("total_revenue"),
+            func.sum(models.Invoice.reporting_amount()).label("total_revenue"),
             func.count(models.Invoice.id).label("invoice_count"),
         )
         .join(models.Invoice, models.Invoice.customer_id == models.Customer.id)
@@ -179,7 +179,7 @@ def get_revenue_by_customer(
             models.Invoice.created_at >= datetime.combine(start_date, datetime.min.time()),
         )
         .group_by(models.Customer.id, models.Customer.name)
-        .order_by(func.sum(models.Invoice.amount).desc())
+        .order_by(func.sum(models.Invoice.reporting_amount()).desc())
         .limit(limit)
         .all()
     )

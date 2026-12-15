@@ -12,6 +12,7 @@ import aiosmtplib
 import httpx
 
 from app.core.config import settings
+from app.utils.invoice_money import display_total
 from app.utils.email_content import add_html_alternative
 from app.utils.smtp import email_api_enabled, send_email_message
 
@@ -52,11 +53,11 @@ async def send_invoice_email(
         body = f"""
 Hello {invoice.customer.name if invoice.customer else 'Customer'},
 
-Your invoice {invoice.invoice_id} for ₦{invoice.amount:,.2f} has been generated.
+Your invoice {invoice.invoice_id} for {display_total(invoice)} has been generated.
 
 Invoice Details:
 - Invoice ID: {invoice.invoice_id}
-- Amount: ₦{invoice.amount:,.2f}
+- Amount: {display_total(invoice)}
 - Status: {invoice.status.upper()}
 {f"- Due Date: {invoice.due_date.strftime('%B %d, %Y')}" if invoice.due_date else ""}
 
@@ -148,7 +149,7 @@ Thank you for your payment! We have received your payment for invoice {invoice.i
 
 Payment Confirmation:
 - Invoice ID: {invoice.invoice_id}
-- Amount Paid: ₦{invoice.amount:,.2f}
+- Amount Paid: {display_total(invoice)}
 - Status: PAID ✓
 - Payment Date: {datetime.now(timezone.utc).strftime('%B %d, %Y %H:%M:%S UTC')}
 - Payment Method: Bank Transfer

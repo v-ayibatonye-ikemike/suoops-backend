@@ -62,7 +62,7 @@ def send_aggregate_unpaid_alerts() -> dict[str, Any]:
             unpaid_data = (
                 db.query(
                     Invoice.issuer_id,
-                    sqlfunc.sum(Invoice.amount).label("total_unpaid"),
+                    sqlfunc.sum(Invoice.reporting_amount()).label("total_unpaid"),
                     sqlfunc.count(Invoice.id).label("invoice_count"),
                 )
                 .filter(
@@ -71,7 +71,7 @@ def send_aggregate_unpaid_alerts() -> dict[str, Any]:
                 )
                 .group_by(Invoice.issuer_id)
                 .having(
-                    sqlfunc.sum(Invoice.amount) >= 5000,
+                    sqlfunc.sum(Invoice.reporting_amount()) >= 5000,
                     sqlfunc.count(Invoice.id) >= 2,
                 )
                 .all()
@@ -286,7 +286,7 @@ def send_weekly_free_summary() -> dict[str, Any]:
             revenue_map = dict(
                 db.query(
                     Invoice.issuer_id,
-                    sqlfunc.coalesce(sqlfunc.sum(Invoice.amount), 0),
+                    sqlfunc.coalesce(sqlfunc.sum(Invoice.reporting_amount()), 0),
                 )
                 .filter(
                     Invoice.issuer_id.in_(user_ids),
@@ -302,7 +302,7 @@ def send_weekly_free_summary() -> dict[str, Any]:
             expense_map = dict(
                 db.query(
                     Invoice.issuer_id,
-                    sqlfunc.coalesce(sqlfunc.sum(Invoice.amount), 0),
+                    sqlfunc.coalesce(sqlfunc.sum(Invoice.reporting_amount()), 0),
                 )
                 .filter(
                     Invoice.issuer_id.in_(user_ids),
@@ -317,7 +317,7 @@ def send_weekly_free_summary() -> dict[str, Any]:
             outstanding_map = dict(
                 db.query(
                     Invoice.issuer_id,
-                    sqlfunc.coalesce(sqlfunc.sum(Invoice.amount), 0),
+                    sqlfunc.coalesce(sqlfunc.sum(Invoice.reporting_amount()), 0),
                 )
                 .filter(
                     Invoice.issuer_id.in_(user_ids),
@@ -480,7 +480,7 @@ def send_payment_upsells() -> dict[str, Any]:
             paid_data = (
                 db.query(
                     Invoice.issuer_id,
-                    sqlfunc.sum(Invoice.amount).label("total_collected"),
+                    sqlfunc.sum(Invoice.reporting_amount()).label("total_collected"),
                     sqlfunc.count(Invoice.id).label("paid_count"),
                 )
                 .filter(
@@ -488,7 +488,7 @@ def send_payment_upsells() -> dict[str, Any]:
                     Invoice.status == "paid",
                 )
                 .group_by(Invoice.issuer_id)
-                .having((sqlfunc.count(Invoice.id) >= 2) | (sqlfunc.sum(Invoice.amount) >= 50000))
+                .having((sqlfunc.count(Invoice.id) >= 2) | (sqlfunc.sum(Invoice.reporting_amount()) >= 50000))
                 .all()
             )
 
