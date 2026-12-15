@@ -150,6 +150,10 @@ def _prepare_invoice_collection(
         issuer.flagged_for_review = True
         escrow.held_for_review = True
         escrow.review_reason = escrow.review_reason or reason
+        if defer_commit and quote is None:
+            # Persist the risk hold without creating a gateway attempt or a USDT reservation.
+            db.commit()
+            raise PaymentInitError("Online settlement is temporarily unavailable for this business.", 409)
     if quote is None and not defer_commit:
         db.commit()
     return escrow, quote, None

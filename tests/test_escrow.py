@@ -196,7 +196,7 @@ def test_release_blocked_when_held_for_review():
     s = SessionLocal()
     try:
         with pytest.raises(es.EscrowError):
-            es.release_escrow(s, SimpleNamespace(id=99, status="held", held_for_review=True))
+            es.release_escrow(s, SimpleNamespace(id=99, status="held", held_for_review=True, charge_reference=None))
     finally:
         s.close()
 
@@ -220,6 +220,7 @@ def test_release_blocked_when_payout_frozen():
         escrow = SimpleNamespace(
             id=123,
             status="held",
+            charge_reference=None,
             held_for_review=False,
             payout_kobo=50000,
             seller_id=seller.id,
@@ -240,9 +241,8 @@ def test_release_escrow_status_guards():
     s = SessionLocal()
     try:
         assert es.release_escrow(s, SimpleNamespace(status="released")) is True
-        assert es.release_escrow(s, SimpleNamespace(status="pending")) is False
-        assert es.release_escrow(s, SimpleNamespace(status="disputed")) is False
-        assert es.release_escrow(s, SimpleNamespace(status="refunded")) is False
+        for status in ("pending", "disputed", "refunded"):
+            assert es.release_escrow(s, SimpleNamespace(status=status, charge_reference=None)) is False
     finally:
         s.close()
 
@@ -594,7 +594,7 @@ def test_refund_escrow_status_guards():
     try:
         assert es.refund_escrow(s, SimpleNamespace(status="refunded")) is True
         with pytest.raises(es.EscrowError):
-            es.refund_escrow(s, SimpleNamespace(id=1, status="released"))
+            es.refund_escrow(s, SimpleNamespace(id=1, status="released", charge_reference=None))
         with pytest.raises(es.EscrowError):
             es.refund_escrow(s, SimpleNamespace(id=2, status="disputed", charge_reference=None))
     finally:
