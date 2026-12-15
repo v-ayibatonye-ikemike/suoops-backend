@@ -289,7 +289,8 @@ def execute_conversion(
     config: BaseAppSettings, reference: str, quote: UsdtQuote, *, transport: httpx.BaseTransport | None = None,
 ) -> str:
     _asset_spec(quote.asset)
-    if (not re.fullmatch(rf"trade-SUOOPS-{quote.asset}-[0-9a-f]{{32}}", reference)
+    if (not re.fullmatch(r"trade-SUOOPS-[A-Z]+-[0-9a-f]{32}", reference)
+            or not reference.startswith(f"trade-SUOOPS-{quote.asset}-")
             or not quote.price or (quote.exact_input and quote.asset != "USDT")):
         raise BitnobLiveError("A persisted conversion reference and priced quote are required.")
     credentials = _client_credentials(config)
@@ -380,7 +381,11 @@ def create_crypto_address(
     chain = _asset_spec(asset).chain
     credentials = _client_credentials(config)
     company = config.BITNOB_LIVE_COMPANY_ID.strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", company) or not re.fullmatch(rf"SUOOPS-{asset}-[0-9a-f]{{32}}", reference):
+    if (
+        not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", company)
+        or not re.fullmatch(r"SUOOPS-[A-Z]+-[0-9a-f]{32}", reference)
+        or not reference.startswith(f"SUOOPS-{asset}-")
+    ):
         raise BitnobLiveError("A company ID and persisted checkout reference are required.")
     with httpx.Client(timeout=15, follow_redirects=False, trust_env=False, transport=transport) as http:
         _require_live(http, credentials)
