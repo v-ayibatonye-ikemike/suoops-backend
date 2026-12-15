@@ -109,6 +109,11 @@ when placing a storefront order. Continuing locks the coin in the existing
 `SUOOPS-{asset}-…` reference. On reload use `crypto_reserved_asset`; never
 reinterpret an address or amount as a different coin. Only `awaiting_deposit`
 provides an address and `estimated_units` in the coin's smallest units.
+Before an NGN deposit, use the selected coin's Bitnob NGN sell rate (maximum
+age five minutes), rounding up to the smallest transferable unit. Estimates
+refresh on resume and cannot authorize a trade. Request a binding quote only
+after a confirmed deposit. Shortfalls require review; only verified NGN
+credit can mark an invoice paid. Legacy fixed USDT amounts do not change.
 The old `/usdt` endpoint and `usdt_checkout` order field remain USDT-only.
 BTC and USDC surplus is recorded for review, never sent via USDT withdrawals.
 

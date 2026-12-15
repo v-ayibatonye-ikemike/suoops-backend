@@ -61,6 +61,12 @@ def test_reserved_coin(sale, db_session, monkeypatch, asset, chain, address, pri
         path = request.url.path
         if path == "/api/whoami":
             return httpx.Response(200, json={"data": {"environment": "live"}})
+        if path == "/api/exchange-rates":
+            assert request.method == "GET" and request.url.query == f"from={asset}&to=NGN".encode()
+            return httpx.Response(200, json={"data": {
+                "base_currency": asset, "target_currency": "NGN", "sell_rate": "100000000" if asset == "BTC" else "1500",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }})
         if path == "/api/exchange-rates/conversions/order":
             return httpx.Response(200, json={"data": {
                 "id": "order", "status": "completed", "company_id": "company",
@@ -87,13 +93,16 @@ def test_reserved_coin(sale, db_session, monkeypatch, asset, chain, address, pri
             "remaining_quantity": "0",
         }}})
 
-    for method in ("fetch_crypto_quote", "create_crypto_address", "execute_conversion", "verify_conversion_credit"):
+    for method in ("fetch_deposit_rate", "fetch_crypto_quote", "create_crypto_address",
+                   "execute_conversion", "verify_conversion_credit"):
         monkeypatch.setattr(checkout, method, partial(getattr(live, method), transport=httpx.MockTransport(provider)))
     status = _initialize_crypto(Response(), invoice.invoice_id, db_session, asset)
     assert status["address"] == address and status["chain"] == chain and status["asset"] == asset
-    units = int(Decimal(exchange["send_quantity"]).scaleb(scale))
-    assert status["estimated_units"] == units
+    assert not exchange
+    units = int((Decimal(status["amount_kobo"]) / 100 * Decimal(price)).scaleb(scale))
+    assert status["estimated_units"] == (11_000 if asset == "BTC" else 7_333_334)
     assert _initialize_crypto(Response(), invoice.invoice_id, db_session, asset) == status
+    assert not exchange
     assert _public_invoice_payload(invoice, issuer)["crypto_assets"] == [asset]
     with pytest.raises(invoice_payment_service.PaymentInitError):
         checkout.prepare_checkout(db_session, invoice, issuer, asset="USDT")

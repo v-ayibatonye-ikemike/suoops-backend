@@ -79,6 +79,25 @@ def test_invalid_configuration_never_calls_bitnob(override: dict[str, str | bool
         verify_live_access(_config(**override), transport=httpx.MockTransport(unexpected))
 
 
+@pytest.mark.parametrize("change", [
+    {"sell_rate": "0"}, {"sell_rate": "NaN"}, {"target_currency": "USD"}, {"base_currency": "USDT"},
+    {"timestamp": "2020-01-01T00:00:00Z"}, {"timestamp": None}, {"timestamp": "invalid"},
+])
+def test_deposit_rate_rejects_invalid_data(change):
+    from app.services.bitnob_live import fetch_deposit_rate
+
+    def handle(request):
+        if request.url.path == "/api/whoami":
+            return httpx.Response(200, json={"data": {"environment": "live"}})
+        return httpx.Response(200, json={"data": {
+            "base_currency": "BTC", "target_currency": "NGN", "sell_rate": "67886370.00572920",
+            "timestamp": datetime.now(timezone.utc).isoformat(), **change,
+        }})
+
+    with pytest.raises(BitnobLiveError):
+        fetch_deposit_rate(_config(), "BTC", transport=httpx.MockTransport(handle))
+
+
 def test_authentication_verifies_exact_live_environment() -> None:
     def whoami(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET" and str(request.url) == "https://api.bitnob.com/api/whoami"

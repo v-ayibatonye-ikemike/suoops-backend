@@ -110,17 +110,19 @@ def test_bitnob_persists_one_deposit_and_uses_fresh_quote(client, db_session, mo
     monkeypatch.setattr(invoice_payment_service, "merchant_uses_platform_balance", lambda _: True)
     expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=10)
     quote = Mock(side_effect=[
-        UsdtQuote("estimate", 1_100_000, 1_200_000, expires),
         UsdtQuote("fresh", 1_100_000, required_units, expires),
         UsdtQuote("approved", 1_100_000, 1_100_000, expires, "0.0001"),
     ])
     address = Mock(return_value="0x" + "a" * 40)
     monkeypatch.setattr(bitnob_checkout, "fetch_usdt_quote", quote)
+    monkeypatch.setattr(bitnob_checkout, "fetch_deposit_rate", lambda *_: Decimal("1500"))
     monkeypatch.setattr(bitnob_checkout, "create_ethereum_address", address)
     with patch("app.services.merchant_payment_policy.merchant_verified", return_value=True):
         checkout = bitnob_checkout.prepare_checkout(db_session, invoice, issuer)
         assert bitnob_checkout.prepare_checkout(db_session, invoice, issuer).reference == checkout.reference
     address.assert_called_once()
+    quote.assert_not_called()
+    assert checkout.estimated_units == 7_333_334
     raw = json.dumps({
         "event": "deposit.success", "event_id": str(uuid4()), "data": {
             "transaction_id": str(uuid4()), "address": checkout.address, "hash": "0x" + "b" * 64,
@@ -135,7 +137,7 @@ def test_bitnob_persists_one_deposit_and_uses_fresh_quote(client, db_session, mo
         assert response.json() == {"status": "recorded"}
     assert db_session.query(models.BitnobLiveDeposit).count() == 1
     assert bitnob_checkout.assess_deposit(db_session, invoice.id) == state
-    assert quote.call_count == 2
+    assert quote.call_count == 1
     verify_credit = Mock()
     monkeypatch.setattr(bitnob_checkout, "verify_conversion_credit", verify_credit)
 
