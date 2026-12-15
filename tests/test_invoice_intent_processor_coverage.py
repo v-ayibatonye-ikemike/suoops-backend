@@ -159,7 +159,7 @@ async def test_create_invoice_min_amount_ngn():
     service.create_invoice.assert_not_called()
 
 
-async def test_create_invoice_min_amount_usd():
+async def test_create_invoice_redirects_usd_to_naira():
     proc, client = _make_processor()
     service = Mock()
     await proc._create_invoice(
@@ -169,7 +169,7 @@ async def test_create_invoice_min_amount_usd():
         {"customer_name": "Joy", "amount": 0.5, "currency": "USD"},
         {},
     )
-    assert "$0.50" in _last_text(client)
+    assert "enter the invoice amount in naira" in _last_text(client)
     service.create_invoice.assert_not_called()
 
 

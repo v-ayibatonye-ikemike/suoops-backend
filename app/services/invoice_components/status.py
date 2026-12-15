@@ -18,6 +18,49 @@ from app.utils.invoice_delivery import invoice_has_contact, is_online_only
 logger = logging.getLogger(__name__)
 
 
+def _close_unfunded_checkout(db: Session, invoice: models.Invoice) -> None:
+    """Caller holds the invoice lock. Retain all provider identifiers for late payments."""
+    from app.models.payment_models import PaymentStatus, PaymentTransaction
+
+    blocked = "Payment detected or checkout needs review. Contact support before cancelling."
+    if invoice.status != "pending" or invoice.paid_at or invoice.channel == "storefront":
+        raise ValueError(blocked)
+    escrow = (
+        db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id)
+        .populate_existing().with_for_update().one_or_none()
+    )
+    if escrow and (
+        escrow.status != "pending" or escrow.transfer_reference or escrow.held_for_review
+        or escrow.seller_id != invoice.issuer_id
+    ):
+        raise ValueError(blocked)
+    if invoice.bitnob_checkout_reference:
+        row = db.get(models.BitnobLiveCheckout, invoice.id, populate_existing=True, with_for_update=True)
+        if (
+            not row or row.reference != invoice.bitnob_checkout_reference or row.state != "awaiting_deposit"
+            or row.conversion or row.bank_transfer or row.surplus_refund or (escrow and escrow.charge_reference)
+            or db.query(models.BitnobLiveDeposit).filter_by(invoice_id=invoice.id).first()
+        ):
+            raise ValueError(blocked)
+        row.state = "cancelled"
+        return
+    if not escrow or not escrow.charge_reference:
+        raise ValueError(blocked)
+    charge = (
+        db.query(PaymentTransaction).filter_by(reference=escrow.charge_reference, user_id=invoice.issuer_id)
+        .populate_existing().with_for_update().one_or_none()
+    )
+    meta = (charge.payment_metadata or {}) if charge else {}
+    if (
+        not charge or charge.status not in {PaymentStatus.PENDING, PaymentStatus.FAILED, PaymentStatus.CANCELLED}
+        or charge.paid_at or meta.get("provider_transaction_id") or meta.get("verified_pricing")
+        or meta.get("invoice_id") != invoice.invoice_id or not meta.get("usd_checkout")
+        or charge.amount != escrow.gross_kobo
+    ):
+        raise ValueError(blocked)
+    escrow.status = "canceled"
+
+
 def _manual_confirm_review_reason(db: Session, invoice: models.Invoice) -> str | None:
     """Reason a SELF 'mark as paid' on this large MANUAL invoice needs review
     for review — i.e. the amount is over the review ceiling AND the confirming
@@ -101,6 +144,7 @@ class InvoiceStatusMixin:
                 selectinload(models.Invoice.lines),  # Load lines for inventory processing
             )
             .filter(models.Invoice.invoice_id == invoice_id, models.Invoice.issuer_id == issuer_id)
+            .populate_existing()
             .with_for_update(of=models.Invoice)
             .one_or_none()
         )
@@ -111,7 +155,10 @@ class InvoiceStatusMixin:
         if previous_status == status:
             return invoice
 
-        if bitnob_credit_verified:
+        cancelling = status == "cancelled" and not via_online and not bitnob_credit_verified
+        if cancelling and invoice.bitnob_checkout_reference:
+            _close_unfunded_checkout(self.db, invoice)
+        elif bitnob_credit_verified:
             checkout = self.db.get(models.BitnobLiveCheckout, invoice.id, populate_existing=True, with_for_update=True)
             if (
                 status != "paid" or not via_online or not checkout or not checkout.conversion
@@ -128,7 +175,9 @@ class InvoiceStatusMixin:
             from app.services.usd_checkout import checkout_reserved
 
             if checkout_reserved(self.db, invoice.id):
-                raise ValueError("A Paystack checkout is already reserved for this invoice. Contact support.")
+                if not cancelling:
+                    raise ValueError("A Paystack checkout is already reserved for this invoice. Contact support.")
+                _close_unfunded_checkout(self.db, invoice)
 
         # ── Invoice status state machine ─────────────────────────────
         # pending             → awaiting_confirmation, paid, cancelled

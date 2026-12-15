@@ -39,7 +39,8 @@ def submit_surplus_refund(
     digest = _address_digest(address)
     invoice, row = _lock(db, invoice_id)
     if (
-        row.state not in {"ngn_settlement_review", "bank_transfer_pending", "bank_transfer_confirmed"}
+        not row.reference.startswith("SUOOPS-USDT-")
+        or row.state not in {"ngn_settlement_review", "bank_transfer_pending", "bank_transfer_confirmed"}
         or invoice.status != "paid" or invoice.bitnob_checkout_reference != row.reference
         or not row.conversion or row.surplus_refund is not None
     ):

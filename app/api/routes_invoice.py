@@ -187,11 +187,6 @@ async def create_invoice(
 
     # Require bank details before creating revenue invoices
     user = db.query(models.User).filter(models.User.id == data_owner_id).one_or_none()
-    if data.currency == "USDT":
-        from app.services.bitnob_checkout import available as bitnob_available
-
-        if not user or not bitnob_available(user):
-            raise HTTPException(status_code=403, detail="USDT invoices require an eligible verified business.")
     if user and (not user.bank_name or not user.account_number):
         raise HTTPException(
             status_code=400,
@@ -521,9 +516,20 @@ def list_invoices(
 def get_invoice(invoice_id: str, current_user_id: CurrentUserDep, data_owner_id: DataOwnerDep, db: DbDep):
     svc = get_invoice_service_for_user(data_owner_id, db)
     try:
-        return svc.get_invoice(data_owner_id, invoice_id)
+        return _invoice_detail(db, svc.get_invoice(data_owner_id, invoice_id))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _invoice_detail(db, invoice):
+    from app.services.usd_checkout import checkout_reserved
+
+    detail = schemas.InvoiceOutDetailed.model_validate(invoice)
+    if invoice.status == "cancelled":
+        detail.checkout_closed = bool(
+            invoice.bitnob_checkout_reference or (invoice.currency == "USD" and checkout_reserved(db, invoice.id))
+        )
+    return detail
 
 
 @router.patch("/{invoice_id}", response_model=schemas.InvoiceOutDetailed)
@@ -561,7 +567,8 @@ def update_invoice_status(
 
     svc = get_invoice_service_for_user(data_owner_id, db)
     try:
-        return svc.update_status(data_owner_id, invoice_id, payload.status, updated_by_user_id=current_user_id)
+        updated = svc.update_status(data_owner_id, invoice_id, payload.status, updated_by_user_id=current_user_id)
+        return _invoice_detail(db, updated)
     except ValueError as exc:
         detail = str(exc)
         status_code = 404 if detail == "Invoice not found" else 400

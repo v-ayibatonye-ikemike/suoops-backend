@@ -780,7 +780,7 @@ class BitnobLiveCheckout(Base):
     conversion: Mapped[dict | None] = mapped_column(JSON)
     bank_transfer: Mapped[dict | None] = mapped_column(JSON)
     surplus_refund: Mapped[dict | None] = mapped_column(JSON)
-    address: Mapped[str | None] = mapped_column(String(42), unique=True)
+    address: Mapped[str | None] = mapped_column(String(90), unique=True)
     state: Mapped[str] = mapped_column(String(32))
 
 

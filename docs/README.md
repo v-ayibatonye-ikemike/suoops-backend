@@ -94,7 +94,23 @@ The read-only Bitnob client verifies a signed `GET /api/whoami` response,
 requires `ENV=prod`, and fails closed unless Bitnob reports `live`.
 `BITNOB_LIVE_CHECKOUT_ENABLED` defaults to `false`. Keep it off until
 reviewed payout and refund reconciliation and the controlled payout pilot are
-complete. With the flag off, invoice and storefront checkout do not offer USDT.
+complete. With the flag off, invoice and storefront checkout do not offer crypto.
+
+For NGN invoices, `crypto_assets` lists the available coins. USDT uses Ethereum.
+`BITNOB_BTC_CHECKOUT_ENABLED` (Bitcoin mainnet, 8 decimals) and
+`BITNOB_USDC_CHECKOUT_ENABLED` (Ethereum, 6 decimals) default to false.
+Apply `20261215_crypto_checkout` before activation. Confirm live quote terms,
+address generation, signed deposit format and exact NGN conversion credit for
+each new coin in a controlled pilot before enabling public access. A listed
+pair alone is not a completed pilot. ETH and SOL are not enabled.
+
+Use `POST /public/invoices/{invoice_id}/crypto/{asset}` or send `crypto_asset`
+when placing a storefront order. Continuing locks the coin in the existing
+`SUOOPS-{asset}-…` reference. On reload use `crypto_reserved_asset`; never
+reinterpret an address or amount as a different coin. Only `awaiting_deposit`
+provides an address and `estimated_units` in the coin's smallest units.
+The old `/usdt` endpoint and `usdt_checkout` order field remain USDT-only.
+BTC and USDC surplus is recorded for review, never sent via USDT withdrawals.
 
 Store `BITNOB_LIVE_CLIENT_ID` and `BITNOB_LIVE_CLIENT_SECRET` server-side only.
 Bitnob must allowlist the application's outbound IP; a successful check from a
@@ -113,13 +129,27 @@ The backend client can validate a short-lived trade quote, request an
 Ethereum deposit address under `BITNOB_LIVE_COMPANY_ID`, and validate the raw
 body of a `deposit.success` event with `BITNOB_LIVE_WEBHOOK_SECRET`.
 Apply `20261215_bitnob_deposits` before configuring `/webhooks/bitnob`. The
-webhook records only signed Ethereum USDT deposits matching a stored checkout
+webhook records only signed deposits matching the reserved coin, network and
 address. It does not convert funds or mark an invoice paid. It can still
 record deposits with new Bitnob checkout disabled. Internal assessment
 requests a fresh quote and flags shortfalls or multiple deposits for review.
-Fixed USDT revenue invoices require migration `20261215_usdt_invoice` and
-`usdt_invoice_enabled` on the merchant profile. Enter final manual line prices
-as integer USDT cents (10050 = 100.50 USDT, minimum 100 cents). The buyer sends
+WhatsApp invoice and receipt amounts use the invoice currency, not the seller's
+display preference. For example, 200 stored USDT cents displays as USDT 2.00.
+
+Cancelling a pending unfunded USD or USDT reservation closes the SuoOps page
+permanently, not a previously copied provider link or blockchain address.
+Keep all references. Review late payments using `late_payment_review` on the
+Paystack transaction or `deposit_review` on the Bitnob checkout. Do not pay
+out, reopen, or ask for another payment while reconciling a late transfer.
+
+New revenue invoices are priced in NGN only. Eligible international card
+payments charge NGN; `usd_estimate` uses the CBN checkout rate for display
+only and is null when unavailable. The issuer determines the final FX cost.
+Eligible buyers can also select an enabled cryptocurrency. Existing USD invoices retain
+their signed NGN quote flow.
+
+Legacy fixed USDT invoices require migration `20261215_usdt_invoice` and store
+integer USDT cents (10050 = 100.50 USDT, minimum 100 cents). The buyer sends
 the exact amount on Ethereum. No prepaid wallet fee applies. For reviewed
 conversion supply `expected_usdt_units` (100500000 in this example), a positive
 `expected_kobo` minimum gross NGN credit, and the fresh money OTP. Only verified

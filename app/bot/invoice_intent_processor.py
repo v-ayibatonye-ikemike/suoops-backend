@@ -486,8 +486,10 @@ class InvoiceIntentProcessor:
             )
             return
 
-        # Currency-aware minimum: $1 for USD, ₦100 for NGN
         inv_currency = data.get("currency", "NGN")
+        if inv_currency != "NGN":
+            self.client.send_text(sender, "Please enter the invoice amount in naira. Your buyer chooses how to pay.")
+            return
         min_amount = 1 if inv_currency == "USD" else 100
         if amount < min_amount:
             if inv_currency == "USD":

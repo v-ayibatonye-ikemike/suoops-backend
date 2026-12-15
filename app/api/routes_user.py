@@ -210,10 +210,8 @@ def get_profile(
         db.query(Invoice.id).filter(Invoice.issuer_id == user.id, Invoice.invoice_type == "revenue").first() is not None
     )
 
-    from app.services.bitnob_checkout import available as bitnob_available
-
     return schemas.UserOut(
-        usdt_invoice_enabled=bitnob_available(user),
+        usdt_invoice_enabled=False,
         id=user.id,
         phone=user.phone,
         phone_verified=user.phone_verified,

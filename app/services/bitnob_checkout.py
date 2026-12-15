@@ -9,9 +9,11 @@ from app.core.config import settings
 from app.models.models import BitnobLiveCheckout, BitnobLiveDeposit, Invoice, StorefrontOrderEscrow, User
 from app.services.bitnob_live import (
     BitnobLiveError,
+    create_crypto_address,
     create_ethereum_address,
     execute_conversion,
     fetch_exact_input_quote,
+    fetch_crypto_quote,
     fetch_usdt_quote,
     parse_confirmed_deposit,
     verify_conversion_credit,
@@ -24,6 +26,22 @@ from app.services.invoice_payment_service import (
     usdt_invoice_units,
 )
 from app.services.merchant_payment_policy import merchant_uses_platform_balance, merchant_verified
+from app.utils.invoice_assets import ASSETS, reserved_asset
+
+
+def _coin(reference: str) -> str:
+    coin = reserved_asset(reference)
+    if coin is None:
+        raise PaymentInitError("Unknown crypto reservation. Review required.", 409)
+    return coin
+
+
+def _target_quote(reference: str, total: int):
+    asset = _coin(reference)
+    quote = fetch_usdt_quote(settings, total) if asset == "USDT" else fetch_crypto_quote(settings, total, asset)
+    if quote.asset != asset or quote.amount_kobo != total or quote.exact_input:
+        raise BitnobLiveError("Quote does not match the reserved coin and naira amount.")
+    return quote
 
 
 def available(issuer: User) -> bool:
@@ -42,9 +60,12 @@ def public_status(row: BitnobLiveCheckout) -> dict[str, str | int]:
         "state": row.state, "reference": row.reference, "amount_kobo": row.amount_kobo,
     }
     if row.state == "awaiting_deposit" and row.address and row.estimated_units is not None:
-        result.update(
-            address=row.address, chain="ethereum", estimated_usdt_units=row.estimated_units,
-        )
+        asset = _coin(row.reference)
+        result.update(address=row.address, chain=ASSETS[asset].chain)
+        if asset == "USDT":
+            result["estimated_usdt_units"] = row.estimated_units
+        else:
+            result.update(asset=asset, estimated_units=row.estimated_units)
     return result
 
 
@@ -61,7 +82,8 @@ def _protected_total(db: Session, invoice: Invoice, reference: str, *, funded: b
         units = usdt_invoice_units(invoice)
         row = db.get(BitnobLiveCheckout, invoice.id)
         if (
-            invoice.bitnob_checkout_reference != reference or invoice.status != ("paid" if funded else "pending")
+            _coin(reference) != "USDT" or invoice.bitnob_checkout_reference != reference
+            or invoice.status != ("paid" if funded else "pending")
             or (row and (row.reference != reference or row.estimated_units != units))
         ):
             raise PaymentInitError("USDT reservation changed.", 409)
@@ -89,7 +111,7 @@ def _protected_total(db: Session, invoice: Invoice, reference: str, *, funded: b
     return escrow.gross_kobo + escrow.fee_kobo + (escrow.delivery_fee_kobo or 0)
 
 
-def prepare_checkout(db: Session, invoice: Invoice, issuer: User) -> BitnobLiveCheckout:
+def prepare_checkout(db: Session, invoice: Invoice, issuer: User, *, asset: str = "USDT") -> BitnobLiveCheckout:
     if (
         not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", settings.BITNOB_LIVE_COMPANY_ID.strip())
         or not settings.BITNOB_LIVE_CLIENT_ID.strip()
@@ -98,7 +120,7 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User) -> BitnobLiveC
     ):
         raise PaymentInitError("Bitnob checkout is not configured.", 503)
     invoice_id = invoice.id
-    reference = reserve_bitnob_checkout(db, invoice, issuer)
+    reference = reserve_bitnob_checkout(db, invoice, issuer, asset=asset)
     locked = _lock_invoice(db, invoice_id)
     if locked is None:
         db.rollback()
@@ -124,8 +146,9 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User) -> BitnobLiveC
 
     try:
         if units is None:
-            units = fetch_usdt_quote(settings, total).required_units
-        address = create_ethereum_address(settings, reference)
+            units = _target_quote(reference, total).required_units
+        address = (create_ethereum_address(settings, reference) if asset == "USDT"
+                   else create_crypto_address(settings, reference, asset))
     except BitnobLiveError:
         row.state = "preparation_review"
         db.commit()
@@ -156,6 +179,10 @@ def record_confirmed_deposit(db: Session, raw: bytes, signature: str) -> str:
         db.rollback()
         raise PaymentInitError("Bitnob deposit has no matching checkout.", 409)
     db.refresh(checkout, with_for_update=True)
+    if (reserved_asset(checkout.reference) != event.asset or event.asset not in ASSETS
+            or event.chain != ASSETS[event.asset].chain or checkout.address != event.address):
+        db.rollback()
+        raise PaymentInitError("Deposit coin or network does not match this reservation.", 409)
     prior = db.get(BitnobLiveDeposit, transaction_id)
     if prior:
         matches = (
@@ -199,7 +226,7 @@ def assess_deposit(db: Session, invoice_id: int) -> str:
         checkout.state = "conversion_review" if rows[0].units >= usdt_invoice_units(invoice) else "deposit_review"
     else:
         try:
-            quote = fetch_usdt_quote(settings, total)
+            quote = _target_quote(checkout.reference, total)
         except BitnobLiveError:
             db.rollback()
             raise
@@ -247,13 +274,14 @@ def convert_reviewed_deposit(
             total = quote.amount_kobo
             check_usdt_collection(db, invoice, total)
         else:
-            quote = fetch_usdt_quote(settings, total)
+            quote = _target_quote(checkout.reference, total)
         if not quote.covers_deposit(deposit.units, datetime.now(timezone.utc)):
             checkout.state = "deposit_review"
             db.commit()
             raise PaymentInitError("The deposit does not cover a fresh quote; review is required.", 409)
         reference = f"trade-{checkout.reference}"
         intent = {
+            "asset": quote.asset,
             "reference": reference, "transaction_id": deposit.transaction_id, "quote_id": quote.id,
             "amount_kobo": total, "units": quote.required_units, "price": quote.price,
             "surplus_units": deposit.units - quote.required_units,
@@ -291,11 +319,16 @@ def reconcile_conversion(db: Session, invoice_id: int) -> str:
         db.rollback()
         raise PaymentInitError("Look up the original Bitnob conversion reference before retrying.", 409)
     intent = checkout.conversion
+    asset = reserved_asset(checkout.reference)
+    if (not asset or intent.get("asset", "USDT") != asset or intent["amount_kobo"] != checkout.amount_kobo
+            or intent["reference"] != f"trade-{checkout.reference}"):
+        db.rollback()
+        raise PaymentInitError("Conversion evidence does not match the reservation.", 409)
     try:
         quote = UsdtQuote(
             intent["quote_id"], intent["amount_kobo"], intent["units"],
             datetime.fromisoformat(intent["expires_at"]), intent["price"],
-            exact_input="fee_kobo" in intent,
+            exact_input="fee_kobo" in intent, asset=asset,
         )
         verify_conversion_credit(settings, intent["order_id"], quote)
     except BitnobLiveError:

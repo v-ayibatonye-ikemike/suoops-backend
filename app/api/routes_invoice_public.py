@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from decimal import ROUND_HALF_UP, Decimal
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -9,8 +11,9 @@ from app.api.rate_limit import limiter
 from app.core.config import settings
 from app.db.session import get_db
 from app.models import models, schemas
-from app.services import usd_checkout
+from app.services import exchange_rate, usd_checkout
 from app.services.invoice_service import build_invoice_service
+from app.utils.invoice_assets import checkout_assets, reserved_asset
 from app.utils.invoice_delivery import invoice_has_contact, is_online_only
 
 router = APIRouter(tags=["invoices-public"])
@@ -18,6 +21,13 @@ router = APIRouter(tags=["invoices-public"])
 
 class CheckoutRequest(BaseModel):
     quote_token: str | None = Field(default=None, max_length=2048)
+
+
+def _usd_estimate(amount: Decimal) -> str | None:
+    observation = exchange_rate.get_checkout_rate()
+    if observation is None:
+        return None
+    return str((Decimal(str(amount)) / observation.rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
@@ -54,10 +64,16 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
     )
     currency = getattr(invoice, "currency", "NGN") or "NGN"
     usd_available = usd_checkout.eligible(invoice, issuer)
-    bitnob_reserved = bool(invoice.bitnob_checkout_reference)
     from app.services.bitnob_checkout import available as bitnob_available
 
-    only_online = only_online or usd_available or bitnob_reserved or currency == "USDT"
+    bitnob_reserved = bool(invoice.bitnob_checkout_reference)
+    selected = reserved_asset(invoice.bitnob_checkout_reference) if invoice.status == "pending" else None
+    coins = []
+    if currency in ("NGN", "USDT") and invoice.status == "pending" and bitnob_available(issuer):
+        coins = checkout_assets() if currency == "NGN" else ["USDT"]
+        if bitnob_reserved:
+            coins = [coin for coin in coins if coin == selected]
+    only_online = only_online or usd_available or bitnob_reserved or currency == "USDT" or invoice.status == "cancelled"
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
     from app.services.merchant_payment_policy import (
         merchant_cards_available,
@@ -69,7 +85,7 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
     flutterwave = merchant_collection_provider(issuer) == "flutterwave"
     platform_balance = merchant_uses_platform_balance(issuer)
     online_enabled = bool(
-        not bitnob_reserved
+        invoice.status != "cancelled" and not bitnob_reserved
         and (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
         and (
             issuer.online_payments_active
@@ -80,8 +96,12 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         and (not platform_balance or settings.ESCROW_ENABLED)
         and (not platform_balance or not split_settlement_frozen(issuer))
     )
+    international = bool(
+        online_enabled and (not only_online or platform_balance) and merchant_cards_available(issuer)
+    )
     return {
         "invoice_id": invoice.invoice_id,
+        "usd_estimate": _usd_estimate(invoice.amount) if international and invoice.status == "pending" else None,
         "amount": invoice.amount,
         "currency": getattr(invoice, "currency", "NGN") or "NGN",
         "status": invoice.status,
@@ -98,14 +118,12 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "account_number": None if only_online else getattr(issuer, "account_number", None),
         "account_name": None if only_online else getattr(issuer, "account_name", None),
         "online_payments_enabled": online_enabled,
-        "usdt_checkout_available": (
-            currency in ("NGN", "USDT") and invoice.status == "pending" and bitnob_available(issuer)
-        ),
-        "usdt_checkout_reserved": bitnob_reserved,
+        "crypto_assets": coins,
+        "crypto_reserved_asset": selected,
+        "usdt_checkout_available": "USDT" in coins,
+        "usdt_checkout_reserved": selected == "USDT",
         "usd_ngn_checkout_available": usd_available,
-        "international_cards_available": bool(
-            online_enabled and (not only_online or platform_balance) and merchant_cards_available(issuer)
-        ),
+        "international_cards_available": international,
         "online_only": only_online,
         "pdf_url": pdf_url,
         "receipt_pdf_url": receipt_pdf_url,
@@ -177,6 +195,20 @@ def get_ngn_quote(request: Request, response: Response, invoice_id: str, db: Ses
 @router.post("/{invoice_id}/usdt")
 @limiter.limit("5/minute")
 def initialize_usdt(request: Request, response: Response, invoice_id: str, db: Session = Depends(get_db)) -> dict:
+    return _initialize_crypto(response, invoice_id, db, "USDT")
+
+
+@router.post("/{invoice_id}/crypto/{asset}")
+@limiter.limit("5/minute")
+def initialize_crypto(request: Request, response: Response, invoice_id: str, asset: str,
+                      db: Session = Depends(get_db)) -> dict:
+    result = _initialize_crypto(response, invoice_id, db, asset)
+    if "estimated_usdt_units" in result:
+        result["estimated_units"] = result.pop("estimated_usdt_units")
+    return {**result, "asset": asset}
+
+
+def _initialize_crypto(response: Response, invoice_id: str, db: Session, asset: str) -> dict:
     from app.models.models import BitnobLiveCheckout
     from app.services.bitnob_checkout import available, prepare_checkout, public_status
     from app.services.bitnob_live import BitnobLiveError
@@ -187,17 +219,21 @@ def initialize_usdt(request: Request, response: Response, invoice_id: str, db: S
         invoice, issuer = build_invoice_service(db).get_public_invoice(invoice_id)
     except ValueError as exc:
         raise HTTPException(404, "Invoice not found.") from exc
-    if not available(issuer):
+    if invoice.status == "cancelled":
+        raise HTTPException(409, "This invoice is cancelled. Do not send funds.")
+    if invoice.bitnob_checkout_reference and reserved_asset(invoice.bitnob_checkout_reference) != asset:
+        raise HTTPException(409, "A different coin is reserved. Refresh the invoice.")
+    if not available(issuer) or asset not in checkout_assets():
         existing = db.get(BitnobLiveCheckout, invoice.id) if invoice.bitnob_checkout_reference else None
         if existing and existing.reference == invoice.bitnob_checkout_reference:
             return {"state": "paused", "reference": existing.reference, "amount_kobo": existing.amount_kobo}
-        raise HTTPException(404, "USDT checkout is unavailable.")
+        raise HTTPException(404, "This coin is unavailable.")
     try:
-        return public_status(prepare_checkout(db, invoice, issuer))
+        return public_status(prepare_checkout(db, invoice, issuer, asset=asset))
     except PaymentInitError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
     except BitnobLiveError as exc:
-        raise HTTPException(503, "USDT instructions need review. Do not send funds.") from exc
+        raise HTTPException(503, "Crypto instructions need review. Do not send funds.") from exc
 
 
 @router.post("/{invoice_id}/pay")

@@ -19,6 +19,8 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
+from app.utils.invoice_assets import ASSETS
+
 logger = logging.getLogger(__name__)
 
 # ── Live rate (lazy import to avoid circular deps) ───────────────────
@@ -72,6 +74,10 @@ def fmt_money(
         denominated in the target currency (e.g. a USD invoice stored as
         USD in the database).
     """
+    if currency in ASSETS:
+        if convert:
+            raise ValueError("Crypto invoices require stored units and convert=False.")
+        return f"{currency} {ASSETS[currency].display(amount)}"
     amt = float(amount or 0)
 
     if currency == "USD":
