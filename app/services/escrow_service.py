@@ -521,6 +521,7 @@ def activate_escrow_on_payment(
     charge_reference: str | None = None,
     card_fingerprint: str | None = None,
     review_reason: str | None = None,
+    commit: bool = True,
 ) -> None:
     """Activate a pending storefront-order hold once payment is confirmed.
 
@@ -580,7 +581,8 @@ def activate_escrow_on_payment(
     if review_reason:
         escrow.held_for_review = True
         escrow.review_reason = (review_reason or "")[:120]
-    db.commit()
+    if commit:
+        db.commit()
     logger.info(
         "Escrow held for order invoice=%s (same_state=%s, release_due_at=%s, settle_at=%s)",
         invoice.id,
@@ -607,6 +609,8 @@ def activate_escrow_on_payment(
 
 
 def _provider_settlement_cleared(db: Session, escrow, cache: dict | None = None) -> bool:
+    if _is_bitnob_hold(escrow):
+        return False
     from app.models.payment_models import PaymentTransaction
     from app.services import flutterwave_settlements, paystack_settlements
     from app.services.collections.base import CollectionError
@@ -759,6 +763,10 @@ def _payout_destination(
     )
 
 
+def _is_bitnob_hold(escrow: models.StorefrontOrderEscrow) -> bool:
+    return (escrow.charge_reference or "").startswith("SUOOPS-USDT-")
+
+
 def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason: str = "auto") -> bool:
     """Pay held funds out to the seller (gross − commission) via the configured
     payout provider.
@@ -798,6 +806,8 @@ def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason:
 
     if escrow.status == "released":
         return True
+    if _is_bitnob_hold(escrow):
+        raise EscrowError("Bitnob funds require the dedicated settlement review.")
     if escrow.status != "held":
         return False  # pending / disputed / refunded — not releasable
 
@@ -935,6 +945,8 @@ def payout_rail_for(db: Session, escrow: models.StorefrontOrderEscrow) -> str:
     """
     from app.services.payouts import get_payout_provider, get_payout_provider_named
 
+    if _is_bitnob_hold(escrow):
+        return "bitnob"
     if escrow.charge_reference:
         return get_payout_provider_named(_collector_for_charge(db, escrow.charge_reference)).name
     return get_payout_provider().name
@@ -969,6 +981,8 @@ def release_seller_batch(
     """
     from app.services.payouts import PayoutError, PayoutNotSubmitted, get_payout_provider_named
 
+    if provider_name == "bitnob" or any(_is_bitnob_hold(escrow) for escrow in escrows):
+        return 0
     if not escrows:
         return 0
     ids = [e.id for e in escrows if getattr(e, "id", None) is not None]
@@ -1161,6 +1175,8 @@ def refund_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason: 
 
     if escrow.status == "refunded":
         return True
+    if _is_bitnob_hold(escrow):
+        raise EscrowError("Bitnob refunds require the dedicated settlement review.")
     if escrow.status == "released":
         raise EscrowError(f"Escrow {escrow.id} already paid out — cannot refund")
     if escrow.status == "refund_pending":

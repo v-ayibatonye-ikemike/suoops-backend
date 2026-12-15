@@ -175,6 +175,7 @@ class Invoice(Base):
     whatsapp_delivery_pending: Mapped[bool] = mapped_column(default=False, index=True)
     discount_amount: Mapped[Decimal | None] = mapped_column(Numeric(scale=2), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
+    bitnob_checkout_reference: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     payment_review_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     payment_review_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     payment_review_note: Mapped[str | None] = mapped_column(String(1000), nullable=True)
@@ -750,6 +751,30 @@ class StorefrontReview(Base):
         default=utcnow,
         server_default=func.now(),
     )
+
+
+class BitnobLiveCheckout(Base):
+    __tablename__ = "bitnob_live_checkout"
+
+    invoice_id: Mapped[int] = mapped_column(ForeignKey("invoice.id"), primary_key=True)
+    reference: Mapped[str] = mapped_column(String(64), unique=True)
+    amount_kobo: Mapped[int] = mapped_column(BigInteger)
+    estimated_units: Mapped[int | None] = mapped_column(BigInteger)
+    conversion: Mapped[dict | None] = mapped_column(JSON)
+    bank_transfer: Mapped[dict | None] = mapped_column(JSON)
+    surplus_refund: Mapped[dict | None] = mapped_column(JSON)
+    address: Mapped[str | None] = mapped_column(String(42), unique=True)
+    state: Mapped[str] = mapped_column(String(32))
+
+
+class BitnobLiveDeposit(Base):
+    __tablename__ = "bitnob_live_deposit"
+
+    transaction_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    event_id: Mapped[str] = mapped_column(String(36), unique=True)
+    invoice_id: Mapped[int] = mapped_column(ForeignKey("bitnob_live_checkout.invoice_id"), index=True)
+    tx_hash: Mapped[str] = mapped_column(String(66))
+    units: Mapped[int] = mapped_column(BigInteger)
 
 
 class StorefrontOrderEscrow(Base):

@@ -51,6 +51,9 @@ jobs:
           tests/test_merchant_verification_api.py
           tests/test_merchant_verification_postgres.py
           tests/test_invoice_payment_service.py
+          tests/test_bitnob_live.py
+          tests/test_bitnob_bank.py
+          tests/test_bitnob_payout_pricing.py
           tests/test_online_payments_activation.py
           tests/test_activation_state.py
           tests/test_flutterwave_proxy.py

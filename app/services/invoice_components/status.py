@@ -84,6 +84,8 @@ class InvoiceStatusMixin:
         updated_by_user_id: int | None = None,
         via_online: bool = False,
         force: bool = False,
+        *,
+        bitnob_credit_verified: bool = False,
     ) -> models.Invoice:
         if status not in {"pending", "awaiting_confirmation", "paid", "cancelled"}:
             raise InvalidInvoiceStatusError(new_status=status)
@@ -107,6 +109,17 @@ class InvoiceStatusMixin:
         previous_status = invoice.status
         if previous_status == status:
             return invoice
+
+        if bitnob_credit_verified:
+            checkout = self.db.get(models.BitnobLiveCheckout, invoice.id, populate_existing=True, with_for_update=True)
+            if (
+                status != "paid" or not via_online or not checkout or not checkout.conversion
+                or checkout.state != "ngn_settlement_review"
+                or checkout.reference != invoice.bitnob_checkout_reference
+            ):
+                raise ValueError("A reconciled Bitnob conversion is required.")
+        elif invoice.bitnob_checkout_reference:
+            raise ValueError("This invoice is reserved for USDT checkout. Contact support.")
 
         if not via_online and (invoice.currency or "").upper() == "USD":
             from app.services.usd_checkout import checkout_reserved
@@ -185,6 +198,10 @@ class InvoiceStatusMixin:
 
         if status == "paid" and invoice.paid_at is None:
             invoice.paid_at = dt.datetime.now(dt.timezone.utc)
+        if bitnob_credit_verified:
+            from app.services.escrow_service import activate_escrow_on_payment
+
+            activate_escrow_on_payment(self.db, invoice, charge_reference=invoice.bitnob_checkout_reference, commit=False)
         self.db.commit()
 
         if invoice.paid_at and invoice.paid_at.tzinfo is None:
@@ -322,6 +339,9 @@ class InvoiceStatusMixin:
 
         if invoice.status in {"paid", "awaiting_confirmation"}:
             return invoice
+
+        if invoice.bitnob_checkout_reference:
+            raise ValueError("This invoice is reserved for USDT checkout. Contact support.")
 
         if (invoice.currency or "").upper() == "USD":
             from app.services.usd_checkout import checkout_reserved

@@ -4,7 +4,7 @@ import os
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -406,6 +406,12 @@ class BaseAppSettings(BaseSettings):
     # Operational
     NGN_USD_RATE: str | None = None  # Naira/USD conversion rate (e.g. "1600")
     USD_NGN_CHECKOUT_ENABLED: bool = False
+    BITNOB_LIVE_CHECKOUT_ENABLED: bool = False
+    BITNOB_SURPLUS_WITHDRAWALS_ENABLED: bool = False
+    BITNOB_LIVE_CLIENT_ID: str = ""
+    BITNOB_LIVE_CLIENT_SECRET: SecretStr = SecretStr("")
+    BITNOB_LIVE_COMPANY_ID: str = ""
+    BITNOB_LIVE_WEBHOOK_SECRET: SecretStr = SecretStr("")
     AUDIT_LOG_FILE: str = "storage/audit.log"  # Path to structured audit log
     # Also persist audit events to a durable Postgres table (survives redeploys;
     # the file above lives on ephemeral disk). Costs ₦0 — reuses the existing DB.

@@ -88,6 +88,76 @@ HTTP transports, not provider acceptance or paid live calls.
 
 ### International Collections: Integration Boundaries
 
+#### Bitnob live authentication
+
+The read-only Bitnob client verifies a signed `GET /api/whoami` response,
+requires `ENV=prod`, and fails closed unless Bitnob reports `live`.
+`BITNOB_LIVE_CHECKOUT_ENABLED` defaults to `false`. Keep it off until
+reviewed payout and refund reconciliation and the controlled payout pilot are
+complete. With the flag off, invoice and storefront checkout do not offer USDT.
+
+Store `BITNOB_LIVE_CLIENT_ID` and `BITNOB_LIVE_CLIENT_SECRET` server-side only.
+Bitnob must allowlist the application's outbound IP; a successful check from a
+developer's workstation does not validate production egress. Never log the
+secret, signed headers, or raw provider response. Live authentication confirms
+the credential environment, not that any deposit or payout has succeeded.
+
+Migration `20261215_bitnob_reservation` adds a persistent reservation to the
+invoice shared by invoice and storefront checkout. A prior online payment
+attempt blocks reservation even if initialization failed. A reserved invoice
+does not expose transfer instructions or allow alternate provider
+initialization. Turning the flag off does not clear a reservation. The
+public checkout endpoint is `POST /public/invoices/{invoice_id}/usdt`.
+
+The backend client can validate a short-lived trade quote, request an
+Ethereum deposit address under `BITNOB_LIVE_COMPANY_ID`, and validate the raw
+body of a `deposit.success` event with `BITNOB_LIVE_WEBHOOK_SECRET`.
+Apply `20261215_bitnob_deposits` before configuring `/webhooks/bitnob`. The
+webhook records only signed Ethereum USDT deposits matching a stored checkout
+address. It does not convert funds or mark an invoice paid. It can still
+record deposits with new Bitnob checkout disabled. Internal assessment
+requests a fresh quote and flags shortfalls or multiple deposits for review.
+Apply `20261215_bitnob_conversion` before the new checkout routes. Reviewed
+conversion requires a super-admin and a fresh money-action OTP. It persists one
+trade intent, converts only the USDT needed, and records the surplus separately
+for review. A failed or ambiguous response does not trigger a retry with a new
+reference. A verified NGN balance credit moves the checkout to settlement
+review. The invoice is marked paid in the same commit that activates the
+buyer-protection hold. Standard payout and refund workers do not process a
+Bitnob hold.
+
+For NGN merchant payouts and buyer refunds, deduct the Bitnob transfer fee from
+the recipient's gross entitlement. The payout amount plus fee must equal that
+entitlement, in kobo. If Bitnob changes the fee after quoting or initialization,
+do not finalize. This rule does not authorize an automatic surplus USDT refund.
+`20261215_bitnob_bank_transfer` persists the NGN transfer decision and provider
+identifiers. The internal bank-transfer endpoint requires a super-admin, a money-action OTP, and an
+independently verified ownership case reference. Merchant releases use the
+merchant's registered bank details and recheck buyer protection before
+finalization. Buyer refunds require a bank account verified against the
+recorded buyer. For an ambiguous transfer, use the original reference and
+the read-only reconciliation endpoint rather than starting a new transfer.
+A confirmed transfer closes the hold as released or refunded; the paid
+invoice remains part of the payment history. Keep checkout disabled pending
+the controlled live pilot.
+
+Migration `20261215_bitnob_surplus` adds a separate refund intent for the
+unconverted USDT. Amounts below 2 USDT remain an open liability for manual
+review. At or above 2 USDT, deduct 1 USDT for the documented provider fee.
+An independent buyer-wallet verification and evidence record are required;
+never use a deposit's sender address as evidence of refund ownership.
+The super-admin review endpoint `POST /admin/invoices/{invoice_id}/bitnob-surplus-refund`
+requires a fresh money-action OTP. It records the approved withdrawal before
+submission. Use its `/reconcile` endpoint after an uncertain result; never send
+another withdrawal for the same surplus. Neither operation changes NGN
+settlement or the paid invoice.
+
+Keep `BITNOB_SURPLUS_WITHDRAWALS_ENABLED=false` independently of checkout
+until Bitnob confirms the live Ethereum fee, amount semantics, and how to get a
+settled debit with the chain, destination, and on-chain hash. A sparse ledger
+result cannot close a surplus refund. If Bitnob does not provide complete
+evidence, reconcile manually without resubmitting.
+
 #### Merchant identity and business eligibility
 
 Apply additive migration `20261212_merchant_verification` before the matching

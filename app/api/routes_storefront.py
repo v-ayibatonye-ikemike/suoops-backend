@@ -31,6 +31,7 @@ from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
 from app.services.ai.buyer import BuyerShoppingAssistantService
+from app.services.bitnob_checkout import available as bitnob_available
 from app.services.merchant_payment_policy import merchant_verified, public_verification
 from app.services.merchant_settlements import international_fees, seller_settlements, settlement_item
 
@@ -200,6 +201,7 @@ class StoreOrderItem(BaseModel):
 
 
 class StoreOrderIn(BaseModel):
+    usdt_checkout: bool = False
     customer_name: str = Field(min_length=1, max_length=100)
     customer_phone: str = Field(min_length=6, max_length=20)
     items: list[StoreOrderItem] = Field(min_length=1, max_length=20)
@@ -1061,6 +1063,7 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL),
         "storefront_cover_url": _presign(owner.storefront_cover_url, expires_in=_PUBLIC_ASSET_TTL),
         "online_payments_enabled": owner.online_payments_active,
+        "usdt_checkout_available": bitnob_available(owner),
         "international_cards_available": bool(
             owner.online_payments_active and not split_settlement_frozen(owner)
             and provider_ready and merchant_cards_available(owner)
@@ -1445,6 +1448,8 @@ async def create_store_order(
 
     if not owner.online_payments_active:
         raise HTTPException(status_code=409, detail="This store isn't accepting online orders yet.")
+    if payload.usdt_checkout and not bitnob_available(owner):
+        raise HTTPException(status_code=409, detail="USDT checkout is unavailable for this store.")
 
     ids = [i.product_id for i in payload.items]
     from sqlalchemy.orm import joinedload as _joinedload
@@ -1550,6 +1555,7 @@ async def create_store_order(
 
     from app.services.invoice_payment_service import (
         PaymentInitError,
+        reserve_bitnob_checkout,
         start_invoice_payment,
     )
     from app.services.invoice_service import build_invoice_service
@@ -1716,7 +1722,13 @@ async def create_store_order(
             ) from exc
 
     try:
-        pay = await start_invoice_payment(db, invoice, owner, hold=held, charge_amount_kobo=charge_kobo)
+        if payload.usdt_checkout:
+            if not held:
+                raise PaymentInitError("Buyer protection is not ready for this order.", 409)
+            reserve_bitnob_checkout(db, invoice, owner)
+            pay = {"authorization_url": f"{settings.FRONTEND_URL}/pay/{invoice.invoice_id}"}
+        else:
+            pay = await start_invoice_payment(db, invoice, owner, hold=held, charge_amount_kobo=charge_kobo)
     except PaymentInitError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 

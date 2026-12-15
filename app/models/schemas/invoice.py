@@ -250,6 +250,8 @@ class InvoicePublicOut(BaseModel):
     paid_at: dt.datetime | None = None
     # True when the issuer has an active Paystack subaccount (can be paid online).
     online_payments_enabled: bool = False
+    usdt_checkout_available: bool = False
+    usdt_checkout_reserved: bool = False
     international_cards_available: bool = False
     usd_ngn_checkout_available: bool = False
     merchant_verified: bool = False

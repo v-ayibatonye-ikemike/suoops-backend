@@ -21,6 +21,32 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
+@router.post("/bitnob")
+async def bitnob_deposit(request: Request, db: Session = Depends(get_db)) -> dict[str, str]:
+    from app.services.bitnob_checkout import record_confirmed_deposit
+    from app.services.bitnob_live import BitnobLiveError
+    from app.services.invoice_payment_service import PaymentInitError
+
+    if settings.ENV != "prod" or not settings.BITNOB_LIVE_WEBHOOK_SECRET.get_secret_value():
+        raise HTTPException(404, "Bitnob deposit notifications are not configured.")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 262_144:
+            raise HTTPException(413, "Bitnob notification is too large.")
+        body.extend(chunk)
+    try:
+        await run_in_threadpool(
+            record_confirmed_deposit, db, bytes(body), request.headers.get("x-bitnob-signature", ""),
+        )
+    except BitnobLiveError as exc:
+        logger.warning("Rejected Bitnob deposit notification: %s", exc)
+        raise HTTPException(400, "Invalid Bitnob deposit notification.") from exc
+    except PaymentInitError as exc:
+        logger.warning("Bitnob deposit requires reconciliation: %s", exc.message)
+        raise HTTPException(exc.status_code, exc.message) from exc
+    return {"status": "recorded"}
+
+
 @router.get("/whatsapp")
 @limiter.limit(RATE_LIMITS["webhook_whatsapp_verify"])
 def verify_whatsapp_webhook(
