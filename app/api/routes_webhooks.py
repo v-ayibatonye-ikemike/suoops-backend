@@ -35,7 +35,7 @@ async def bitnob_deposit(request: Request, db: Session = Depends(get_db)) -> dic
             raise HTTPException(413, "Bitnob notification is too large.")
         body.extend(chunk)
     try:
-        await run_in_threadpool(
+        state = await run_in_threadpool(
             record_confirmed_deposit, db, bytes(body), request.headers.get("x-bitnob-signature", ""),
         )
     except BitnobLiveError as exc:
@@ -44,6 +44,9 @@ async def bitnob_deposit(request: Request, db: Session = Depends(get_db)) -> dic
     except PaymentInitError as exc:
         logger.warning("Bitnob deposit requires reconciliation: %s", exc.message)
         raise HTTPException(exc.status_code, exc.message) from exc
+    if state == "test":
+        logger.info("Acknowledged signed Bitnob dashboard test")
+        return {"status": "test"}
     return {"status": "recorded"}
 
 

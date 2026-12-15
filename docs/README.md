@@ -117,6 +117,10 @@ webhook records only signed Ethereum USDT deposits matching a stored checkout
 address. It does not convert funds or mark an invoice paid. It can still
 record deposits with new Bitnob checkout disabled. Internal assessment
 requests a fresh quote and flags shortfalls or multiple deposits for review.
+Bitnob's signed dashboard test (`test: true`, the verification message and a
+webhook UUID) returns HTTP 200 with `{"status":"test"}` before any deposit
+lookup or write. A successful ping confirms delivery and signature verification,
+not payment. Missing or incorrect signatures still return HTTP 400.
 Apply `20261215_bitnob_conversion` before the new checkout routes. Reviewed
 conversion requires a super-admin and a fresh money-action OTP. It persists one
 trade intent, converts only the USDT needed, and records the surplus separately
