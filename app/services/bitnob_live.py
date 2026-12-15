@@ -54,13 +54,15 @@ def parse_confirmed_deposit(
         event = json.loads(raw_body)
     except (ValueError, RecursionError):
         raise BitnobLiveError("Invalid Bitnob webhook payload.") from None
-    if isinstance(event, dict) and "test" in event:
+    if isinstance(event, dict) and ("test" in event or event.get("event") == "webhook.test"):
+        ping = event.get("data") if event.get("event") == "webhook.test" else event
         if (
-            set(event) == {"test", "message", "webhook_id"}
-            and event["test"] is True
-            and event["message"] == "This is a test event from Bitnob to verify your webhook endpoint."
-            and isinstance(event["webhook_id"], str)
-            and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", event["webhook_id"])
+            isinstance(ping, dict)
+            and set(ping) == {"test", "message", "webhook_id"}
+            and ping["test"] is True
+            and ping["message"] == "This is a test event from Bitnob to verify your webhook endpoint."
+            and isinstance(ping["webhook_id"], str)
+            and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", ping["webhook_id"])
         ):
             return None
         raise BitnobLiveError("Unexpected Bitnob test payload.")

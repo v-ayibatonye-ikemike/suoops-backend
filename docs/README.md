@@ -118,7 +118,8 @@ address. It does not convert funds or mark an invoice paid. It can still
 record deposits with new Bitnob checkout disabled. Internal assessment
 requests a fresh quote and flags shortfalls or multiple deposits for review.
 Bitnob's signed dashboard test (`test: true`, the verification message and a
-webhook UUID) returns HTTP 200 with `{"status":"test"}` before any deposit
+webhook UUID) is accepted either directly or under `data` in a `webhook.test`
+event. It returns HTTP 200 with `{"status":"test"}` before any deposit
 lookup or write. A successful ping confirms delivery and signature verification,
 not payment. Missing or incorrect signatures still return HTTP 400.
 Apply `20261215_bitnob_conversion` before the new checkout routes. Reviewed
