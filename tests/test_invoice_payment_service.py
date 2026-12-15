@@ -8,7 +8,7 @@ import pytest
 
 from app.models import models
 from app.models.payment_models import PaymentStatus, PaymentTransaction
-from app.services.invoice_payment_service import PaymentInitError, start_invoice_payment
+from app.services.invoice_payment_service import PaymentInitError, reserve_bitnob_checkout, start_invoice_payment
 
 
 def _seed(db):
@@ -45,6 +45,230 @@ def _seed(db):
     db.commit()
     db.refresh(inv)
     return issuer, inv
+
+
+@pytest.mark.asyncio
+async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeypatch):
+    from app.services import invoice_payment_service as payments
+
+    issuer, invoice = _seed(db_session)
+    monkeypatch.setattr(payments.settings, "ENV", "prod")
+    monkeypatch.setattr(payments.settings, "ESCROW_ENABLED", True)
+    monkeypatch.setattr(payments.settings, "BITNOB_LIVE_CHECKOUT_ENABLED", True)
+    monkeypatch.setattr(payments, "merchant_uses_platform_balance", lambda _: True)
+    with patch("app.services.merchant_payment_policy.merchant_verified", return_value=True):
+        reference = reserve_bitnob_checkout(db_session, invoice, issuer)
+        assert reserve_bitnob_checkout(db_session, invoice, issuer) == reference
+    with patch("app.services.collections.get_collection_provider_named") as provider:
+        with pytest.raises(PaymentInitError, match="reserved for USDT"):
+            await start_invoice_payment(db_session, invoice, issuer)
+    provider.assert_not_called()
+    assert db_session.query(PaymentTransaction).count() == 0
+
+
+@pytest.mark.asyncio
+async def test_bitnob_does_not_replace_a_prior_card_attempt(db_session, monkeypatch):
+    from app.services import invoice_payment_service as payments
+
+    issuer, invoice = _seed(db_session)
+    with patch("httpx.AsyncClient") as client:
+        response = Mock()
+        response.json.return_value = {"status": True, "data": {"authorization_url": "https://paystack.test/pay"}}
+        client.return_value.__aenter__.return_value.post = AsyncMock(return_value=response)
+        await start_invoice_payment(db_session, invoice, issuer)
+    monkeypatch.setattr(payments.settings, "ENV", "prod")
+    monkeypatch.setattr(payments.settings, "ESCROW_ENABLED", True)
+    monkeypatch.setattr(payments.settings, "BITNOB_LIVE_CHECKOUT_ENABLED", True)
+    monkeypatch.setattr(payments, "merchant_uses_platform_balance", lambda _: True)
+    with patch("app.services.merchant_payment_policy.merchant_verified", return_value=True):
+        with pytest.raises(PaymentInitError, match="Another payment has already started"):
+            reserve_bitnob_checkout(db_session, invoice, issuer)
+    assert invoice.bitnob_checkout_reference is None
+
+
+@pytest.mark.parametrize("required_units,state", [(1_200_000, "conversion_review"), (1_500_000, "deposit_review")])
+def test_bitnob_persists_one_deposit_and_uses_fresh_quote(client, db_session, monkeypatch, required_units, state):
+    import hashlib
+    import hmac
+    import json
+    from uuid import uuid4
+
+    from pydantic import SecretStr
+
+    from app.services import bitnob_checkout, bitnob_disbursement, invoice_payment_service
+    from app.services.bitnob_bank import BankIntent
+    from app.services.bitnob_live import BitnobLiveError, UsdtQuote
+
+    issuer, invoice = _seed(db_session)
+    for key, value in {
+        "ENV": "prod", "ESCROW_ENABLED": True, "BITNOB_LIVE_CHECKOUT_ENABLED": True,
+        "BITNOB_LIVE_COMPANY_ID": "fixture", "BITNOB_LIVE_CLIENT_ID": "fixture",
+        "BITNOB_LIVE_CLIENT_SECRET": SecretStr("client-secret"),
+        "BITNOB_LIVE_WEBHOOK_SECRET": SecretStr("webhook-secret"),
+    }.items():
+        monkeypatch.setattr(bitnob_checkout.settings, key, value)
+    monkeypatch.setattr(invoice_payment_service, "merchant_uses_platform_balance", lambda _: True)
+    expires = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=10)
+    quote = Mock(side_effect=[
+        UsdtQuote("estimate", 1_100_000, 1_200_000, expires),
+        UsdtQuote("fresh", 1_100_000, required_units, expires),
+        UsdtQuote("approved", 1_100_000, 1_100_000, expires, "0.0001"),
+    ])
+    address = Mock(return_value="0x" + "a" * 40)
+    monkeypatch.setattr(bitnob_checkout, "fetch_usdt_quote", quote)
+    monkeypatch.setattr(bitnob_checkout, "create_ethereum_address", address)
+    with patch("app.services.merchant_payment_policy.merchant_verified", return_value=True):
+        checkout = bitnob_checkout.prepare_checkout(db_session, invoice, issuer)
+        assert bitnob_checkout.prepare_checkout(db_session, invoice, issuer).reference == checkout.reference
+    address.assert_called_once()
+    raw = json.dumps({
+        "event": "deposit.success", "event_id": str(uuid4()), "data": {
+            "transaction_id": str(uuid4()), "address": checkout.address, "hash": "0x" + "b" * 64,
+            "chain": "ethereum", "currency": "USDT", "fee": "0", "amount": "1200000",
+        },
+    }).encode()
+    signature = hmac.new(b"webhook-secret", raw, hashlib.sha512).hexdigest()
+    assert client.post("/webhooks/bitnob", content=raw).status_code == 400
+    for _ in range(2):
+        response = client.post("/webhooks/bitnob", content=raw, headers={"x-bitnob-signature": signature})
+        assert response.status_code == 200
+        assert response.json() == {"status": "recorded"}
+    assert db_session.query(models.BitnobLiveDeposit).count() == 1
+    assert bitnob_checkout.assess_deposit(db_session, invoice.id) == state
+    assert quote.call_count == 2
+    verify_credit = Mock()
+    monkeypatch.setattr(bitnob_checkout, "verify_conversion_credit", verify_credit)
+
+    def execute(_config, reference, approved_quote):
+        persisted = db_session.get(models.BitnobLiveCheckout, invoice.id, populate_existing=True)
+        assert persisted.state == "conversion_pending"
+        assert persisted.conversion["reference"] == reference
+        assert approved_quote.required_units == 1_100_000
+        return "bitnob-order"
+
+    submit = Mock(side_effect=execute)
+    monkeypatch.setattr(bitnob_checkout, "execute_conversion", submit)
+    if state == "conversion_review":
+        assert bitnob_checkout.convert_reviewed_deposit(db_session, invoice.id, 7) == "ngn_settlement_review"
+        assert checkout.conversion["surplus_units"] == 100_000
+        verify_credit.assert_called_once()
+        submit.assert_called_once()
+    with pytest.raises(PaymentInitError, match="no unclaimed"):
+        bitnob_checkout.convert_reviewed_deposit(db_session, invoice.id, 7)
+    assert submit.call_count == (1 if state == "conversion_review" else 0)
+    assert invoice.status == ("paid" if state == "conversion_review" else "pending")
+    if state == "conversion_review":
+        from app.services.escrow_service import EscrowError, payout_rail_for, refund_escrow, release_escrow
+
+        escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
+        assert escrow.status == "held" and payout_rail_for(db_session, escrow) == "bitnob"
+        with pytest.raises(EscrowError, match="dedicated settlement"):
+            release_escrow(db_session, escrow)
+        with pytest.raises(EscrowError, match="dedicated settlement"):
+            refund_escrow(db_session, escrow)
+        with pytest.raises(PaymentInitError, match="buyer protection"):
+            bitnob_disbursement.submit_approved_bank_transfer(
+                db_session, invoice.id, action="release", bank_code=None, account_number=None,
+                ownership_evidence="support-123", gross_kobo=escrow.payout_kobo, reviewer_id=7,
+            )
+        bank = Mock()
+        bank.verified_beneficiary.return_value = {"account_name": "Buyer"}
+        bank.quote.side_effect = lambda ref, gross, _: BankIntent(
+            ref, "quote", "payout", gross, gross - 5_000, "beneficiary-digest",
+        )
+        bank.finalize.side_effect = BitnobLiveError("Ambiguous finalization.")
+        bank.status.return_value = "SUCCESS"
+        monkeypatch.setattr(bitnob_disbursement, "BitnobBank", lambda _: bank)
+        decision = {
+            "action": "refund", "bank_code": "123456", "account_number": "1234567890",
+            "ownership_evidence": "support-123", "gross_kobo": 1_100_000, "reviewer_id": 7,
+        }
+        with pytest.raises(BitnobLiveError, match="Ambiguous"):
+            bitnob_disbursement.submit_approved_bank_transfer(db_session, invoice.id, **decision)
+        assert checkout.bank_transfer["intent"]["payout_id"] == "payout"
+        with pytest.raises(PaymentInitError, match="must be reconciled"):
+            bitnob_disbursement.submit_approved_bank_transfer(db_session, invoice.id, **decision)
+        assert bitnob_disbursement.reconcile_bank_transfer(db_session, invoice.id) == "bank_transfer_confirmed"
+        escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
+        assert escrow.status == "refunded"
+        assert invoice.status == "paid"
+        bank.finalize.assert_called_once()
+        bank.status.assert_called_once()
+
+
+@pytest.mark.parametrize("gross", [1_999_999, 2_000_000, 3_123_456])
+def test_bitnob_surplus_uses_one_intent_even_when_submission_times_out(db_session, monkeypatch, gross):
+    from app.services import bitnob_surplus as surplus
+
+    _, invoice = _seed(db_session)
+    invoice_id = invoice.id
+    invoice.status = "paid"
+    reference = "SUOOPS-USDT-" + "a" * 32
+    invoice.bitnob_checkout_reference = reference
+    destination = "0x" + "b" * 40
+    transaction_id = "019a3b60-7da6-75c8-9091-3c4d5e6f7a80"
+    row = models.BitnobLiveCheckout(
+        invoice_id=invoice_id, reference=reference, amount_kobo=1_100_000,
+        address="0x" + "a" * 40, state="bank_transfer_confirmed",
+        conversion={"transaction_id": "deposit", "units": 8_000_000, "surplus_units": gross},
+        bank_transfer={"action": "release"},
+    )
+    db_session.add(row)
+    db_session.flush()
+    db_session.add(models.BitnobLiveDeposit(
+        transaction_id="deposit", event_id="event", invoice_id=invoice_id,
+        tx_hash="0x" + "c" * 64, units=8_000_000 + gross,
+    ))
+    db_session.commit()
+    monkeypatch.setattr(surplus.settings, "ENV", "prod")
+    monkeypatch.setattr(surplus.settings, "BITNOB_SURPLUS_WITHDRAWALS_ENABLED", True)
+    provider = Mock(side_effect=surplus.BitnobLiveError("Timed out"))
+    monkeypatch.setattr(surplus, "_provider", provider)
+
+    def approve():
+        return surplus.submit_surplus_refund(
+            db_session, invoice_id, address=destination, expected_units=gross,
+            evidence="support/case-123", reviewer_id=17,
+        )
+
+    if gross < 2_000_000:
+        with pytest.raises(PaymentInitError):
+            approve()
+        provider.assert_not_called()
+        assert row.surplus_refund is None
+        assert row.conversion["surplus_units"] == gross
+        return
+
+    with pytest.raises(surplus.BitnobLiveError):
+        approve()
+    with pytest.raises(PaymentInitError):
+        approve()
+    provider.assert_called_once_with("POST", "/api/withdrawals", {
+        "reference": f"surplus-{reference}", "currency": "USDT", "chain": "ethereum",
+        "amount": str(gross - 1_000_000), "to_address": destination, "description": "Invoice surplus refund",
+    })
+    provider.side_effect = None
+    settled = {
+        "reference": f"surplus-{reference}", "currency": "USDT", "amount": str(gross - 1_000_000),
+        "side": "Debit", "state": "SETTLED", "fee": "1000000", "transaction_id": transaction_id,
+        "metadata": {"chain": "ethereum", "address": destination, "tx_hash": "0x" + "d" * 64},
+    }
+    for changed in (
+        {"fee": "1000001"}, {"metadata": {**settled["metadata"], "address": "0x" + "e" * 40}}, {"metadata": {}},
+    ):
+        provider.return_value = {**settled, **changed}
+        with pytest.raises(surplus.BitnobLiveError):
+            surplus.reconcile_surplus_refund(db_session, invoice_id)
+        assert row.surplus_refund["state"] == "pending"
+    provider.return_value = settled
+    assert surplus.reconcile_surplus_refund(db_session, invoice_id) == "refunded"
+    provider.assert_called_with("GET", f"/api/transactions/surplus-{reference}")
+    provider.reset_mock()
+    assert surplus.reconcile_surplus_refund(db_session, invoice_id) == "refunded"
+    provider.assert_not_called()
+    assert row.bank_transfer == {"action": "release"}
+    assert row.state == "bank_transfer_confirmed"
+    assert invoice.status == "paid"
 
 
 @pytest.mark.parametrize("tier,order,held", [("basic", 200000, 500000), ("identity", 400000, 1000000)])

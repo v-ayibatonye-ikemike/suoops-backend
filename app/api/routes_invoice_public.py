@@ -54,7 +54,10 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
     )
     currency = getattr(invoice, "currency", "NGN") or "NGN"
     usd_available = usd_checkout.eligible(invoice, issuer)
-    only_online = only_online or usd_available
+    bitnob_reserved = bool(invoice.bitnob_checkout_reference)
+    from app.services.bitnob_checkout import available as bitnob_available
+
+    only_online = only_online or usd_available or bitnob_reserved
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
     from app.services.merchant_payment_policy import (
         merchant_cards_available,
@@ -66,7 +69,8 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
     flutterwave = merchant_collection_provider(issuer) == "flutterwave"
     platform_balance = merchant_uses_platform_balance(issuer)
     online_enabled = bool(
-        (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
+        not bitnob_reserved
+        and (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
         and (
             issuer.online_payments_active
             if platform_balance or only_online
@@ -94,6 +98,8 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         "account_number": None if only_online else getattr(issuer, "account_number", None),
         "account_name": None if only_online else getattr(issuer, "account_name", None),
         "online_payments_enabled": online_enabled,
+        "usdt_checkout_available": currency == "NGN" and invoice.status == "pending" and bitnob_available(issuer),
+        "usdt_checkout_reserved": bitnob_reserved,
         "usd_ngn_checkout_available": usd_available,
         "international_cards_available": bool(
             online_enabled and (not only_online or platform_balance) and merchant_cards_available(issuer)
@@ -164,6 +170,32 @@ def get_ngn_quote(request: Request, response: Response, invoice_id: str, db: Ses
         raise HTTPException(status_code=503, detail="An NGN quote is unavailable right now. Please try again later.")
     quote, token = result
     return {**quote, "quote_token": token, "resume": False}
+
+
+@router.post("/{invoice_id}/usdt")
+@limiter.limit("5/minute")
+def initialize_usdt(request: Request, response: Response, invoice_id: str, db: Session = Depends(get_db)) -> dict:
+    from app.models.models import BitnobLiveCheckout
+    from app.services.bitnob_checkout import available, prepare_checkout, public_status
+    from app.services.bitnob_live import BitnobLiveError
+    from app.services.invoice_payment_service import PaymentInitError
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        invoice, issuer = build_invoice_service(db).get_public_invoice(invoice_id)
+    except ValueError as exc:
+        raise HTTPException(404, "Invoice not found.") from exc
+    if not available(issuer):
+        existing = db.get(BitnobLiveCheckout, invoice.id) if invoice.bitnob_checkout_reference else None
+        if existing and existing.reference == invoice.bitnob_checkout_reference:
+            return {"state": "paused", "reference": existing.reference, "amount_kobo": existing.amount_kobo}
+        raise HTTPException(404, "USDT checkout is unavailable.")
+    try:
+        return public_status(prepare_checkout(db, invoice, issuer))
+    except PaymentInitError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except BitnobLiveError as exc:
+        raise HTTPException(503, "USDT instructions need review. Do not send funds.") from exc
 
 
 @router.post("/{invoice_id}/pay")

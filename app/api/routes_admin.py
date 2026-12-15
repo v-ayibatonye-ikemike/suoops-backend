@@ -6515,3 +6515,166 @@ def decide_payment_review(
         note=payload.note.strip(),
     )
     return invoice
+
+
+class BitnobConversionReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_kobo: int = Field(strict=True, gt=0)
+    otp: str = Field(min_length=4, max_length=12, repr=False)
+
+
+@router.post("/invoices/{invoice_id}/bitnob-conversion")
+def review_bitnob_conversion(
+    invoice_id: str,
+    payload: BitnobConversionReview,
+    db: Session = Depends(get_db),
+    admin_user=Depends(get_current_admin),
+):
+    from app.models.models import BitnobLiveCheckout, Invoice
+    from app.services.bitnob_checkout import convert_reviewed_deposit
+    from app.services.bitnob_live import BitnobLiveError
+    from app.services.invoice_payment_service import PaymentInitError
+
+    _require_super_admin(admin_user)
+    if not settings.BITNOB_LIVE_CHECKOUT_ENABLED:
+        raise HTTPException(404, "Bitnob conversion is unavailable.")
+    checkout = db.query(BitnobLiveCheckout).join(Invoice).filter(Invoice.invoice_id == invoice_id).one_or_none()
+    if checkout is None or checkout.amount_kobo != payload.expected_kobo:
+        raise HTTPException(409, "Bitnob checkout or amount did not match.")
+    _require_money_stepup(admin_user, payload.expected_kobo / 100, payload.otp)
+    try:
+        state = convert_reviewed_deposit(db, checkout.invoice_id, admin_user.id)
+    except PaymentInitError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except BitnobLiveError as exc:
+        logger.warning("Bitnob conversion for %s requires reconciliation: %s", invoice_id, exc)
+        raise HTTPException(503, "Bitnob conversion needs reconciliation. Do not retry with a new reference.") from exc
+    log_audit_event("admin.bitnob_conversion.reviewed", user_id=admin_user.id, invoice_id=invoice_id, state=state)
+    return {"state": state}
+
+
+class BitnobBankReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["release", "refund"]
+    expected_kobo: int = Field(strict=True, gt=0)
+    ownership_evidence: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_:/.-]{9,99}$")
+    ownership_confirmed: Literal[True]
+    bank_code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
+    account_number: str | None = Field(default=None, pattern=r"^[0-9]{10}$", repr=False)
+    otp: str = Field(min_length=4, max_length=12, repr=False)
+
+
+@router.post("/invoices/{invoice_id}/bitnob-bank-transfer")
+def review_bitnob_bank_transfer(
+    invoice_id: str, payload: BitnobBankReview, db: Session = Depends(get_db),
+    admin_user=Depends(get_current_admin),
+):
+    from app.services.bitnob_disbursement import submit_approved_bank_transfer
+    from app.services.bitnob_live import BitnobLiveError
+    from app.services.invoice_payment_service import PaymentInitError
+
+    _require_super_admin(admin_user)
+    if settings.ENV != "prod" or not settings.BITNOB_LIVE_CHECKOUT_ENABLED:
+        raise HTTPException(404, "Bitnob bank settlement is unavailable.")
+    invoice = db.query(models.Invoice).filter_by(invoice_id=invoice_id).one_or_none()
+    if invoice is None or not invoice.bitnob_checkout_reference:
+        raise HTTPException(404, "Bitnob invoice not found.")
+    _require_money_stepup(admin_user, payload.expected_kobo / 100, payload.otp)
+    try:
+        state = submit_approved_bank_transfer(
+            db, invoice.id, action=payload.action, bank_code=payload.bank_code,
+            account_number=payload.account_number, ownership_evidence=payload.ownership_evidence,
+            gross_kobo=payload.expected_kobo, reviewer_id=admin_user.id,
+        )
+    except PaymentInitError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except BitnobLiveError as exc:
+        logger.warning("Bitnob bank transfer for %s needs reconciliation: %s", invoice_id, exc)
+        raise HTTPException(503, "Bitnob bank transfer needs review. Do not retry with a new reference.") from exc
+    log_audit_event("admin.bitnob_bank_transfer.reviewed", user_id=admin_user.id, invoice_id=invoice_id,
+                    action=payload.action, state=state)
+    return {"state": state}
+
+
+@router.post("/invoices/{invoice_id}/bitnob-bank-transfer/reconcile")
+def reconcile_bitnob_bank_transfer(
+    invoice_id: str, db: Session = Depends(get_db), admin_user=Depends(get_current_admin),
+):
+    from app.services.bitnob_disbursement import reconcile_bank_transfer
+    from app.services.bitnob_live import BitnobLiveError
+    from app.services.invoice_payment_service import PaymentInitError
+
+    _require_super_admin(admin_user)
+    invoice = db.query(models.Invoice).filter_by(invoice_id=invoice_id).one_or_none()
+    if invoice is None or not invoice.bitnob_checkout_reference:
+        raise HTTPException(404, "Bitnob invoice not found.")
+    try:
+        return {"state": reconcile_bank_transfer(db, invoice.id)}
+    except PaymentInitError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except BitnobLiveError as exc:
+        logger.warning("Bitnob bank reconciliation for %s failed: %s", invoice_id, exc)
+        raise HTTPException(503, "Bitnob bank transfer status could not be verified.") from exc
+
+
+class BitnobSurplusReview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_units: int = Field(strict=True, gt=0, le=999_999_999_999_999_999)
+    address: str = Field(pattern=r"^0x[0-9a-fA-F]{40}$", repr=False)
+    ownership_evidence: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_:/.-]{9,99}$")
+    ownership_confirmed: Literal[True]
+    otp: str = Field(min_length=4, max_length=12, repr=False)
+
+
+@router.post("/invoices/{invoice_id}/bitnob-surplus-refund")
+def review_bitnob_surplus(
+    invoice_id: str, payload: BitnobSurplusReview, db: Session = Depends(get_db),
+    admin_user=Depends(get_current_admin),
+):
+    from app.services.bitnob_live import BitnobLiveError
+    from app.services.bitnob_surplus import submit_surplus_refund
+    from app.services.invoice_payment_service import PaymentInitError
+    from app.services.otp_service import OTPService
+
+    _require_super_admin(admin_user)
+    if settings.ENV != "prod" or not settings.BITNOB_SURPLUS_WITHDRAWALS_ENABLED:
+        raise HTTPException(404, "Bitnob surplus refunds are unavailable.")
+    invoice = db.query(models.Invoice).filter_by(invoice_id=invoice_id).one_or_none()
+    if invoice is None or not invoice.bitnob_checkout_reference:
+        raise HTTPException(404, "Bitnob invoice not found.")
+    email = getattr(admin_user, "email", None)
+    if not email or not OTPService().verify_otp(email, payload.otp, purpose=_ADMIN_MONEY_OTP_PURPOSE):
+        raise HTTPException(428, "A fresh money-action OTP is required for a USDT withdrawal.")
+    try:
+        state = submit_surplus_refund(
+            db, invoice.id, address=payload.address, expected_units=payload.expected_units,
+            evidence=payload.ownership_evidence, reviewer_id=admin_user.id,
+        )
+    except PaymentInitError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except BitnobLiveError as exc:
+        logger.warning("Bitnob surplus refund for %s needs review: %s", invoice_id, exc)
+        raise HTTPException(503, "Reconcile the original surplus refund. Do not send it again.") from exc
+    log_audit_event("admin.bitnob_surplus.reviewed", user_id=admin_user.id, invoice_id=invoice_id, state=state)
+    return {"state": state}
+
+
+@router.post("/invoices/{invoice_id}/bitnob-surplus-refund/reconcile")
+def reconcile_bitnob_surplus(
+    invoice_id: str, db: Session = Depends(get_db), admin_user=Depends(get_current_admin),
+):
+    from app.services.bitnob_live import BitnobLiveError
+    from app.services.bitnob_surplus import reconcile_surplus_refund
+    from app.services.invoice_payment_service import PaymentInitError
+
+    _require_super_admin(admin_user)
+    invoice = db.query(models.Invoice).filter_by(invoice_id=invoice_id).one_or_none()
+    if invoice is None or not invoice.bitnob_checkout_reference:
+        raise HTTPException(404, "Bitnob invoice not found.")
+    try:
+        return {"state": reconcile_surplus_refund(db, invoice.id)}
+    except PaymentInitError as exc:
+        raise HTTPException(exc.status_code, exc.message) from exc
+    except BitnobLiveError as exc:
+        logger.warning("Bitnob surplus reconciliation for %s failed: %s", invoice_id, exc)
+        raise HTTPException(503, "Bitnob surplus withdrawal could not be verified.") from exc

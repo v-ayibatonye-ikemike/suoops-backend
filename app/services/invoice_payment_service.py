@@ -47,7 +47,7 @@ class PaymentInitError(Exception):
 
 def _prepare_invoice_collection(
     db: Session, invoice, issuer, *, collector_name: str, split: bool = False,
-    quote_token: str | None = None,
+    quote_token: str | None = None, defer_commit: bool = False,
 ):
     from app.models import models
     from app.services.escrow_service import (
@@ -58,6 +58,9 @@ def _prepare_invoice_collection(
     )
 
     locked = db.query(models.Invoice).filter_by(id=invoice.id).populate_existing().with_for_update().one()
+    if locked.bitnob_checkout_reference:
+        db.rollback()
+        raise PaymentInitError("This invoice is reserved for USDT checkout.", 409)
     issuer = lock_collection_seller(db, issuer.id)
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
 
@@ -147,9 +150,52 @@ def _prepare_invoice_collection(
         issuer.flagged_for_review = True
         escrow.held_for_review = True
         escrow.review_reason = escrow.review_reason or reason
-    if quote is None:
+    if quote is None and not defer_commit:
         db.commit()
     return escrow, quote, None
+
+
+def reserve_bitnob_checkout(db: Session, invoice, issuer) -> str:
+    from app.models import models
+    from app.services.merchant_payment_policy import merchant_verified
+
+    if settings.ENV != "prod" or not settings.BITNOB_LIVE_CHECKOUT_ENABLED or not settings.ESCROW_ENABLED:
+        raise PaymentInitError("USDT checkout is not available.", 404)
+
+    locked = db.query(models.Invoice).filter_by(id=invoice.id).populate_existing().with_for_update().one()
+    if (
+        locked.issuer_id != issuer.id or locked.status != "pending"
+        or (locked.currency or "NGN").upper() != "NGN"
+        or not merchant_verified(issuer) or not merchant_uses_platform_balance(issuer)
+    ):
+        db.rollback()
+        raise PaymentInitError("This invoice is not eligible for USDT checkout.", 409)
+    if locked.bitnob_checkout_reference:
+        reference = locked.bitnob_checkout_reference
+        db.rollback()
+        return reference
+    # A previous initialization can still succeed remotely, even if its API response failed.
+    prior = db.query(PaymentTransaction.id).filter(
+        PaymentTransaction.user_id == issuer.id,
+        PaymentTransaction.payment_metadata["payment_type"].as_string() == "invoice_payment",
+        PaymentTransaction.payment_metadata["invoice_id"].as_string() == locked.invoice_id,
+    ).first()
+    if prior:
+        db.rollback()
+        raise PaymentInitError("Another payment has already started for this invoice.", 409)
+    escrow, _, _ = _prepare_invoice_collection(
+        db, locked, issuer, collector_name=merchant_collection_provider(issuer), defer_commit=True,
+    )
+    if (
+        not merchant_verified(issuer) or not merchant_uses_platform_balance(issuer)
+        or escrow is None or escrow.held_for_review or escrow.charge_reference or escrow.transfer_reference
+    ):
+        db.rollback()
+        raise PaymentInitError("This invoice needs payment review before USDT checkout.", 409)
+    reference = f"SUOOPS-USDT-{uuid.uuid4().hex}"
+    locked.bitnob_checkout_reference = reference
+    db.commit()
+    return reference
 
 
 async def start_invoice_payment(
@@ -225,7 +271,7 @@ async def start_invoice_payment(
     escrow, usd_quote, resumed = await run_in_threadpool(
         _prepare_invoice_collection, db, invoice, issuer,
         collector_name=collector_name, split=not (platform_balance or hold),
-        quote_token=quote_token,
+        quote_token=quote_token, defer_commit=True,
     )
     if resumed:
         db.rollback()

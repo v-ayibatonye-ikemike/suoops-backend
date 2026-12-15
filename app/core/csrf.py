@@ -41,6 +41,7 @@ EXEMPT_PATHS = {
     "/webhooks/paystack",  # External webhook — verified via HMAC signature
     "/webhooks/flutterwave",  # External webhook — verified via verif-hash header
     "/webhooks/ninja",  # External webhook with HMAC-SHA256 and authoritative result lookup
+    "/webhooks/bitnob",  # External webhook with raw-body HMAC-SHA512
     "/webhooks/shipbubble",  # External webhook — verified via x-ship-signature (HMAC-SHA512)
     "/public/invoices/",  # Public read-only endpoints
     "/public/store/",  # Public storefront ordering (unauthenticated customers, no session)
