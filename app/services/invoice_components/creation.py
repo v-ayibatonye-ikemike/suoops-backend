@@ -115,16 +115,8 @@ class InvoiceCreationMixin:
         settle_paid: bool = False,
     ) -> models.Invoice:
         invoice_type = data.get("invoice_type", "revenue")
-        if data.get("currency") == "USDT":
-            from app.models.schemas.invoice import InvoiceCreate
-            from app.services.bitnob_checkout import available
-
-            InvoiceCreate.model_validate(data)
-            seller = self.db.get(models.User, issuer_id)
-            if settle_paid or not seller or not available(seller):
-                raise ValueError("USDT requires an eligible merchant and online settlement.")
-            # The protection fee comes from verified NGN credit, never the prepaid wallet.
-            consume_balance = False
+        if invoice_type == "revenue" and not settle_paid and data.get("currency", "NGN") != "NGN":
+            raise ValueError("Enter invoice prices in naira. Customers choose how to pay at checkout.")
         if settle_paid and (invoice_type != "revenue" or data.get("channel") != "quick_sale"):
             raise ValueError("Immediate settlement is only supported for quick sales")
         source_message_key: str | None = None

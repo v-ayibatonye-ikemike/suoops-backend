@@ -778,7 +778,9 @@ def _payout_destination(
 
 
 def _is_bitnob_hold(escrow: models.StorefrontOrderEscrow) -> bool:
-    return (escrow.charge_reference or "").startswith("SUOOPS-USDT-")
+    from app.utils.invoice_assets import reserved_asset
+
+    return reserved_asset(escrow.charge_reference) is not None
 
 
 def release_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason: str = "auto") -> bool:

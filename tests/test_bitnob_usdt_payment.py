@@ -42,12 +42,38 @@ def prepared(db_session, monkeypatch):
     }
     assert not db_session.query(StorefrontOrderEscrow).count()
 
-    def deposit(units):
+    def deposit(units, expected="deposit_received"):
         event = live.EthereumUsdtDeposit(uuid4(), uuid4(), row.address, "0x" + "b" * 64, units)
         monkeypatch.setattr(checkout, "parse_confirmed_deposit", lambda *_: event)
-        assert checkout.record_confirmed_deposit(db_session, b"", "") == "deposit_received"
+        assert checkout.record_confirmed_deposit(db_session, b"", "") == expected
 
     return invoice, row, deposit
+
+
+def test_cancel_unfunded_address_preserves_late_deposit(db_session, prepared):
+    from app.services.invoice_service import build_invoice_service
+
+    invoice, row, deposit = prepared
+    service = build_invoice_service(db_session)
+    ref, address = row.reference, row.address
+    service.update_status(invoice.issuer_id, invoice.invoice_id, "cancelled")
+    assert invoice.status == "cancelled" and row.reference == ref and row.address == address
+    assert "address" not in checkout.public_status(row)
+    with pytest.raises(ValueError):
+        service.update_status(invoice.issuer_id, invoice.invoice_id, "pending")
+    deposit(100_500_000, "deposit_review")
+    assert invoice.status == "cancelled" and row.state == "deposit_review"
+    assert not row.conversion
+
+
+def test_cannot_cancel_after_partial_deposit(db_session, prepared):
+    from app.services.invoice_service import build_invoice_service
+
+    invoice, row, deposit = prepared
+    deposit(1)
+    with pytest.raises(ValueError):
+        build_invoice_service(db_session).update_status(invoice.issuer_id, invoice.invoice_id, "cancelled")
+    assert invoice.status == "pending" and row.state == "deposit_received"
 
 
 @pytest.mark.parametrize("assess", [True, False])

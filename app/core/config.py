@@ -407,6 +407,8 @@ class BaseAppSettings(BaseSettings):
     NGN_USD_RATE: str | None = None  # Naira/USD conversion rate (e.g. "1600")
     USD_NGN_CHECKOUT_ENABLED: bool = False
     BITNOB_LIVE_CHECKOUT_ENABLED: bool = False
+    BITNOB_BTC_CHECKOUT_ENABLED: bool = False
+    BITNOB_USDC_CHECKOUT_ENABLED: bool = False
     BITNOB_SURPLUS_WITHDRAWALS_ENABLED: bool = False
     BITNOB_LIVE_CLIENT_ID: str = ""
     BITNOB_LIVE_CLIENT_SECRET: SecretStr = SecretStr("")

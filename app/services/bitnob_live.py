@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx
 
 from app.core.config import BaseAppSettings
+from app.utils.invoice_assets import ASSETS, InvoiceAsset
 
 
 class BitnobLiveError(RuntimeError):
@@ -27,6 +28,7 @@ class UsdtQuote:
     expires_at: datetime
     price: str = ""
     exact_input: bool = False
+    asset: str = "USDT"
 
     def covers_deposit(self, deposit_units: int, now: datetime) -> bool:
         return now < self.expires_at and deposit_units >= self.required_units
@@ -39,6 +41,59 @@ class EthereumUsdtDeposit:
     address: str
     tx_hash: str
     units: int
+    asset: str = "USDT"
+    chain: str = "ethereum"
+
+
+def _asset_spec(asset: str) -> InvoiceAsset:
+    if not isinstance(asset, str) or asset not in ASSETS:
+        raise BitnobLiveError("Unsupported Bitnob asset.")
+    return ASSETS[asset]
+
+
+def _bitcoin_mainnet(address: str) -> bool:
+    if re.fullmatch(r"[13][1-9A-HJ-NP-Za-km-z]{25,34}", address):
+        alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        number = 0
+        for char in address:
+            number = number * 58 + alphabet.index(char)
+        raw = b"\0" * (len(address) - len(address.lstrip("1"))) + number.to_bytes((number.bit_length() + 7) // 8)
+        return (len(raw) == 25 and raw[0] in (0, 5)
+                and hashlib.sha256(hashlib.sha256(raw[:-4]).digest()).digest()[:4] == raw[-4:])
+
+    # BIP 173/350: mainnet SegWit v0 (Bech32) and Taproot (Bech32m).
+    if not address.isascii() or not (address.islower() or address.isupper()) or len(address) not in (42, 62):
+        return False
+    address = address.lower()
+    if not (address.startswith("bc1q") or (address.startswith("bc1p") and len(address) == 62)):
+        return False
+    values = ["qpzry9x8gf2tvdw0s3jn54khce6mua7l".find(c) for c in address[3:]]
+    if -1 in values or (len(address) == 62 and values[-7] & 15):
+        return False
+    checksum = 1
+    for value in [3, 3, 0, 2, 3, *values]:  # expanded "bc" followed by data and checksum
+        top = checksum >> 25
+        checksum = ((checksum & 0x1FFFFFF) << 5) ^ value
+        for i, generator in enumerate((0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)):
+            if top & (1 << i):
+                checksum ^= generator
+    return checksum == (1 if values[0] == 0 else 0x2BC830A3)
+
+
+def _address(value: object, chain: str) -> str | None:
+    if isinstance(value, str):
+        if chain == "ethereum" and re.fullmatch(r"0x[0-9a-fA-F]{40}", value) and int(value, 16):
+            return value.lower()
+        if chain == "bitcoin" and _bitcoin_mainnet(value):
+            return value.lower() if value.lower().startswith("bc1") else value
+    return None
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate webhook field")
+    return result
 
 
 def parse_confirmed_deposit(
@@ -52,7 +107,7 @@ def parse_confirmed_deposit(
     if not hmac.compare_digest(expected, signature.lower()):
         raise BitnobLiveError("Bitnob webhook signature mismatch.")
     try:
-        event = json.loads(raw_body)
+        event = json.loads(raw_body, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         raise BitnobLiveError("Invalid Bitnob webhook payload.") from None
     if isinstance(event, dict) and ("test" in event or event.get("event") == "webhook.test"):
@@ -70,11 +125,14 @@ def parse_confirmed_deposit(
     data = event.get("data") if isinstance(event, dict) else None
     if not isinstance(data, dict) or event.get("event") != "deposit.success":
         raise BitnobLiveError("Expected a confirmed Bitnob deposit.")
-    address, tx_hash, units = (data.get(key) for key in ("address", "hash", "amount"))
+    asset = data.get("currency")
+    spec = ASSETS.get(asset) if isinstance(asset, str) else None
+    address = _address(data.get("address"), spec.chain) if spec else None
+    tx_hash, units = data.get("hash"), data.get("amount")
+    hash_pattern = r"[0-9a-fA-F]{64}" if asset == "BTC" else r"0x[0-9a-fA-F]{64}"
     if (
-        data.get("chain") != "ethereum" or data.get("currency") != "USDT" or data.get("fee") != "0"
-        or not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address)
-        or not isinstance(tx_hash, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", tx_hash)
+        not spec or data.get("chain") != spec.chain or data.get("fee") != "0" or not address
+        or not isinstance(tx_hash, str) or not re.fullmatch(hash_pattern, tx_hash) or not int(tx_hash, 16)
         or not isinstance(units, str) or not re.fullmatch(r"[1-9][0-9]{0,17}", units)
     ):
         raise BitnobLiveError("Unexpected Bitnob deposit details; reconcile before crediting.")
@@ -82,7 +140,8 @@ def parse_confirmed_deposit(
     if not isinstance(event_id, str) or not isinstance(transaction_id, str):
         raise BitnobLiveError("Bitnob deposit identifiers are missing.")
     try:
-        return EthereumUsdtDeposit(UUID(event_id), UUID(transaction_id), address.lower(), tx_hash.lower(), int(units))
+        return EthereumUsdtDeposit(UUID(event_id), UUID(transaction_id), address, tx_hash.lower(),
+                                   int(units), asset=asset, chain=spec.chain)
     except ValueError:
         raise BitnobLiveError("Invalid Bitnob deposit identifiers.") from None
 
@@ -190,10 +249,21 @@ def _parse_quote(data: dict[str, object], amount_kobo: int, terms: dict[str, obj
         if not 50_000 <= kobo <= 1_000_000_000:
             raise BitnobLiveError("NGN proceeds outside the supported trade range.")
         return UsdtQuote(quote_id, kobo, int(quantity * 1_000_000), expiry, price, exact_input=True)
-    units = int((Decimal(price) * amount_kobo * 10_000).to_integral_value(rounding=ROUND_CEILING))
-    if units < 1_000_000:
-        raise BitnobLiveError("Quote is below the supported one USDT minimum.")
-    return UsdtQuote(quote_id, amount_kobo, units, expiry, price)
+    asset = str(terms["quote_currency"])
+    precision = _asset_spec(asset).network_precision
+    cost = (Decimal(price) * amount_kobo).scaleb(precision - 2)
+    units = int(cost.to_integral_value(rounding=ROUND_CEILING))
+    if not (1 if asset == "BTC" else 1_000_000) <= units <= 2**53 - 1:
+        raise BitnobLiveError("Quote is outside the supported transfer range.")
+    exchange = quote.get("exchange")
+    if (asset != "USDT" or exchange is not None) and (
+        not isinstance(exchange, dict) or exchange.get("send_currency") != asset
+        or exchange.get("receive_currency") != "NGN"
+        or not _matches_number(exchange.get("send_quantity"), Decimal(units).scaleb(-precision))
+        or not _matches_number(exchange.get("receive_quantity"), Decimal(amount_kobo) / 100)
+    ):
+        raise BitnobLiveError("Bitnob did not confirm the expected exchange amounts.")
+    return UsdtQuote(quote_id, amount_kobo, units, expiry, price, asset=asset)
 
 
 def _sell_terms(units: int) -> dict[str, object]:
@@ -218,11 +288,13 @@ def fetch_exact_input_quote(
 def execute_conversion(
     config: BaseAppSettings, reference: str, quote: UsdtQuote, *, transport: httpx.BaseTransport | None = None,
 ) -> str:
-    if not re.fullmatch(r"trade-SUOOPS-USDT-[0-9a-f]{32}", reference) or not quote.price:
+    _asset_spec(quote.asset)
+    if (not re.fullmatch(rf"trade-SUOOPS-{quote.asset}-[0-9a-f]{{32}}", reference)
+            or not quote.price or (quote.exact_input and quote.asset != "USDT")):
         raise BitnobLiveError("A persisted conversion reference and priced quote are required.")
     credentials = _client_credentials(config)
     terms: dict[str, object] = {
-        "base_currency": "NGN", "quote_currency": "USDT", "side": "BUY",
+        "base_currency": "NGN", "quote_currency": quote.asset, "side": "BUY",
         "quantity": str(quote.amount_kobo // 100), "quote_id": quote.id,
         "reference": reference, "price": quote.price,
     }
@@ -265,9 +337,11 @@ def verify_conversion_credit(
         receipt = _request(http, credentials, "GET", f"/api/exchange-rates/conversions/{order_id}")
     if (
         receipt.get("id") != order_id or receipt.get("company_id") != config.BITNOB_LIVE_COMPANY_ID
-        or receipt.get("status") != "completed" or receipt.get("from_currency") != "USDT"
+        or receipt.get("status") != "completed" or receipt.get("from_currency") != quote.asset
         or receipt.get("to_currency") != "NGN"
-        or not _matches_number(receipt.get("from_amount"), Decimal(quote.required_units) / 1_000_000)
+        or not _matches_number(receipt.get("from_amount"), Decimal(quote.required_units).scaleb(
+            -_asset_spec(quote.asset).network_precision
+        ))
         or not _matches_number(receipt.get("to_amount"), Decimal(quote.amount_kobo) / 100)
     ):
         raise BitnobLiveError("Bitnob did not confirm the expected NGN credit.")
@@ -276,11 +350,18 @@ def verify_conversion_credit(
 def fetch_usdt_quote(
     config: BaseAppSettings, amount_kobo: int, *, transport: httpx.BaseTransport | None = None,
 ) -> UsdtQuote:
+    return fetch_crypto_quote(config, amount_kobo, "USDT", transport=transport)
+
+
+def fetch_crypto_quote(
+    config: BaseAppSettings, amount_kobo: int, asset: str, *, transport: httpx.BaseTransport | None = None,
+) -> UsdtQuote:
+    _asset_spec(asset)
     if not 50_000 <= amount_kobo <= 1_000_000_000 or amount_kobo % 100:
         raise BitnobLiveError("Bitnob quote requires whole naira within the supported trade range.")
     credentials = _client_credentials(config)
     terms: dict[str, object] = {
-        "base_currency": "NGN", "quote_currency": "USDT", "side": "BUY", "quantity": str(amount_kobo // 100),
+        "base_currency": "NGN", "quote_currency": asset, "side": "BUY", "quantity": str(amount_kobo // 100),
     }
     with httpx.Client(timeout=15, follow_redirects=False, trust_env=False, transport=transport) as http:
         _require_live(http, credentials)
@@ -290,19 +371,24 @@ def fetch_usdt_quote(
 def create_ethereum_address(
     config: BaseAppSettings, reference: str, *, transport: httpx.BaseTransport | None = None,
 ) -> str:
+    return create_crypto_address(config, reference, "USDT", transport=transport)
+
+
+def create_crypto_address(
+    config: BaseAppSettings, reference: str, asset: str, *, transport: httpx.BaseTransport | None = None,
+) -> str:
+    chain = _asset_spec(asset).chain
     credentials = _client_credentials(config)
     company = config.BITNOB_LIVE_COMPANY_ID.strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", company) or not re.fullmatch(r"SUOOPS-USDT-[0-9a-f]{32}", reference):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", company) or not re.fullmatch(rf"SUOOPS-{asset}-[0-9a-f]{{32}}", reference):
         raise BitnobLiveError("A company ID and persisted checkout reference are required.")
     with httpx.Client(timeout=15, follow_redirects=False, trust_env=False, transport=transport) as http:
         _require_live(http, credentials)
-        data = _request(http, credentials, "POST", "/api/addresses", {"chain": "ethereum", "reference": reference})
-    address = data.get("address")
+        data = _request(http, credentials, "POST", "/api/addresses", {"chain": chain, "reference": reference})
+    address = _address(data.get("address"), chain)
     if (
         data.get("company_id") != company or data.get("customer_id") or data.get("status") != "active"
-        or data.get("chain") != "ethereum" or data.get("reference") != reference
-        or not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address)
-        or not int(address, 16)
+        or data.get("chain") != chain or data.get("reference") != reference or not address
     ):
         raise BitnobLiveError("Bitnob did not confirm a matching company deposit address. Do not retry blindly.")
-    return address.lower()
+    return address

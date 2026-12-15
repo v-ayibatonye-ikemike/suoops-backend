@@ -69,7 +69,8 @@ def test_cbn_uses_latest_weighted_average_and_keeps_friday_for_monday(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_checkout_reserves_exact_ngn_charge_and_reuses_link(db_session, usd_invoice, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_checkout_reserves_exact_ngn_charge_and_reuses_link(db_session, usd_invoice, monkeypatch, cancel):
     merchant, invoice = usd_invoice
     for name, value in {
         "USD_NGN_CHECKOUT_ENABLED": True, "ESCROW_ENABLED": True, "PAYSTACK_SECRET": "fixture",
@@ -102,6 +103,16 @@ async def test_checkout_reserves_exact_ngn_charge_and_reuses_link(db_session, us
     assert invoice.amount == Decimal("100.01")
 
     reference = first["reference"]
+    if cancel:
+        from app.services.invoice_service import build_invoice_service
+
+        service = build_invoice_service(db_session)
+        service.update_status(merchant.id, invoice.invoice_id, "cancelled")
+        assert invoice.status == "cancelled" and escrow.charge_reference == reference
+        with pytest.raises(PaymentInitError):
+            await start_invoice_payment(db_session, invoice, merchant)
+        with pytest.raises(ValueError):
+            service.update_status(merchant.id, invoice.invoice_id, "pending")
     event = {"event": "charge.success", "data": {"reference": reference}}
     with patch("app.services.collections.get_collection_provider_named") as provider:
         verified = provider.return_value.verify_charge.return_value
@@ -111,10 +122,16 @@ async def test_checkout_reserves_exact_ngn_charge_and_reuses_link(db_session, us
         verified.provider_tx_id = "1234"
         verified.raw = {"data": {"reference": reference, "channel": "bank_transfer"}}
         assert _handle_paystack_invoice_payment(event, db_session, None)["status"] == "error"
-        assert invoice.status == "pending"
+        assert invoice.status == ("cancelled" if cancel else "pending")
         verified.amount_kobo = quote["ngn_kobo"]
         with patch("app.services.invoice_components.status.InvoiceStatusMixin._complete_paid_invoice"):
             result = _handle_paystack_invoice_payment(event, db_session, None)
+        if cancel:
+            assert result["status"] == "review"
+            assert invoice.status == "cancelled" and not invoice.paid_at
+            assert escrow.held_for_review and escrow.status == "canceled"
+            assert transaction.payment_metadata["late_payment_review"]
+            return
         assert result["status"] in {"success", "ok"}
     assert invoice.status == "paid"
     assert escrow.status == "held"

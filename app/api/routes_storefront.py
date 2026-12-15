@@ -25,6 +25,7 @@ from app.api.dependencies import get_data_owner_id
 from app.api.rate_limit import limiter
 from app.api.routes_auth import get_current_user_id
 from app.core.config import settings
+from app.utils.invoice_assets import checkout_assets
 from app.db.session import get_db
 from app.models import models
 from app.models.inventory_models import Product, ProductCategory
@@ -202,6 +203,7 @@ class StoreOrderItem(BaseModel):
 
 class StoreOrderIn(BaseModel):
     usdt_checkout: bool = False
+    crypto_asset: str | None = None
     customer_name: str = Field(min_length=1, max_length=100)
     customer_phone: str = Field(min_length=6, max_length=20)
     items: list[StoreOrderItem] = Field(min_length=1, max_length=20)
@@ -1064,6 +1066,7 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         "storefront_cover_url": _presign(owner.storefront_cover_url, expires_in=_PUBLIC_ASSET_TTL),
         "online_payments_enabled": owner.online_payments_active,
         "usdt_checkout_available": bitnob_available(owner),
+        "crypto_assets": checkout_assets() if bitnob_available(owner) else [],
         "international_cards_available": bool(
             owner.online_payments_active and not split_settlement_frozen(owner)
             and provider_ready and merchant_cards_available(owner)
@@ -1448,8 +1451,11 @@ async def create_store_order(
 
     if not owner.online_payments_active:
         raise HTTPException(status_code=409, detail="This store isn't accepting online orders yet.")
-    if payload.usdt_checkout and not bitnob_available(owner):
-        raise HTTPException(status_code=409, detail="USDT checkout is unavailable for this store.")
+    if payload.usdt_checkout and payload.crypto_asset is not None:
+        raise HTTPException(409, "Choose only one coin.")
+    coin = "USDT" if payload.usdt_checkout else payload.crypto_asset
+    if coin is not None and (not bitnob_available(owner) or coin not in checkout_assets()):
+        raise HTTPException(409, "This coin is unavailable for this store.")
 
     ids = [i.product_id for i in payload.items]
     from sqlalchemy.orm import joinedload as _joinedload
@@ -1722,10 +1728,10 @@ async def create_store_order(
             ) from exc
 
     try:
-        if payload.usdt_checkout:
+        if coin:
             if not held:
                 raise PaymentInitError("Buyer protection is not ready for this order.", 409)
-            reserve_bitnob_checkout(db, invoice, owner)
+            reserve_bitnob_checkout(db, invoice, owner, asset=coin)
             pay = {"authorization_url": f"{settings.FRONTEND_URL}/pay/{invoice.invoice_id}"}
         else:
             pay = await start_invoice_payment(db, invoice, owner, hold=held, charge_amount_kobo=charge_kobo)

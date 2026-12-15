@@ -196,21 +196,25 @@ def check_usdt_collection(db: Session, invoice, kobo: int):
     return seller
 
 
-def reserve_bitnob_checkout(db: Session, invoice, issuer) -> str:
+def reserve_bitnob_checkout(db: Session, invoice, issuer, *, asset: str = "USDT") -> str:
     from app.models import models
     from app.services.merchant_payment_policy import merchant_verified
+    from app.utils.invoice_assets import checkout_assets, reserved_asset
 
     if settings.ENV != "prod" or not settings.BITNOB_LIVE_CHECKOUT_ENABLED or not settings.ESCROW_ENABLED:
-        raise PaymentInitError("USDT checkout is not available.", 404)
+        raise PaymentInitError("Crypto checkout is not available.", 404)
+    if asset not in checkout_assets():
+        raise PaymentInitError("This coin is not available.", 404)
 
     locked = db.query(models.Invoice).filter_by(id=invoice.id).populate_existing().with_for_update().one()
     if (
         locked.issuer_id != issuer.id or locked.status != "pending"
         or locked.currency not in ("NGN", "USDT")
+        or (locked.currency == "USDT" and asset != "USDT")
         or not merchant_verified(issuer) or not merchant_uses_platform_balance(issuer)
     ):
         db.rollback()
-        raise PaymentInitError("This invoice is not eligible for USDT checkout.", 409)
+        raise PaymentInitError("This invoice is not eligible for this coin.", 409)
     if locked.currency == "USDT":
         try:
             check_usdt_collection(db, locked, 0)
@@ -220,6 +224,8 @@ def reserve_bitnob_checkout(db: Session, invoice, issuer) -> str:
     if locked.bitnob_checkout_reference:
         reference = locked.bitnob_checkout_reference
         db.rollback()
+        if reserved_asset(reference) != asset:
+            raise PaymentInitError("This invoice is reserved for a different coin.", 409)
         return reference
     # A previous initialization can still succeed remotely, even if its API response failed.
     prior = db.query(PaymentTransaction.id).filter(
@@ -239,8 +245,8 @@ def reserve_bitnob_checkout(db: Session, invoice, issuer) -> str:
             or escrow is None or escrow.held_for_review or escrow.charge_reference or escrow.transfer_reference
         ):
             db.rollback()
-            raise PaymentInitError("This invoice needs payment review before USDT checkout.", 409)
-    reference = f"SUOOPS-USDT-{uuid.uuid4().hex}"
+            raise PaymentInitError("This invoice needs payment review before crypto checkout.", 409)
+    reference = f"SUOOPS-{asset}-{uuid.uuid4().hex}"
     locked.bitnob_checkout_reference = reference
     db.commit()
     return reference
@@ -424,6 +430,10 @@ async def start_invoice_payment(
             logger.error("Escrow collection init error (ref=%s): %s", reference, exc)
             raise PaymentInitError("Payment gateway error. Please try again.", 502) from exc
         if usd_quote:
+            db.refresh(invoice, with_for_update=True)
+            if invoice.status != "pending":
+                db.rollback()
+                raise PaymentInitError("This invoice is no longer payable.", 409)
             db.refresh(transaction, with_for_update=True)
             transaction.payment_metadata = {**(transaction.payment_metadata or {}),
                                             "authorization_url": charge.authorization_url}

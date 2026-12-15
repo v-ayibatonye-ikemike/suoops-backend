@@ -24,7 +24,7 @@ class InvoiceLineIn(BaseModel):
 class InvoiceCreate(BaseModel):
     # Common fields for both revenue and expense invoices
     amount: Decimal = Field(..., gt=0, description="Amount must be greater than 0")
-    currency: Literal["NGN", "USD", "USDT"] = "NGN"
+    currency: Literal["NGN", "USD"] = "NGN"
     due_date: dt.datetime | None = None
     lines: list[InvoiceLineIn] | None = None
     discount_amount: Decimal | None = Field(default=None, ge=0)
@@ -58,18 +58,8 @@ class InvoiceCreate(BaseModel):
 
     @model_validator(mode="after")
     def _validate_amounts(self) -> InvoiceCreate:
-        if self.currency == "USDT":
-            if self.invoice_type != "revenue" or self.discount_amount:
-                raise ValueError("USDT requires a revenue invoice with final line prices.")
-            if not 100 <= self.amount <= (2**53 - 1) // 10_000 or self.amount % 1:
-                raise ValueError("Use whole USDT cents, minimum 1.00 USDT.")
-            if not self.lines or any(
-                line.product_id is not None or line.unit_price > self.amount or line.unit_price % 1
-                for line in self.lines
-            ):
-                raise ValueError("Use manual USDT lines priced in whole cents.")
-            if sum(line.quantity * line.unit_price for line in self.lines) != self.amount:
-                raise ValueError("USDT invoice total must equal the line total.")
+        if self.invoice_type == "revenue" and self.currency != "NGN":
+            raise ValueError("Enter invoice prices in naira. Customers choose how to pay at checkout.")
         # A discount can never exceed the amount (that would make the payable
         # total negative). amount>0 and discount>=0 are enforced by Field above.
         if self.discount_amount is not None and self.discount_amount > self.amount:
@@ -184,7 +174,7 @@ class InvoiceOut(BaseModel):
         result = {
             k: getattr(data, k, None)
             for k in cls.model_fields.keys()
-            if k not in {"created_by_name", "status_updated_by_name", "customer_name"}
+            if k not in {"created_by_name", "status_updated_by_name", "customer_name", "checkout_closed"}
         }
 
         # Populate created_by_name
@@ -220,6 +210,7 @@ class InvoiceLineOut(BaseModel):
 
 class InvoiceOutDetailed(InvoiceOut):
     model_config = ConfigDict(from_attributes=True)
+    checkout_closed: bool = False
 
     discount_amount: Decimal | None = None
     customer: CustomerOut | None = None
@@ -263,6 +254,9 @@ class InvoicePublicOut(BaseModel):
     # True when the issuer has an active Paystack subaccount (can be paid online).
     online_payments_enabled: bool = False
     usdt_checkout_available: bool = False
+    crypto_assets: list[str] = Field(default_factory=list)
+    crypto_reserved_asset: str | None = None
+    usd_estimate: str | None = None
     usdt_checkout_reserved: bool = False
     international_cards_available: bool = False
     usd_ngn_checkout_available: bool = False

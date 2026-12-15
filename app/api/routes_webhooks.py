@@ -650,6 +650,15 @@ def _finalize_invoice_payment(
             db.rollback()
             logger.error("USD invoice quote or escrow mismatch ref=%s", reference)
             return {"status": "error", "message": "USD checkout requires reconciliation"}
+        if invoice.status == "cancelled":
+            db.refresh(escrow, with_for_update=True)
+            escrow.held_for_review = True
+            escrow.review_reason = "Verified Paystack payment received after invoice cancellation"
+            transaction.status = PaymentStatus.SUCCESS
+            transaction.payment_metadata = {**transaction.payment_metadata, "late_payment_review": True}
+            db.commit()
+            logger.warning("Late USD payment requires review for invoice %s", invoice_id)
+            return {"status": "review", "invoice_id": invoice_id}
     if invoice.status != "paid":
         try:
             service.update_status(issuer.id, invoice_id, "paid", via_online=True)

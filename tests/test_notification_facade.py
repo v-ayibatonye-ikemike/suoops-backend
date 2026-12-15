@@ -160,7 +160,7 @@ async def test_send_receipt_notification(monkeypatch, sample_invoice, db_session
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("currency,expected", [("NGN", "₦1,000.00"), ("USD", "$1,000.00")])
+@pytest.mark.parametrize("currency,expected", [("NGN", "₦1,000.00"), ("USD", "$1,000.00"), ("USDT", "USDT 10.00")])
 @pytest.mark.parametrize("document_template", [True, False])
 async def test_invoice_templates_use_invoice_currency_without_conversion(
     monkeypatch,
@@ -187,11 +187,16 @@ async def test_invoice_templates_use_invoice_currency_without_conversion(
 
 
 @pytest.mark.asyncio
-async def test_receipt_template_preserves_usd_invoice_amount(monkeypatch, sample_invoice):
+@pytest.mark.parametrize("currency,amount,expected", [
+    ("USD", "1000", "$1,000.00"), ("USDT", "200", "USDT 2.00"), ("USDT", "205", "USDT 2.05"),
+    ("NGN", "200", "₦200.00"),
+])
+async def test_receipt_template_preserves_invoice_amount(monkeypatch, sample_invoice, currency, amount, expected):
     from app.bot.whatsapp_client import WhatsAppClient
     from app.core.config import settings
 
-    sample_invoice.currency = "USD"
+    sample_invoice.currency = currency
+    sample_invoice.amount = Decimal(amount)
     service = NotificationService()
     service.whatsapp_key = "test-key"
     service.whatsapp_phone_number_id = "test-phone"
@@ -200,4 +205,4 @@ async def test_receipt_template_preserves_usd_invoice_amount(monkeypatch, sample
     monkeypatch.setattr(WhatsAppClient, "send_template", send)
     assert await service.send_receipt_whatsapp(sample_invoice, sample_invoice.customer.phone, sample_invoice.pdf_url)
     body = next(component for component in send.call_args.kwargs["components"] if component["type"] == "body")
-    assert body["parameters"][2]["text"] == "$1,000.00"
+    assert body["parameters"][2]["text"] == expected
