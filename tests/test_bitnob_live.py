@@ -42,10 +42,16 @@ def test_signed_dashboard_ping_is_not_a_deposit(client, db_session, monkeypatch)
     assert client.post("/webhooks/bitnob", json=ping).status_code == 400
     for change in ({"test": 1}, {"message": "other"}, {"webhook_id": "bad"}, {"event": "deposit.success"}):
         assert send({**ping, **change}).status_code == 400
-    for _ in range(2):
-        result = send(ping)
-        assert result.status_code == 200
-        assert result.json() == {"status": "test"}
+    envelope = {"event": "webhook.test", "event_id": "evt_test_1", "data": ping}
+    assert send(envelope, b"wrong").status_code == 400
+    assert send({**envelope, "event": "deposit.success"}).status_code == 400
+    assert send({**envelope, "data": {**ping, "test": False}}).status_code == 400
+    assert send({**envelope, "data": None}).status_code == 400
+    for payload in (ping, envelope):
+        for _ in range(2):
+            result = send(payload)
+            assert result.status_code == 200
+            assert result.json() == {"status": "test"}
     assert db_session.query(BitnobLiveDeposit).count() == 0
 
 
