@@ -348,6 +348,42 @@ def verify_conversion_credit(
         raise BitnobLiveError("Bitnob did not confirm the expected NGN credit.")
 
 
+def fetch_deposit_rate(
+    config: BaseAppSettings, asset: str, *, transport: httpx.BaseTransport | None = None,
+) -> Decimal:
+    """Indicative NGN per coin, not a quote that authorizes a trade."""
+    _asset_spec(asset)
+    credentials = _client_credentials(config)
+    with httpx.Client(timeout=15, follow_redirects=False, trust_env=False, transport=transport) as http:
+        _require_live(http, credentials)
+        data = _request(http, credentials, "GET", f"/api/exchange-rates?from={asset}&to=NGN")
+    rate = data.get("sell_rate")
+    stamp = data.get("timestamp")
+    if (
+        data.get("base_currency") != asset or data.get("target_currency") != "NGN"
+        or not isinstance(rate, str) or not re.fullmatch(r"[0-9]{1,14}(?:\.[0-9]{1,12})?", rate)
+        or Decimal(rate) <= 0 or not isinstance(stamp, str)
+    ):
+        raise BitnobLiveError("Missing or mismatched deposit rate.")
+    try:
+        observed = datetime.fromisoformat(stamp)
+    except ValueError as exc:
+        raise BitnobLiveError("Invalid deposit rate timestamp.") from exc
+    if observed.tzinfo is None or not -30 <= (datetime.now(timezone.utc) - observed).total_seconds() <= 300:
+        raise BitnobLiveError("Deposit rate is not current.")
+    return Decimal(rate)
+
+
+def estimate_deposit_units(amount_kobo: int, asset: str, rate: Decimal) -> int:
+    if not 50_000 <= amount_kobo <= 1_000_000_000 or amount_kobo % 100 or rate <= 0:
+        raise BitnobLiveError("Deposit estimate requires a supported whole-naira amount and positive rate.")
+    precision = _asset_spec(asset).network_precision
+    units = int((Decimal(amount_kobo).scaleb(precision - 2) / rate).to_integral_value(rounding=ROUND_CEILING))
+    if not (1 if asset == "BTC" else 1_000_000) <= units <= 2**53 - 1:
+        raise BitnobLiveError("Estimate is outside the supported transfer range.")
+    return units
+
+
 def fetch_usdt_quote(
     config: BaseAppSettings, amount_kobo: int, *, transport: httpx.BaseTransport | None = None,
 ) -> UsdtQuote:

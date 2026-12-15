@@ -11,9 +11,11 @@ from app.services.bitnob_live import (
     BitnobLiveError,
     create_crypto_address,
     create_ethereum_address,
+    estimate_deposit_units,
     execute_conversion,
-    fetch_exact_input_quote,
     fetch_crypto_quote,
+    fetch_deposit_rate,
+    fetch_exact_input_quote,
     fetch_usdt_quote,
     parse_confirmed_deposit,
     verify_conversion_credit,
@@ -26,7 +28,7 @@ from app.services.invoice_payment_service import (
     usdt_invoice_units,
 )
 from app.services.merchant_payment_policy import merchant_uses_platform_balance, merchant_verified
-from app.utils.invoice_assets import ASSETS, reserved_asset
+from app.utils.invoice_assets import ASSETS, checkout_assets, reserved_asset
 
 
 def _coin(reference: str) -> str:
@@ -120,6 +122,13 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User, *, asset: str 
     ):
         raise PaymentInitError("Bitnob checkout is not configured.", 503)
     invoice_id = invoice.id
+    if asset not in checkout_assets() or (invoice.bitnob_checkout_reference
+                                          and reserved_asset(invoice.bitnob_checkout_reference) != asset):
+        raise PaymentInitError("This coin is not available for this checkout.", 409)
+    existing = db.get(BitnobLiveCheckout, invoice_id)
+    rate = None
+    if invoice.currency == "NGN" and (not existing or existing.state == "awaiting_deposit"):
+        rate = fetch_deposit_rate(settings, asset)
     reference = reserve_bitnob_checkout(db, invoice, issuer, asset=asset)
     locked = _lock_invoice(db, invoice_id)
     if locked is None:
@@ -134,19 +143,25 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User, *, asset: str 
                 total = row.conversion["amount_kobo"]
             if row.reference != reference or row.amount_kobo != total:
                 raise PaymentInitError("Bitnob checkout details changed.", 409)
+            if locked.currency == "NGN" and row.state == "awaiting_deposit":
+                if rate is None:
+                    raise PaymentInitError("Refresh the payment estimate.", 409)
+                row.estimated_units = estimate_deposit_units(total, asset, rate)
             db.commit()
             return row
+        if units is None:
+            if rate is None:
+                raise PaymentInitError("Refresh the payment estimate.", 409)
+            units = estimate_deposit_units(total, asset, rate)
         row = BitnobLiveCheckout(invoice_id=invoice_id, reference=reference, amount_kobo=total, state="preparing")
         row.estimated_units = units
         db.add(row)
         db.commit()
-    except PaymentInitError:
+    except (PaymentInitError, BitnobLiveError):
         db.rollback()
         raise
 
     try:
-        if units is None:
-            units = _target_quote(reference, total).required_units
         address = (create_ethereum_address(settings, reference) if asset == "USDT"
                    else create_crypto_address(settings, reference, asset))
     except BitnobLiveError:
