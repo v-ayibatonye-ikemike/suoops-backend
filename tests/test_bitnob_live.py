@@ -20,6 +20,35 @@ from app.services.bitnob_live import (
 )
 
 
+def test_signed_dashboard_ping_is_not_a_deposit(client, db_session, monkeypatch):
+    from app.core.config import settings
+    from app.models.models import BitnobLiveDeposit
+
+    monkeypatch.setattr(settings, "ENV", "prod")
+    monkeypatch.setattr(settings, "BITNOB_LIVE_CHECKOUT_ENABLED", False)
+    monkeypatch.setattr(settings, "BITNOB_LIVE_WEBHOOK_SECRET", SecretStr("test-only"))
+    ping = {
+        "message": "This is a test event from Bitnob to verify your webhook endpoint.",
+        "test": True,
+        "webhook_id": "12345678-1234-4123-a123-123456789abc",
+    }
+
+    def send(payload, key=b"test-only"):
+        body = json.dumps(payload, indent=2).encode()
+        signature = hmac.new(key, body, hashlib.sha512).hexdigest()
+        return client.post("/webhooks/bitnob", content=body, headers={"x-bitnob-signature": signature})
+
+    assert send(ping, b"wrong").status_code == 400
+    assert client.post("/webhooks/bitnob", json=ping).status_code == 400
+    for change in ({"test": 1}, {"message": "other"}, {"webhook_id": "bad"}, {"event": "deposit.success"}):
+        assert send({**ping, **change}).status_code == 400
+    for _ in range(2):
+        result = send(ping)
+        assert result.status_code == 200
+        assert result.json() == {"status": "test"}
+    assert db_session.query(BitnobLiveDeposit).count() == 0
+
+
 def _config(**overrides: str | bool | SecretStr) -> BaseAppSettings:
     config = BaseAppSettings(_env_file=None)
     return config.model_copy(update={
@@ -158,6 +187,7 @@ def test_confirmed_deposit_requires_matching_signature_and_network(chain: str, s
             parse_confirmed_deposit(config, raw, signature)
     else:
         deposit = parse_confirmed_deposit(config, raw, signature)
+        assert deposit is not None
         assert str(deposit.event_id) == event_id
         assert str(deposit.transaction_id) == transaction_id
         assert deposit.address == "0x" + "a" * 40

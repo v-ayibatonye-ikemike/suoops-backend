@@ -42,7 +42,8 @@ class EthereumUsdtDeposit:
 
 def parse_confirmed_deposit(
     config: BaseAppSettings, raw_body: bytes, signature: str,
-) -> EthereumUsdtDeposit:
+) -> EthereumUsdtDeposit | None:
+    """Return None only for an authenticated dashboard test ping."""
     secret = config.BITNOB_LIVE_WEBHOOK_SECRET.get_secret_value()
     if config.ENV != "prod" or not secret or len(raw_body) > 262_144 or not re.fullmatch(r"[a-fA-F0-9]{128}", signature):
         raise BitnobLiveError("Missing or invalid Bitnob webhook authentication.")
@@ -53,6 +54,16 @@ def parse_confirmed_deposit(
         event = json.loads(raw_body)
     except (ValueError, RecursionError):
         raise BitnobLiveError("Invalid Bitnob webhook payload.") from None
+    if isinstance(event, dict) and "test" in event:
+        if (
+            set(event) == {"test", "message", "webhook_id"}
+            and event["test"] is True
+            and event["message"] == "This is a test event from Bitnob to verify your webhook endpoint."
+            and isinstance(event["webhook_id"], str)
+            and re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", event["webhook_id"])
+        ):
+            return None
+        raise BitnobLiveError("Unexpected Bitnob test payload.")
     data = event.get("data") if isinstance(event, dict) else None
     if not isinstance(data, dict) or event.get("event") != "deposit.success":
         raise BitnobLiveError("Expected a confirmed Bitnob deposit.")

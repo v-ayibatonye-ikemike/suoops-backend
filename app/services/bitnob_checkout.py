@@ -116,6 +116,8 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User) -> BitnobLiveC
 
 def record_confirmed_deposit(db: Session, raw: bytes, signature: str) -> str:
     event = parse_confirmed_deposit(settings, raw, signature)
+    if event is None:
+        return "test"
     event_id, transaction_id = str(event.event_id), str(event.transaction_id)
     checkout = db.query(BitnobLiveCheckout).filter_by(address=event.address).one_or_none()
     if checkout is None or _lock_invoice(db, checkout.invoice_id) is None:
