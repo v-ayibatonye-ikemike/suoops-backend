@@ -262,7 +262,7 @@ class CollectionsAssistantService:
         recovered = (
             self._db.query(
                 func.count(models.Invoice.id).label("count"),
-                func.coalesce(func.sum(models.Invoice.amount), Decimal("0")).label("amount"),
+                func.coalesce(func.sum(models.Invoice.reporting_amount()), Decimal("0")).label("amount"),
             )
             .join(first_send, first_send.c.invoice_id == models.Invoice.id)
             .filter(

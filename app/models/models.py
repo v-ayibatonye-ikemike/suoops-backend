@@ -157,6 +157,23 @@ class Customer(Base):
 
 
 class Invoice(Base):
+    @classmethod
+    def reporting_amount(cls):
+        """Only verified naira proceeds may enter fiat totals for USDT invoices."""
+        from sqlalchemy import case, select
+
+        proceeds = (
+            select(BitnobLiveCheckout.amount_kobo)
+            .where(BitnobLiveCheckout.invoice_id == cls.id)
+            .correlate(cls)
+            .scalar_subquery()
+        )
+        return case(
+            ((cls.currency == "USDT") & (cls.status == "paid"), proceeds / 100),
+            (cls.currency == "USDT", 0),
+            else_=cls.amount,
+        )
+
     __table_args__ = (
         Index("ix_invoice_issuer_wa_pending", "issuer_id", "whatsapp_delivery_pending"),
         Index("ix_invoice_customer_status", "customer_id", "status"),
@@ -170,7 +187,7 @@ class Invoice(Base):
     issuer_id: Mapped[int] = mapped_column(ForeignKey("user.id"))  # type: ignore
     customer_id: Mapped[int] = mapped_column(ForeignKey("customer.id"), index=True)  # type: ignore
     amount: Mapped[Decimal] = mapped_column(Numeric(scale=2))
-    currency: Mapped[str] = mapped_column(String(3), default="NGN", server_default="NGN")  # NGN or USD
+    currency: Mapped[str] = mapped_column(String(4), default="NGN", server_default="NGN")
     # WhatsApp delivery pending: True if waiting for customer to opt-in before sending
     whatsapp_delivery_pending: Mapped[bool] = mapped_column(default=False, index=True)
     discount_amount: Mapped[Decimal | None] = mapped_column(Numeric(scale=2), nullable=True)

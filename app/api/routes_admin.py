@@ -13,6 +13,7 @@ from app.api.routes_admin_auth import get_current_admin
 from app.api.routes_retention import admin_router as retention_admin_router
 from app.core.audit import log_audit_event
 from app.core.cache import cached
+from app.core.config import settings
 from app.db.session import get_db
 from app.models import models, schemas
 from app.models.models import SubscriptionPlan
@@ -1042,7 +1043,7 @@ def list_influencers(
                 # invoice can't inflate it (consistent with platform GMV).
                 gmv_referred = int(
                     _cap_amount(
-                        _reviewed_payments(db.query(func.coalesce(func.sum(Invoice.amount), 0))).filter(
+                        _reviewed_payments(db.query(func.coalesce(func.sum(Invoice.reporting_amount()), 0))).filter(
                             Invoice.issuer_id.in_(referred_ids),
                             Invoice.invoice_type == "revenue",
                             Invoice.status == "paid",
@@ -1643,7 +1644,7 @@ def get_platform_metrics(db: Session = Depends(get_db), admin_user=Depends(get_c
     revenue_sum = (
         _cap_amount(
             _exclude_users(
-                _reviewed_payments(db.query(func.sum(Invoice.amount))).filter(
+                _reviewed_payments(db.query(func.sum(Invoice.reporting_amount()))).filter(
                     Invoice.invoice_type == "revenue",
                     Invoice.status == "paid",
                 ),
@@ -1657,7 +1658,7 @@ def get_platform_metrics(db: Session = Depends(get_db), admin_user=Depends(get_c
 
     expense_sum = (
         _exclude_users(
-            db.query(func.sum(Invoice.amount)).filter(
+            db.query(func.sum(Invoice.reporting_amount())).filter(
                 Invoice.invoice_type == "expense",
             ),
             Invoice.issuer_id,
@@ -1905,7 +1906,7 @@ def get_metrics_summary(
     # GMV = paid revenue volume in window (by paid_at), split by channel so
     # storefront goods sales and manual invoice revenue are never mixed together.
     def _gmv(storefront: bool):
-        q = _reviewed_payments(db.query(func.coalesce(func.sum(Invoice.amount), 0))).filter(
+        q = _reviewed_payments(db.query(func.coalesce(func.sum(Invoice.reporting_amount()), 0))).filter(
             Invoice.invoice_type == "revenue",
             Invoice.status == "paid",
         )
@@ -1942,7 +1943,7 @@ def get_metrics_summary(
         _cap_amount(
             _exclude_users(
                 _win(
-                    db.query(func.coalesce(func.sum(Invoice.amount), 0)).filter(*expense_base),
+                    db.query(func.coalesce(func.sum(Invoice.reporting_amount()), 0)).filter(*expense_base),
                     expense_date,
                 ),
                 Invoice.issuer_id,
@@ -1958,7 +1959,7 @@ def get_metrics_summary(
             _cap_amount(
                 _exclude_users(
                     _win(
-                        db.query(func.coalesce(func.sum(Invoice.amount), 0)).filter(*expense_base, *quality_filters),
+                        db.query(func.coalesce(func.sum(Invoice.reporting_amount()), 0)).filter(*expense_base, *quality_filters),
                         expense_date,
                     ),
                     Invoice.issuer_id,
@@ -2282,7 +2283,7 @@ def get_growth_metrics(db: Session = Depends(get_db), admin_user=Depends(get_cur
         month_rev = (
             _cap_amount(
                 _exclude_users(
-                    _reviewed_payments(db.query(func.sum(Invoice.amount))).filter(
+                    _reviewed_payments(db.query(func.sum(Invoice.reporting_amount()))).filter(
                         Invoice.invoice_type == "revenue",
                         Invoice.status == "paid",
                         Invoice.paid_at >= m_start,
@@ -3265,7 +3266,7 @@ def get_business_invoices(
 
     # Amount rollups across the whole (type-filtered) set, not just this page.
     agg = db.query(
-        func.coalesce(func.sum(Invoice.amount), 0),
+        func.coalesce(func.sum(Invoice.reporting_amount()), 0),
         func.coalesce(func.sum(case((Invoice.status == "paid", Invoice.amount), else_=0)), 0),
         func.coalesce(func.sum(case((Invoice.status == "pending", Invoice.amount), else_=0)), 0),
     ).filter(Invoice.issuer_id == user_id)
@@ -4839,7 +4840,7 @@ def list_storefronts(
             db.query(
                 Invoice.issuer_id,
                 func.count(Invoice.id).label("cnt"),
-                func.sum(Invoice.amount).label("gmv"),
+                func.sum(Invoice.reporting_amount()).label("gmv"),
                 func.max(Invoice.created_at).label("last_sale"),
             )
             .filter(
@@ -6520,6 +6521,7 @@ def decide_payment_review(
 class BitnobConversionReview(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_kobo: int = Field(strict=True, gt=0)
+    expected_usdt_units: int | None = Field(default=None, strict=True, gt=0)
     otp: str = Field(min_length=4, max_length=12, repr=False)
 
 
@@ -6539,11 +6541,22 @@ def review_bitnob_conversion(
     if not settings.BITNOB_LIVE_CHECKOUT_ENABLED:
         raise HTTPException(404, "Bitnob conversion is unavailable.")
     checkout = db.query(BitnobLiveCheckout).join(Invoice).filter(Invoice.invoice_id == invoice_id).one_or_none()
-    if checkout is None or checkout.amount_kobo != payload.expected_kobo:
+    if checkout is None:
+        raise HTTPException(409, "Bitnob checkout or amount did not match.")
+    fixed = db.get(Invoice, checkout.invoice_id).currency == "USDT"
+    if fixed and (not payload.expected_usdt_units or checkout.estimated_units != payload.expected_usdt_units):
+        raise HTTPException(409, "Confirm the exact invoice USDT units.")
+    if not fixed and (payload.expected_usdt_units is not None or checkout.amount_kobo != payload.expected_kobo):
         raise HTTPException(409, "Bitnob checkout or amount did not match.")
     _require_money_stepup(admin_user, payload.expected_kobo / 100, payload.otp)
     try:
-        state = convert_reviewed_deposit(db, checkout.invoice_id, admin_user.id)
+        if fixed:
+            state = convert_reviewed_deposit(
+                db, checkout.invoice_id, admin_user.id,
+                expected_units=payload.expected_usdt_units, minimum_kobo=payload.expected_kobo,
+            )
+        else:
+            state = convert_reviewed_deposit(db, checkout.invoice_id, admin_user.id)
     except PaymentInitError as exc:
         raise HTTPException(exc.status_code, exc.message) from exc
     except BitnobLiveError as exc:

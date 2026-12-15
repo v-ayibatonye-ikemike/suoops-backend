@@ -1,5 +1,6 @@
 import re
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -10,12 +11,18 @@ from app.services.bitnob_live import (
     BitnobLiveError,
     create_ethereum_address,
     execute_conversion,
+    fetch_exact_input_quote,
     fetch_usdt_quote,
     parse_confirmed_deposit,
     verify_conversion_credit,
 )
-from app.services.invoice_payment_service import PaymentInitError, reserve_bitnob_checkout
 from app.services.flutterwave_subaccount_service import split_settlement_frozen
+from app.services.invoice_payment_service import (
+    PaymentInitError,
+    check_usdt_collection,
+    reserve_bitnob_checkout,
+    usdt_invoice_units,
+)
 from app.services.merchant_payment_policy import merchant_uses_platform_balance, merchant_verified
 
 
@@ -50,6 +57,26 @@ def _protected_total(db: Session, invoice: Invoice, reference: str, *, funded: b
         db.query(StorefrontOrderEscrow).filter_by(invoice_id=invoice.id)
         .populate_existing().with_for_update().one_or_none()
     )
+    if invoice.currency == "USDT":
+        units = usdt_invoice_units(invoice)
+        row = db.get(BitnobLiveCheckout, invoice.id)
+        if (
+            invoice.bitnob_checkout_reference != reference or invoice.status != ("paid" if funded else "pending")
+            or (row and (row.reference != reference or row.estimated_units != units))
+        ):
+            raise PaymentInitError("USDT reservation changed.", 409)
+        if not funded and escrow is None:
+            return 0
+        if (
+            funded and row and row.conversion and row.conversion.get("units") == units
+            and escrow and escrow.seller_id == invoice.issuer_id and escrow.status in {"held", "disputed"}
+            and escrow.charge_reference == reference and not escrow.transfer_reference
+            and not escrow.delivery_fee_kobo and escrow.gross_kobo == row.amount_kobo == row.conversion["amount_kobo"]
+            and escrow.fee_kobo == row.conversion["fee_kobo"]
+            and escrow.payout_kobo == escrow.gross_kobo - escrow.fee_kobo
+        ):
+            return escrow.gross_kobo
+        raise PaymentInitError("USDT escrow requires payment review.", 409)
     if (
         invoice.bitnob_checkout_reference != reference or invoice.status != ("paid" if funded else "pending")
         or invoice.currency != "NGN" or escrow is None or escrow.seller_id != invoice.issuer_id
@@ -77,14 +104,18 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User) -> BitnobLiveC
         db.rollback()
         raise PaymentInitError("Invoice is unavailable.", 409)
     try:
+        units = usdt_invoice_units(locked) if locked.currency == "USDT" else None
         total = _protected_total(db, locked, reference)
         row = db.get(BitnobLiveCheckout, invoice_id, populate_existing=True)
         if row:
+            if units is not None and row.conversion:
+                total = row.conversion["amount_kobo"]
             if row.reference != reference or row.amount_kobo != total:
                 raise PaymentInitError("Bitnob checkout details changed.", 409)
             db.commit()
             return row
         row = BitnobLiveCheckout(invoice_id=invoice_id, reference=reference, amount_kobo=total, state="preparing")
+        row.estimated_units = units
         db.add(row)
         db.commit()
     except PaymentInitError:
@@ -92,7 +123,8 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User) -> BitnobLiveC
         raise
 
     try:
-        quote = fetch_usdt_quote(settings, total)
+        if units is None:
+            units = fetch_usdt_quote(settings, total).required_units
         address = create_ethereum_address(settings, reference)
     except BitnobLiveError:
         row.state = "preparation_review"
@@ -101,7 +133,7 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User) -> BitnobLiveC
 
     locked = _lock_invoice(db, invoice_id)
     row.address = address
-    row.estimated_units = quote.required_units
+    row.estimated_units = units
     try:
         if locked is None or _protected_total(db, locked, reference) != total:
             raise PaymentInitError("Bitnob checkout details changed.", 409)
@@ -163,6 +195,8 @@ def assess_deposit(db: Session, invoice_id: int) -> str:
     rows = db.query(BitnobLiveDeposit).filter_by(invoice_id=invoice_id).limit(2).all()
     if len(rows) != 1 or total != checkout.amount_kobo:
         checkout.state = "deposit_review"
+    elif invoice.currency == "USDT":
+        checkout.state = "conversion_review" if rows[0].units >= usdt_invoice_units(invoice) else "deposit_review"
     else:
         try:
             quote = fetch_usdt_quote(settings, total)
@@ -178,7 +212,10 @@ def assess_deposit(db: Session, invoice_id: int) -> str:
     return state
 
 
-def convert_reviewed_deposit(db: Session, invoice_id: int, reviewer_id: int) -> str:
+def convert_reviewed_deposit(
+    db: Session, invoice_id: int, reviewer_id: int, *,
+    expected_units: int | None = None, minimum_kobo: int | None = None,
+) -> str:
     invoice = _lock_invoice(db, invoice_id)
     checkout = db.get(BitnobLiveCheckout, invoice_id, populate_existing=True, with_for_update=True)
     if invoice is None or checkout is None or checkout.conversion or checkout.state not in {
@@ -191,8 +228,26 @@ def convert_reviewed_deposit(db: Session, invoice_id: int, reviewer_id: int) -> 
         deposits = db.query(BitnobLiveDeposit).filter_by(invoice_id=invoice_id).limit(2).all()
         if total != checkout.amount_kobo or len(deposits) != 1:
             raise PaymentInitError("Reserved total or deposit count changed.", 409)
-        quote = fetch_usdt_quote(settings, total)
         deposit = deposits[0]
+        if invoice.currency != "USDT" and (expected_units is not None or minimum_kobo is not None):
+            raise PaymentInitError("Invoice currency changed.", 409)
+        if invoice.currency == "USDT":
+            units = usdt_invoice_units(invoice)
+            if deposit.units < units:
+                checkout.state = "deposit_review"
+                db.commit()
+                raise PaymentInitError("USDT deposit is short.", 409)
+            if expected_units != units or not minimum_kobo or minimum_kobo < 1:
+                raise PaymentInitError("Confirm invoice units and minimum NGN credit.", 409)
+            quote = fetch_exact_input_quote(settings, units)
+            if quote.amount_kobo < minimum_kobo:
+                raise PaymentInitError("Fresh NGN quote is below the approved minimum.", 409)
+            if quote.required_units != units or not quote.exact_input:
+                raise PaymentInitError("USDT conversion quantity changed.", 409)
+            total = quote.amount_kobo
+            check_usdt_collection(db, invoice, total)
+        else:
+            quote = fetch_usdt_quote(settings, total)
         if not quote.covers_deposit(deposit.units, datetime.now(timezone.utc)):
             checkout.state = "deposit_review"
             db.commit()
@@ -204,6 +259,14 @@ def convert_reviewed_deposit(db: Session, invoice_id: int, reviewer_id: int) -> 
             "surplus_units": deposit.units - quote.required_units,
             "expires_at": quote.expires_at.isoformat(), "reviewer_id": reviewer_id,
         }
+        if invoice.currency == "USDT":
+            from app.utils.feature_gate import platform_fee_kobo
+
+            fee = platform_fee_kobo(Decimal(total) / 100)
+            if not 0 <= fee < total:
+                raise PaymentInitError("Invalid USDT protection fee.", 409)
+            intent["fee_kobo"] = fee
+            checkout.amount_kobo = total
         checkout.conversion = intent
         checkout.state = "conversion_pending"
         db.commit()
@@ -232,6 +295,7 @@ def reconcile_conversion(db: Session, invoice_id: int) -> str:
         quote = UsdtQuote(
             intent["quote_id"], intent["amount_kobo"], intent["units"],
             datetime.fromisoformat(intent["expires_at"]), intent["price"],
+            exact_input="fee_kobo" in intent,
         )
         verify_conversion_credit(settings, intent["order_id"], quote)
     except BitnobLiveError:
@@ -240,7 +304,32 @@ def reconcile_conversion(db: Session, invoice_id: int) -> str:
     if checkout.state == "conversion_pending":
         from app.services.invoice_service import build_invoice_service
 
-        if _protected_total(db, invoice, checkout.reference) != checkout.amount_kobo:
+        total = _protected_total(db, invoice, checkout.reference)
+        if invoice.currency == "USDT":
+            from app.services.escrow_service import create_order_escrow
+
+            deposit = db.get(BitnobLiveDeposit, intent["transaction_id"])
+            if (
+                not deposit or deposit.invoice_id != invoice.id
+                or quote.required_units != usdt_invoice_units(invoice)
+                or deposit.units != quote.required_units + intent["surplus_units"]
+                or intent["surplus_units"] < 0 or quote.amount_kobo != checkout.amount_kobo
+                or not 0 <= intent["fee_kobo"] < quote.amount_kobo
+            ):
+                db.rollback()
+                raise PaymentInitError("USDT credit no longer matches this invoice.", 409)
+            try:
+                seller = check_usdt_collection(db, invoice, quote.amount_kobo)
+                create_order_escrow(
+                    db, invoice=invoice, seller=seller, gross_naira=Decimal(quote.amount_kobo) / 100,
+                    customer_lat=None, customer_lng=None, no_delivery=True,
+                    checkout_fee_kobo=intent["fee_kobo"], commit=False,
+                )
+                invoice.platform_fee_kobo = intent["fee_kobo"]
+            except PaymentInitError:
+                db.rollback()
+                raise
+        elif total != checkout.amount_kobo:
             db.rollback()
             raise PaymentInitError("Bitnob conversion no longer matches the reserved invoice.", 409)
         checkout.state = "ngn_settlement_review"

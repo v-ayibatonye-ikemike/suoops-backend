@@ -318,7 +318,7 @@ def expense_summary(
     rows = (
         db.query(
             Invoice.category,
-            func.sum(Invoice.amount).label("total"),
+            func.sum(Invoice.reporting_amount()).label("total"),
             func.count(Invoice.id).label("cnt"),
         )
         .filter(
@@ -388,7 +388,7 @@ def expense_stats(
 
     stats_row = (
         db.query(
-            func.coalesce(func.sum(Invoice.amount), 0).label("total"),
+            func.coalesce(func.sum(Invoice.reporting_amount()), 0).label("total"),
         )
         .filter(*expense_filters)
         .first()
@@ -399,11 +399,11 @@ def expense_stats(
     category_rows = (
         db.query(
             Invoice.category,
-            func.sum(Invoice.amount).label("total"),
+            func.sum(Invoice.reporting_amount()).label("total"),
         )
         .filter(*expense_filters)
         .group_by(Invoice.category)
-        .order_by(func.sum(Invoice.amount).desc())
+        .order_by(func.sum(Invoice.reporting_amount()).desc())
         .limit(5)
         .all()
     )

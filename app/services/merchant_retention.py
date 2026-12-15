@@ -148,7 +148,7 @@ def retention_facts(db: Session, user: User, now: dt.datetime) -> RetentionFacts
     )
     outstanding_by_currency = {
         currency: Decimal(amount)
-        for currency, amount in db.query(Invoice.currency, func.sum(Invoice.amount))
+        for currency, amount in db.query(Invoice.currency, func.sum(Invoice.reporting_amount()))
         .filter(
             Invoice.issuer_id == user.id,
             business_records(),

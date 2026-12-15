@@ -26,6 +26,7 @@ class UsdtQuote:
     required_units: int
     expires_at: datetime
     price: str = ""
+    exact_input: bool = False
 
     def covers_deposit(self, deposit_units: int, now: datetime) -> bool:
         return now < self.expires_at and deposit_units >= self.required_units
@@ -173,10 +174,45 @@ def _parse_quote(data: dict[str, object], amount_kobo: int, terms: dict[str, obj
     if expiry.tzinfo is None or expiry <= datetime.now(timezone.utc):
         raise BitnobLiveError("Bitnob quote has expired.")
 
+    if terms["side"] == "SELL":
+        exchange = quote.get("exchange")
+        quantity = Decimal(str(terms["quantity"]))
+        if (
+            Decimal(price) <= 0 or not isinstance(exchange, dict)
+            or exchange.get("send_currency") != "USDT" or exchange.get("receive_currency") != "NGN"
+            or not _matches_number(exchange.get("send_quantity"), quantity)
+        ):
+            raise BitnobLiveError("Bitnob did not confirm the exact USDT input.")
+        received = exchange.get("receive_quantity")
+        if not isinstance(received, str) or not re.fullmatch(r"[0-9]{1,14}(?:\.[0-9]{1,2}0*)?", received):
+            raise BitnobLiveError("Bitnob did not quote whole kobo.")
+        kobo = int(Decimal(received) * 100)
+        if not 50_000 <= kobo <= 1_000_000_000:
+            raise BitnobLiveError("NGN proceeds outside the supported trade range.")
+        return UsdtQuote(quote_id, kobo, int(quantity * 1_000_000), expiry, price, exact_input=True)
     units = int((Decimal(price) * amount_kobo * 10_000).to_integral_value(rounding=ROUND_CEILING))
     if units < 1_000_000:
         raise BitnobLiveError("Quote is below the supported one USDT minimum.")
     return UsdtQuote(quote_id, amount_kobo, units, expiry, price)
+
+
+def _sell_terms(units: int) -> dict[str, object]:
+    return {
+        "base_currency": "USDT", "quote_currency": "NGN", "side": "SELL",
+        "quantity": f"{Decimal(units) / 1_000_000:.2f}",
+    }
+
+
+def fetch_exact_input_quote(
+    config: BaseAppSettings, units: int, *, transport: httpx.BaseTransport | None = None,
+) -> UsdtQuote:
+    if units < 1_000_000 or units % 10_000:
+        raise BitnobLiveError("A whole-cent invoice of at least one USDT is required.")
+    credentials = _client_credentials(config)
+    terms = _sell_terms(units)
+    with httpx.Client(timeout=15, follow_redirects=False, trust_env=False, transport=transport) as http:
+        _require_live(http, credentials)
+        return _parse_quote(_request(http, credentials, "POST", "/api/trading/quotes", terms), 0, terms)
 
 
 def execute_conversion(
@@ -190,6 +226,8 @@ def execute_conversion(
         "quantity": str(quote.amount_kobo // 100), "quote_id": quote.id,
         "reference": reference, "price": quote.price,
     }
+    if quote.exact_input:
+        terms.update(_sell_terms(quote.required_units))
     with httpx.Client(timeout=15, follow_redirects=False, trust_env=False, transport=transport) as http:
         _require_live(http, credentials)
         if datetime.now(timezone.utc) >= quote.expires_at:
@@ -202,7 +240,7 @@ def execute_conversion(
     if (
         not isinstance(order_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", order_id)
         or order.get("status") != "filled"
-        or not _matches_number(order.get("filled_quantity"), Decimal(quote.amount_kobo // 100))
+        or not _matches_number(order.get("filled_quantity"), Decimal(str(terms["quantity"])))
         or not _matches_number(order.get("remaining_quantity"), Decimal(0))
     ):
         raise BitnobLiveError("Bitnob has not confirmed the complete conversion.")

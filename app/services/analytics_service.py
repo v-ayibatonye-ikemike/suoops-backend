@@ -52,7 +52,7 @@ def invoice_amount_ngn(db: Session, user_id: int) -> ColumnElement[Decimal]:
     rate = get_conversion_rate("USD") if has_usd else Decimal("1")
     if not rate.is_finite() or rate <= 0:
         raise ValueError("A valid exchange rate is required to calculate this business snapshot")
-    return case((models.Invoice.currency == "USD", models.Invoice.amount * rate), else_=models.Invoice.amount)
+    return case((models.Invoice.currency == "USD", models.Invoice.reporting_amount() * rate), else_=models.Invoice.reporting_amount())
 
 
 def calculate_revenue_metrics(
@@ -303,7 +303,7 @@ def calculate_aging_report(
                                 models.Invoice.due_date == None,  # noqa: E711
                                 models.Invoice.due_date >= cutoff_30,
                             ),
-                            models.Invoice.amount,
+                            models.Invoice.reporting_amount(),
                         ),
                         else_=0,
                     )
@@ -319,7 +319,7 @@ def calculate_aging_report(
                                 models.Invoice.due_date < cutoff_30,
                                 models.Invoice.due_date >= cutoff_60,
                             ),
-                            models.Invoice.amount,
+                            models.Invoice.reporting_amount(),
                         ),
                         else_=0,
                     )
@@ -335,7 +335,7 @@ def calculate_aging_report(
                                 models.Invoice.due_date < cutoff_60,
                                 models.Invoice.due_date >= cutoff_90,
                             ),
-                            models.Invoice.amount,
+                            models.Invoice.reporting_amount(),
                         ),
                         else_=0,
                     )
@@ -346,7 +346,7 @@ def calculate_aging_report(
             func.coalesce(
                 func.sum(
                     case(
-                        (models.Invoice.due_date < cutoff_90, models.Invoice.amount),
+                        (models.Invoice.due_date < cutoff_90, models.Invoice.reporting_amount()),
                         else_=0,
                     )
                 ),
@@ -403,10 +403,10 @@ def calculate_monthly_trends(
             mo_col,
             models.Invoice.invoice_type,
             func.coalesce(
-                func.sum(case((models.Invoice.status == "paid", models.Invoice.amount), else_=0)),
+                func.sum(case((models.Invoice.status == "paid", models.Invoice.reporting_amount()), else_=0)),
                 0,
             ).label("paid_amount"),
-            func.coalesce(func.sum(models.Invoice.amount), 0).label("total_amount"),
+            func.coalesce(func.sum(models.Invoice.reporting_amount()), 0).label("total_amount"),
             func.count(models.Invoice.id).label("cnt"),
         )
         .filter(
@@ -800,7 +800,7 @@ def calculate_customer_insights(
             models.Customer.name,
             models.Customer.phone,
             models.Customer.email,
-            func.sum(models.Invoice.amount).label("total_spent"),
+            func.sum(models.Invoice.reporting_amount()).label("total_spent"),
             func.count(models.Invoice.id).label("invoice_count"),
             func.max(models.Invoice.created_at).label("last_invoice_date"),
             func.sum(case((models.Invoice.status == "paid", 1), else_=0)).label("paid_count"),
@@ -821,7 +821,7 @@ def calculate_customer_insights(
         ))
     total_customers = query.count()
     customer_stats = query.order_by(
-        func.sum(models.Invoice.amount).desc(), models.Customer.id,
+        func.sum(models.Invoice.reporting_amount()).desc(), models.Customer.id,
     ).offset(offset).limit(limit).all()
 
     customers = []
@@ -1012,7 +1012,7 @@ def calculate_margin_insights(
         .first()
     )
 
-    total_rev = db.query(func.coalesce(func.sum(models.Invoice.amount), 0)).filter(*period_filter).scalar()
+    total_rev = db.query(func.coalesce(func.sum(models.Invoice.reporting_amount()), 0)).filter(*period_filter).scalar()
 
     total_discounts = float(disc_row.total_discounts) if disc_row else 0.0
     total_revenue = float(total_rev) if total_rev else 0.0
@@ -1125,7 +1125,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
 
     aging = calculate_aging_report(db, user_id, today, Decimal("1"))
     total_billed = (
-        db.query(func.coalesce(func.sum(models.Invoice.amount), 0))
+        db.query(func.coalesce(func.sum(models.Invoice.reporting_amount()), 0))
         .filter(*base_revenue_filter, models.Invoice.created_at >= twelve_months_ago_dt)
         .scalar()
     ) or 0
@@ -1244,7 +1244,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
     quick_sale_row = (
         db.query(
             func.count(models.Invoice.id),
-            func.coalesce(func.sum(models.Invoice.amount), 0),
+            func.coalesce(func.sum(models.Invoice.reporting_amount()), 0),
         )
         .filter(
             *base_revenue_filter,
@@ -1256,7 +1256,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
     billed_row = (
         db.query(
             func.count(models.Invoice.id),
-            func.coalesce(func.sum(models.Invoice.amount), 0),
+            func.coalesce(func.sum(models.Invoice.reporting_amount()), 0),
         )
         .filter(
             *base_revenue_filter,
@@ -1284,7 +1284,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
                                 models.Invoice.channel == "storefront",
                                 models.Invoice.status_updated_by_user_id.is_(None),
                             ),
-                            models.Invoice.amount,
+                            models.Invoice.reporting_amount(),
                         ),
                         else_=0,
                     )
@@ -1302,7 +1302,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
                                 ),
                                 models.Invoice.status_updated_by_user_id.isnot(None),
                             ),
-                            models.Invoice.amount,
+                            models.Invoice.reporting_amount(),
                         ),
                         else_=0,
                     )

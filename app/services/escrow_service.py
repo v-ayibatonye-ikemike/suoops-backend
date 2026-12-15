@@ -229,6 +229,15 @@ def collection_limit_error(
     # never resurrect a released hold via a stale pending payment reference.
     tx = PaymentTransaction
     inv = models.Invoice
+    # Count claimed conversions even while Bitnob credit is still unconfirmed.
+    checkout = models.BitnobLiveCheckout
+    reserved += (
+        db.query(func.sum(checkout.amount_kobo))
+        .join(inv, inv.id == checkout.invoice_id)
+        .outerjoin(escrow, escrow.invoice_id == inv.id)
+        .filter(inv.issuer_id == seller.id, inv.currency == "USDT", inv.id != invoice_id, escrow.id.is_(None))
+        .scalar() or 0
+    )
     splits = (
         db.query(func.max(tx.amount).label("kobo"))
         .join(inv, inv.invoice_id == tx.payment_metadata["invoice_id"].as_string())
@@ -432,6 +441,11 @@ def create_order_escrow(
     # so the seller is paid the FULL goods value. The fee is retained by the
     # platform out of the buyer's payment — it is never deducted from the seller.
     payout_kobo = gross_kobo
+    if invoice.currency == "USDT":
+        # The fixed input already includes protection; refund the full converted gross.
+        payout_kobo -= fee_kobo
+        if payout_kobo <= 0:
+            raise EscrowError("Protection fee exceeds conversion proceeds")
 
     escrow = models.StorefrontOrderEscrow(
         invoice_id=invoice.id,

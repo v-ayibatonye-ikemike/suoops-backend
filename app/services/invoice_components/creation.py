@@ -72,6 +72,7 @@ class InvoiceCreationMixin:
                 models.Invoice.invoice_type == "revenue",
                 models.Invoice.channel.is_distinct_from("storefront"),
                 models.Invoice.amount == amount,
+                models.Invoice.currency == data.get("currency", "NGN"),
                 models.Invoice.created_at >= cutoff,
             )
             .order_by(models.Invoice.created_at.desc())
@@ -114,6 +115,16 @@ class InvoiceCreationMixin:
         settle_paid: bool = False,
     ) -> models.Invoice:
         invoice_type = data.get("invoice_type", "revenue")
+        if data.get("currency") == "USDT":
+            from app.models.schemas.invoice import InvoiceCreate
+            from app.services.bitnob_checkout import available
+
+            InvoiceCreate.model_validate(data)
+            seller = self.db.get(models.User, issuer_id)
+            if settle_paid or not seller or not available(seller):
+                raise ValueError("USDT requires an eligible merchant and online settlement.")
+            # The protection fee comes from verified NGN credit, never the prepaid wallet.
+            consume_balance = False
         if settle_paid and (invoice_type != "revenue" or data.get("channel") != "quick_sale"):
             raise ValueError("Immediate settlement is only supported for quick sales")
         source_message_key: str | None = None
@@ -200,7 +211,7 @@ class InvoiceCreationMixin:
         if invoice_type == "expense":
             status = "paid"
             paid_at = dt.datetime.now(dt.timezone.utc)
-        elif has_contact_info:
+        elif has_contact_info or data.get("currency") == "USDT":
             # Has contact info - pending notification
             status = "pending"
             paid_at = None
@@ -259,7 +270,9 @@ class InvoiceCreationMixin:
         # Storefront/online orders are billed the storefront rate (Paystack
         # collects it on payment); every other revenue invoice is billed the
         # manual rate from the wallet. Expenses carry no fee.
-        if invoice_type == "revenue":
+        if invoice.currency == "USDT":
+            invoice.platform_fee_kobo = 0
+        elif invoice_type == "revenue":
             from app.utils.feature_gate import platform_fee_kobo
 
             fee_channel = "storefront" if data.get("channel") == "storefront" else "manual"
@@ -445,7 +458,7 @@ class InvoiceCreationMixin:
 
         bank_details = None
         online_only = is_online_only(user, has_contact=invoice_has_contact(invoice), channel=invoice.channel)
-        if invoice_type == "revenue" and not online_only:
+        if invoice_type == "revenue" and not online_only and invoice.currency != "USDT":
             bank_details = self._ensure_bank_details(user)
 
         # Generate fresh presigned URL for logo
@@ -470,7 +483,10 @@ class InvoiceCreationMixin:
         from app.storage.s3_client import s3_client
 
         online_only = is_online_only(user, has_contact=invoice_has_contact(invoice), channel=invoice.channel)
-        bank_details = self._ensure_bank_details(user) if invoice_type == "revenue" and not online_only else None
+        bank_details = (
+            self._ensure_bank_details(user)
+            if invoice_type == "revenue" and not online_only and invoice.currency != "USDT" else None
+        )
 
         # Generate fresh presigned URL for logo
         logo_url = None

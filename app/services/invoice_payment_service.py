@@ -159,6 +159,43 @@ def _prepare_invoice_collection(
     return escrow, quote, None
 
 
+def usdt_invoice_units(invoice) -> int:
+    cents = invoice.amount
+    if (
+        invoice.currency != "USDT" or invoice.invoice_type != "revenue"
+        or invoice.channel == "storefront" or not cents or cents != int(cents)
+        or not 100 <= cents <= (2**63 - 1) // 10_000
+    ):
+        raise PaymentInitError("Invalid USDT invoice amount or type.", 409)
+    return int(cents) * 10_000
+
+
+def check_usdt_collection(db: Session, invoice, kobo: int):
+    from app.models import models
+    from app.services.escrow_service import collection_limit_error, lock_collection_seller, seller_velocity_hold_reason
+    from app.services.flutterwave_subaccount_service import split_settlement_frozen
+    from app.services.merchant_payment_policy import merchant_verified
+
+    usdt_invoice_units(invoice)
+    seller = lock_collection_seller(db, invoice.issuer_id)
+    db.expire(seller, ["merchant_verifications", "tax_profile"])
+    if (
+        not settings.ESCROW_ENABLED or not seller.online_payments_active
+        or not merchant_verified(seller) or not merchant_uses_platform_balance(seller)
+        or split_settlement_frozen(seller) or seller.flagged_for_review
+        or not (seller.bank_name and seller.account_number and seller.account_name)
+        or db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).with_for_update().first()
+    ):
+        raise PaymentInitError("USDT collection requires payment review.", 409)
+    if error := collection_limit_error(db, seller, kobo, invoice.id):
+        raise PaymentInitError(error, 409)
+    if seller_velocity_hold_reason(db, seller, Decimal(kobo) / 100):
+        seller.flagged_for_review = True
+        db.commit()
+        raise PaymentInitError("USDT collection requires risk review.", 409)
+    return seller
+
+
 def reserve_bitnob_checkout(db: Session, invoice, issuer) -> str:
     from app.models import models
     from app.services.merchant_payment_policy import merchant_verified
@@ -169,11 +206,17 @@ def reserve_bitnob_checkout(db: Session, invoice, issuer) -> str:
     locked = db.query(models.Invoice).filter_by(id=invoice.id).populate_existing().with_for_update().one()
     if (
         locked.issuer_id != issuer.id or locked.status != "pending"
-        or (locked.currency or "NGN").upper() != "NGN"
+        or locked.currency not in ("NGN", "USDT")
         or not merchant_verified(issuer) or not merchant_uses_platform_balance(issuer)
     ):
         db.rollback()
         raise PaymentInitError("This invoice is not eligible for USDT checkout.", 409)
+    if locked.currency == "USDT":
+        try:
+            check_usdt_collection(db, locked, 0)
+        except PaymentInitError:
+            db.rollback()
+            raise
     if locked.bitnob_checkout_reference:
         reference = locked.bitnob_checkout_reference
         db.rollback()
@@ -187,15 +230,16 @@ def reserve_bitnob_checkout(db: Session, invoice, issuer) -> str:
     if prior:
         db.rollback()
         raise PaymentInitError("Another payment has already started for this invoice.", 409)
-    escrow, _, _ = _prepare_invoice_collection(
-        db, locked, issuer, collector_name=merchant_collection_provider(issuer), defer_commit=True,
-    )
-    if (
-        not merchant_verified(issuer) or not merchant_uses_platform_balance(issuer)
-        or escrow is None or escrow.held_for_review or escrow.charge_reference or escrow.transfer_reference
-    ):
-        db.rollback()
-        raise PaymentInitError("This invoice needs payment review before USDT checkout.", 409)
+    if locked.currency == "NGN":
+        escrow, _, _ = _prepare_invoice_collection(
+            db, locked, issuer, collector_name=merchant_collection_provider(issuer), defer_commit=True,
+        )
+        if (
+            not merchant_verified(issuer) or not merchant_uses_platform_balance(issuer)
+            or escrow is None or escrow.held_for_review or escrow.charge_reference or escrow.transfer_reference
+        ):
+            db.rollback()
+            raise PaymentInitError("This invoice needs payment review before USDT checkout.", 409)
     reference = f"SUOOPS-USDT-{uuid.uuid4().hex}"
     locked.bitnob_checkout_reference = reference
     db.commit()

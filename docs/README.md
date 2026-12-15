@@ -117,6 +117,15 @@ webhook records only signed Ethereum USDT deposits matching a stored checkout
 address. It does not convert funds or mark an invoice paid. It can still
 record deposits with new Bitnob checkout disabled. Internal assessment
 requests a fresh quote and flags shortfalls or multiple deposits for review.
+Fixed USDT revenue invoices require migration `20261215_usdt_invoice` and
+`usdt_invoice_enabled` on the merchant profile. Enter final manual line prices
+as integer USDT cents (10050 = 100.50 USDT, minimum 100 cents). The buyer sends
+the exact amount on Ethereum. No prepaid wallet fee applies. For reviewed
+conversion supply `expected_usdt_units` (100500000 in this example), a positive
+`expected_kobo` minimum gross NGN credit, and the fresh money OTP. Only verified
+credit funds escrow; the protection fee is deducted from those proceeds. NGN
+invoices retain the original exact `expected_kobo` review contract.
+
 Bitnob's signed dashboard test (`test: true`, the verification message and a
 webhook UUID) is accepted either directly or under `data` in a `webhook.test`
 event. It returns HTTP 200 with `{"status":"test"}` before any deposit
