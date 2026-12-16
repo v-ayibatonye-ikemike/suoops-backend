@@ -25,7 +25,6 @@ from app.api.dependencies import get_data_owner_id
 from app.api.rate_limit import limiter
 from app.api.routes_auth import get_current_user_id
 from app.core.config import settings
-from app.utils.invoice_assets import checkout_assets
 from app.db.session import get_db
 from app.models import models
 from app.models.inventory_models import Product, ProductCategory
@@ -35,6 +34,7 @@ from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
 from app.services.merchant_payment_policy import merchant_verified, public_verification
 from app.services.merchant_settlements import international_fees, seller_settlements, settlement_item
+from app.utils.invoice_assets import checkout_assets
 
 logger = logging.getLogger(__name__)
 
@@ -1631,6 +1631,23 @@ async def create_store_order(
             ),
         )
 
+    deposit_rate = None
+    if coin:
+        from app.services.bitnob_live import (
+            BitnobLiveError,
+            estimate_deposit_units,
+            fetch_deposit_rate,
+            supported_deposit_total,
+        )
+
+        if not supported_deposit_total(charge_kobo):
+            raise HTTPException(422, "Crypto is unavailable for this total. Choose another payment method.")
+        try:
+            deposit_rate = fetch_deposit_rate(settings, coin)
+            estimate_deposit_units(charge_kobo, coin, deposit_rate)
+        except BitnobLiveError as exc:
+            raise HTTPException(422, "Cannot quote this coin. No payment started. Choose another method.") from exc
+
     svc = build_invoice_service(db)
     invoice = svc.create_invoice(
         owner.id,
@@ -1731,7 +1748,7 @@ async def create_store_order(
         if coin:
             if not held:
                 raise PaymentInitError("Buyer protection is not ready for this order.", 409)
-            reserve_bitnob_checkout(db, invoice, owner, asset=coin)
+            reserve_bitnob_checkout(db, invoice, owner, asset=coin, deposit_rate=deposit_rate)
             pay = {"authorization_url": f"{settings.FRONTEND_URL}/pay/{invoice.invoice_id}"}
         else:
             pay = await start_invoice_payment(db, invoice, owner, hold=held, charge_amount_kobo=charge_kobo)

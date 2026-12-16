@@ -436,6 +436,7 @@ def get_invoice_quota(current_user_id: CurrentUserDep, data_owner_id: DataOwnerD
     purchase_url = "/invoices/purchase-pack" if not can_create else None
 
     return schemas.InvoiceQuotaOut(
+        wallet_balance_kobo=int(gate.user.wallet_balance_kobo or 0) if current_user_id == data_owner_id else None,
         invoice_balance=invoice_balance,
         current_plan=plan.value,
         can_create=can_create,

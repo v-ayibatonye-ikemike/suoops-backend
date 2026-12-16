@@ -443,6 +443,11 @@ class PDFService:
         c.setFillColorRGB(0.059, 0.118, 0.09)
         c.drawString(50, y, "Development Levy")
         c.drawRightString(page_w - 60, y, f"₦{float(report.levy_amount or 0):,.2f}")
+        y -= 16
+        c.setFont("Helvetica", 8)
+        c.drawString(50, y, report.income_summary)
+        y -= 12
+        c.drawString(50, y, "Based on recorded period profit only. Not a tax bill.")
         y -= 26
 
         # ── VAT Summary ──

@@ -312,10 +312,11 @@ class InvoiceVerificationOut(BaseModel):
 class InvoiceQuotaOut(BaseModel):
     """Invoice quota information for the authenticated user.
 
-    NEW BILLING MODEL: Uses invoice_balance (purchased invoices) instead of monthly limits.
+    The owner wallet covers transaction fees. Legacy counts are approximate.
     """
 
-    invoice_balance: int = Field(description="Remaining invoices available to create")
+    wallet_balance_kobo: int | None = None
+    invoice_balance: int = Field(description="Legacy estimate at the minimum fee")
     total_invoices: int = Field(
         default=0, description="Total revenue invoices the user has created (drives onboarding activation)"
     )

@@ -90,6 +90,7 @@
   <table>
     <tr><th style="width:55%">Tax Type</th><th>Amount (₦)</th></tr>
     <tr><td>Development Levy</td><td>{{ '{:,.2f}'.format((report.levy_amount or 0)|float) }}</td></tr>
+    <tr><td colspan="2">{{ report.income_summary }} Based on recorded period profit only. Not a tax bill.</td></tr>
   </table>
 
   <h2 class="section-title">VAT Summary</h2>

@@ -8,7 +8,6 @@ Requires STARTER or PRO plan for access.
 from __future__ import annotations
 
 import logging
-from decimal import Decimal
 from io import StringIO
 from typing import Literal
 
@@ -85,7 +84,6 @@ def generate_tax_report(
         from app.services.tax_reporting.computations import (
             compute_expense_evidence_breakdown,
             compute_expenses_by_date_range,
-            compute_personal_income_tax,
             compute_revenue_by_date_range,
         )
 
@@ -96,12 +94,7 @@ def generate_tax_report(
         expense_breakdown = compute_expense_evidence_breakdown(db, current_user_id, report.start_date, report.end_date)
         cogs_amount = float(report.cogs_amount or 0)
 
-        # Always use fresh-computed profit for consistency with revenue/expenses
-        # This prevents stale cached assessable_profit from disagreeing with
-        # freshly computed revenue/expenses.
-        fresh_profit = max(total_revenue - total_expenses - cogs_amount, 0.0)
-        fresh_pit = compute_personal_income_tax(Decimal(str(fresh_profit)))
-        fresh_pit_amount = float(fresh_pit["pit_amount"])
+        fresh_profit = float(report.assessable_profit)
 
         # Always generate PDF on-demand if not present
         # (ensures PDF is available for download button)
@@ -128,13 +121,13 @@ def generate_tax_report(
         user = db.query(models.User).filter(models.User.id == current_user_id).first()
         user_plan = user.plan.value if user else "free"
 
-        annual_revenue_estimate = _estimate_annual_revenue(
-            total_revenue,
-            period_type,
-        )
-        alerts = _generate_tax_alerts(user_plan, annual_revenue_estimate)
-        pit_band_info = _get_pit_band_info(fresh_profit)
-        is_cit_eligible = user_plan in ("pro", "business")
+        from app.services.tax_identity import get_identity
+
+        identity = get_identity(db, current_user_id, year)
+        annual_revenue_estimate = float(identity["turnover"])
+        alerts = [{"type": "tax_profile", "severity": "warning", "message": text} for text in identity["alerts"]]
+        pit_band_info = _get_pit_band_info(fresh_profit) if report.pit_amount is not None else None
+        is_cit_eligible = report.regime == "CIT"
 
         # Debug: Get invoice counts for troubleshooting
         invoice_debug = _get_invoice_debug_info(db, current_user_id, report.start_date, report.end_date, basis)
@@ -158,8 +151,10 @@ def generate_tax_report(
             "cogs_amount": cogs_amount,
             "assessable_profit": fresh_profit,
             "levy_amount": float(report.levy_amount or 0),
-            "pit_amount": fresh_pit_amount,
-            "cit_amount": float(report.cit_amount or 0) if is_cit_eligible else 0,
+            "regime": report.regime,
+            "cit_mode": report.cit_mode,
+            "pit_amount": report.pit_amount,
+            "cit_amount": report.cit_amount,
             "vat_collected": float(report.vat_collected or 0),
             "taxable_sales": float(report.taxable_sales or 0),
             "zero_rated_sales": float(report.zero_rated_sales or 0),
@@ -282,7 +277,7 @@ def download_tax_report_csv_by_id(
         force_regenerate=True,
     )
 
-    csv_data = _generate_csv_content(refreshed, basis)
+    csv_data = _generate_csv_content(refreshed, basis, db)
     filename = _generate_csv_filename(report, basis)
     key = f"tax-reports/{current_user_id}/{filename}"
     url = s3_client.upload_bytes(csv_data, key, content_type="text/csv")
@@ -451,7 +446,7 @@ def _get_pit_band_info(profit: float) -> str:
     return "25% band (>₦50M)"
 
 
-def _generate_csv_content(report: MonthlyTaxReport, basis: str) -> bytes:
+def _generate_csv_content(report: MonthlyTaxReport, basis: str, db: Session) -> bytes:
     """Generate CSV content from report."""
     buf = StringIO()
     headers = [
@@ -471,7 +466,12 @@ def _generate_csv_content(report: MonthlyTaxReport, basis: str) -> bytes:
         "zero_rated_sales",
         "exempt_sales",
         "generated_at",
+        "income_estimate_on_recorded_profit",
     ]
+    from app.services.tax_reporting.computations import compute_expenses_by_date_range, compute_revenue_by_date_range
+
+    revenue = compute_revenue_by_date_range(db, report.user_id, report.start_date, report.end_date, basis)
+    expenses = compute_expenses_by_date_range(db, report.user_id, report.start_date, report.end_date)
     buf.write(",".join(headers) + "\n")
 
     row = [
@@ -481,8 +481,8 @@ def _generate_csv_content(report: MonthlyTaxReport, basis: str) -> bytes:
         str(report.year) if report.year else "",
         f"{report.month:02d}" if report.month else "",
         basis,
-        "",  # total_revenue — computed on-the-fly, not stored on report
-        "",  # total_expenses — computed on-the-fly, not stored on report
+        f"{revenue:.2f}",
+        f"{expenses:.2f}",
         f"{float(report.cogs_amount or 0):.2f}",
         f"{float(report.assessable_profit or 0):.2f}",
         f"{float(report.levy_amount or 0):.2f}",
@@ -491,6 +491,7 @@ def _generate_csv_content(report: MonthlyTaxReport, basis: str) -> bytes:
         f"{float(report.zero_rated_sales or 0):.2f}",
         f"{float(report.exempt_sales or 0):.2f}",
         report.generated_at.isoformat() if report.generated_at else "",
+        f'"{report.income_summary}"',
     ]
     buf.write(",".join(row) + "\n")
 

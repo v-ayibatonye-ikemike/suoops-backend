@@ -12,15 +12,24 @@ from typing import Optional
 from sqlalchemy.orm import Session
 
 from app.models.tax_models import MonthlyTaxReport
+from app.services.tax_identity import get_identity
 from app.services.tax_service import TaxProfileService
 
 from .computations import (
     compute_actual_profit_by_date_range,
-    compute_company_income_tax,
     compute_personal_income_tax,
 )
 from .inventory_integration import get_inventory_cogs
 from .period_utils import calculate_period_range
+
+
+def income_estimates(identity: dict, profit: Decimal) -> tuple[Decimal | None, Decimal | None]:
+    base = max(Decimal(0), profit)
+    if identity["regime"] == "PIT":
+        return compute_personal_income_tax(base)["pit_amount"], None
+    if identity["regime"] == "CIT" and identity["cit_mode"] in ("standard", "scenarios"):
+        return None, (base * Decimal("0.30")).quantize(Decimal("0.01"))
+    return None, None
 
 logger = logging.getLogger(__name__)
 
@@ -117,8 +126,8 @@ class TaxReportingService:
             .first()
         )
 
-        if existing and not force_regenerate:
-            return existing
+        # A period alone is not a cache key: basis, receipts and declarations can change.
+        identity = get_identity(self.db, user_id, year or start_date.year)
 
         # Get COGS data from inventory FIRST (needed for profit calculation)
         cogs_data = self._get_inventory_cogs(user_id, start_date, end_date)
@@ -143,16 +152,22 @@ class TaxReportingService:
 
         levy = self.compute_development_levy(user_id, profit)
 
-        # Calculate Personal Income Tax (PIT) on profit
-        pit_calc = compute_personal_income_tax(profit)
-        pit_amount = pit_calc["pit_amount"]
-
-        # Calculate Company Income Tax (CIT) for PRO+ plans
-        cit_data = self._compute_cit_data(user_id, profit, start_date, end_date)
-        cit_amount = cit_data.get("cit_amount", Decimal("0"))
+        if identity["regime"] == "PIT" and period_type != "year":
+            pit_amount, cit_amount = None, None
+        else:
+            pit_amount, cit_amount = income_estimates(identity, profit)
 
         # Get VAT data
         vat_data = self._compute_vat_data(user_id, start_date, end_date, basis)
+
+        # Equal net profit can mask changes to both gross amounts in the PDF.
+        from app.services.tax_reporting.computations import (
+            compute_expenses_by_date_range,
+            compute_revenue_by_date_range,
+        )
+
+        revenue = compute_revenue_by_date_range(self.db, user_id, start_date, end_date, basis)
+        expenses = compute_expenses_by_date_range(self.db, user_id, start_date, end_date)
 
         # Create or update report
         if not existing:
@@ -173,56 +188,14 @@ class TaxReportingService:
         else:
             report = self._update_report(existing, profit, levy, pit_amount, cit_amount, vat_data, cogs_data)
 
+        report.regime = identity["regime"]
+        report.cit_mode = identity["cit_mode"]
+        report.pdf_basis_totals = f"{basis}:{revenue:.2f}:{expenses:.2f}"
+        if force_regenerate or self.db.is_modified(report, include_collections=False):
+            report.pdf_url = None
         self.db.commit()
         self.db.refresh(report)
         return report
-
-    def _compute_cit_data(
-        self,
-        user_id: int,
-        profit: Decimal,
-        start_date: date,
-        end_date: date,
-    ) -> dict:
-        """Compute Company Income Tax (CIT) for PRO plan."""
-        from app.models.models import SubscriptionPlan, User
-
-        user = self.db.query(User).filter(User.id == user_id).first()
-        user_plan = user.plan if user else SubscriptionPlan.FREE
-
-        # CIT is only calculated for PRO plan
-        is_cit_eligible = user_plan == SubscriptionPlan.PRO
-
-        if not is_cit_eligible:
-            return {
-                "cit_amount": Decimal("0"),
-                "development_levy": Decimal("0"),
-                "company_size": "n/a",
-                "notes": "CIT guidance is included; confirm obligations with a qualified adviser",
-            }
-
-        # Get annual turnover estimate (for company size classification)
-        # Estimate based on current period profit (annualized)
-        days_in_period = (end_date - start_date).days + 1
-        annual_turnover = (profit / days_in_period * 365) if days_in_period > 0 else profit * 12
-
-        # Get tax profile for capital allowances if available
-        from app.models.tax_models import TaxProfile
-
-        tax_profile = self.db.query(TaxProfile).filter(TaxProfile.user_id == user_id).first()
-        capital_allowances = None
-        if tax_profile and tax_profile.fixed_assets:
-            # Simplified: assume 25% depreciation on fixed assets per year
-            annual_allowance = float(tax_profile.fixed_assets) * 0.25
-            capital_allowances = Decimal(str(annual_allowance * days_in_period / 365))
-
-        cit_calc = compute_company_income_tax(
-            profit=profit,
-            annual_turnover=Decimal(str(annual_turnover)),
-            capital_allowances=capital_allowances,
-        )
-
-        return cit_calc
 
     def _compute_vat_data(
         self,
@@ -308,8 +281,8 @@ class TaxReportingService:
         month: Optional[int],
         profit: Decimal,
         levy: dict,
-        pit_amount: Decimal,
-        cit_amount: Decimal,
+        pit_amount: Decimal | None,
+        cit_amount: Decimal | None,
         vat_data: dict,
         cogs_data: dict,
     ) -> MonthlyTaxReport:
@@ -342,8 +315,8 @@ class TaxReportingService:
         report: MonthlyTaxReport,
         profit: Decimal,
         levy: dict,
-        pit_amount: Decimal,
-        cit_amount: Decimal,
+        pit_amount: Decimal | None,
+        cit_amount: Decimal | None,
         vat_data: dict,
         cogs_data: dict,
     ) -> MonthlyTaxReport:
@@ -359,8 +332,6 @@ class TaxReportingService:
         report.cogs_amount = cogs_data.get("cogs_amount", Decimal(0))
         report.inventory_purchases = cogs_data.get("purchases_amount", Decimal(0))
         report.inventory_value = cogs_data.get("current_inventory_value", Decimal(0))
-        # Clear old PDF so it gets regenerated with the latest template
-        report.pdf_url = None
         return report
 
     def generate_monthly_report(

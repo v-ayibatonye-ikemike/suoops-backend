@@ -1994,7 +1994,6 @@ class WhatsAppHandler:
 
             profit = float(report.assessable_profit or 0)
             levy = float(report.levy_amount or 0)
-            pit = float(report.pit_amount or 0)
             vat = float(report.vat_collected or 0)
 
             msg = (
@@ -2002,17 +2001,13 @@ class WhatsAppHandler:
                 "━━━━━━━━━━━━━━━━━━━━━\n\n"
                 f"💰 Assessable Profit: {fmt(profit)}\n"
                 f"📋 Dev Levy: {fmt(levy)}\n"
-                f"🏛️ Personal Income Tax: {fmt(pit)}\n"
+                f"{report.income_summary}\n"
             )
-
-            if float(report.cit_amount or 0) > 0:
-                msg += f"🏢 Company Income Tax: {fmt(report.cit_amount)}\n"
 
             if vat > 0:
                 msg += f"💵 VAT Collected: {fmt(vat)}\n"
 
-            total_tax = levy + pit + float(report.cit_amount or 0)
-            msg += f"\n📌 *Total Tax Liability: {fmt(total_tax)}*\n\n"
+            msg += "\nBased on recorded period profit only. Not a tax bill.\n"
 
             # Send text summary first
             self.client.send_text(sender, msg)

@@ -196,8 +196,10 @@ class TaxReportOut(BaseModel):
     cogs_amount: float
     assessable_profit: float
     levy_amount: float
-    pit_amount: float
-    cit_amount: float
+    regime: str
+    cit_mode: str
+    pit_amount: float | None
+    cit_amount: float | None
     vat_collected: float
     taxable_sales: float
     zero_rated_sales: float
@@ -207,7 +209,7 @@ class TaxReportOut(BaseModel):
     user_plan: str
     is_vat_eligible: bool
     is_cit_eligible: bool
-    pit_band_info: str
+    pit_band_info: str | None
     alerts: list[TaxAlertItem]
     annual_revenue_estimate: float
 

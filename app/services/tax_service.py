@@ -16,48 +16,19 @@ from typing import Dict, Optional
 
 from sqlalchemy.orm import Session
 
-from app.models.tax_models import BusinessSize, MonthlyTaxReport, TaxProfile
+from app.models.tax_models import MonthlyTaxReport, TaxProfile
 from app.services.merchant_payment_policy import business_matches
+from app.services.tax_identity import analytics_size, current_size
 
 logger = logging.getLogger(__name__)
 
 
 class BusinessClassifier:
-    """
-    Business size classification (SRP: Classification logic only).
-
-    Based on Nigeria Tax Act 2025 (NTA 2025) effective January 1, 2026:
-    - Small: Turnover ≤ ₦100M (EXEMPT from CIT - 0%)
-    - Medium: ₦100M < Turnover ≤ ₦250M (20% CIT)
-    - Large: Turnover > ₦250M (30% CIT)
-
-    Note: VAT exemption threshold remains at ₦25M separately.
-    Small businesses owned by individuals may pay Personal Income Tax (PIT)
-    using progressive rates instead of Company Income Tax (CIT).
-    """
-
-    SMALL_TURNOVER_THRESHOLD = Decimal("100000000")  # ₦100M (NTA 2025)
-    SMALL_ASSETS_THRESHOLD = Decimal("250000000")  # ₦250M
-    MEDIUM_TURNOVER_THRESHOLD = Decimal("250000000")  # ₦250M (medium/large boundary)
+    """Compatibility adapter; assets never determine analytics size."""
 
     @classmethod
     def classify(cls, turnover: Decimal, assets: Decimal) -> str:
-        """
-        Classify business size based on assumed criteria.
-
-            Args:
-                turnover: Annual turnover in Naira
-                assets: Total fixed assets in Naira
-
-            Returns:
-                BusinessSize enum value (small/medium/large)
-        """
-        if turnover <= cls.SMALL_TURNOVER_THRESHOLD and assets <= cls.SMALL_ASSETS_THRESHOLD:
-            return BusinessSize.SMALL
-        elif turnover < cls.MEDIUM_TURNOVER_THRESHOLD:
-            return BusinessSize.MEDIUM
-        else:
-            return BusinessSize.LARGE
+        return analytics_size(turnover)
 
 
 class TaxProfileService:
@@ -189,15 +160,15 @@ class TaxProfileService:
 
         return {
             "user_id": user_id,
-            "business_size": profile.business_size,
-            "is_small_business": profile.is_small_business,
+            "business_size": current_size(self.db, user_id),
+            "is_small_business": None,
             "classification": {
                 "annual_turnover": float(profile.annual_turnover),
                 "fixed_assets": float(profile.fixed_assets),
                 "small_business_threshold": {"turnover": 100_000_000, "assets": 250_000_000},
-                "meets_small_criteria": profile.is_small_business,
+                "meets_small_criteria": None,
             },
-            "tax_rates": profile.tax_rates,
+            "tax_rates": {"VAT": profile.tax_rates["VAT"]},
             "registration": {
                 "tin": profile.tin,
                 "tin_verified": profile.tin_verified or False,
@@ -212,29 +183,10 @@ class TaxProfileService:
                 "cac_verified": bool(profile.cac_verified and business_matches(profile.user)),
                 "cac_registered_name": profile.cac_registered_name,
             },
-            "tax_benefits": self._get_tax_benefits(profile),
+            "tax_benefits": {"note": "Analytics size does not establish tax exemptions."},
         }
 
     # Monthly report & assessment moved to tax_reporting_service.TaxReportingService
-
-    def _get_tax_benefits(self, profile: TaxProfile) -> Dict:
-        """Get list of applicable tax benefits based on classification"""
-        if profile.is_small_business:
-            return {
-                "company_income_tax": "EXEMPT (₦0)",
-                "capital_gains_tax": "EXEMPT (₦0)",
-                "development_levy": "EXEMPT (₦0)",
-                "vat": "APPLICABLE (7.5%)",
-                "annual_savings": "Estimated ₦2M-10M (depending on profits)",
-            }
-        else:
-            return {
-                "company_income_tax": "25% on profits",
-                "capital_gains_tax": "30% on capital gains",
-                "development_levy": "4% on assessable profits",
-                "vat": "7.5% standard rate",
-                "note": "Consider optimizing business structure for tax efficiency",
-            }
 
     # ---------------- Compliance & Eligibility (merged from legacy service) -----------------
 
@@ -244,34 +196,18 @@ class TaxProfileService:
     def check_small_business_eligibility(self, user_id: int) -> Dict[str, object]:
         """Return detailed small business eligibility info (unified schema)."""
         profile = self.get_or_create_profile(user_id)
-        is_eligible = profile.is_small_business
-        turnover_remaining = self.SMALL_BUSINESS_TURNOVER_LIMIT - profile.annual_turnover
-        assets_remaining = self.SMALL_BUSINESS_ASSETS_LIMIT - profile.fixed_assets
-        benefits = []
-        if is_eligible:
-            benefits = [
-                "0% Company Income Tax (CIT)",
-                "0% Capital Gains Tax (CGT)",
-                "0% Development Levy",
-                "Simplified filing requirements",
-                "Reduced compliance burden",
-            ]
         return {
-            "eligible": is_eligible,
-            "business_size": profile.business_size,
+            "eligible": None,
+            "business_size": current_size(self.db, user_id),
             "current_turnover": float(profile.annual_turnover),
             "turnover_limit": float(self.SMALL_BUSINESS_TURNOVER_LIMIT),
-            "turnover_remaining": float(turnover_remaining) if is_eligible else 0,
+            "turnover_remaining": None,
             "current_assets": float(profile.fixed_assets),
             "assets_limit": float(self.SMALL_BUSINESS_ASSETS_LIMIT),
-            "assets_remaining": float(assets_remaining) if is_eligible else 0,
-            "tax_rates": profile.tax_rates,
-            "benefits": benefits,
-            "approaching_limit": (
-                (turnover_remaining < Decimal("10000000")) or (assets_remaining < Decimal("25000000"))
-            )
-            if is_eligible
-            else False,
+            "assets_remaining": None,
+            "tax_rates": {"VAT": profile.tax_rates["VAT"]},
+            "benefits": [],
+            "approaching_limit": None,
         }
 
     def get_compliance_summary(self, user_id: int) -> Dict[str, object]:
@@ -305,8 +241,8 @@ class TaxProfileService:
             "compliance_score": compliance_score,
             "requirements": requirements,
             "next_actions": next_actions,
-            "business_size": profile.business_size,
-            "small_business_benefits": profile.is_small_business,
+            "business_size": current_size(self.db, user_id),
+            "small_business_benefits": None,
             "last_check": profile.last_compliance_check.isoformat() if profile.last_compliance_check else None,
         }
 

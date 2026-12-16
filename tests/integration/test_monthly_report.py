@@ -135,3 +135,6 @@ def test_monthly_report_regeneration_retains_pdf_url():
         force_regenerate=False,
     )
     assert regenerated.pdf_url == "http://example.com/report.pdf"
+    assert service.generate_monthly_report(2, year, month, basis="all").pdf_url is None
+    service.attach_report_pdf(regenerated, "http://example.com/all.pdf")
+    assert service.generate_monthly_report(2, year, month, basis="all", force_regenerate=True).pdf_url is None

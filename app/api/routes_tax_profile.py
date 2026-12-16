@@ -3,23 +3,66 @@ Tax features require PRO plan.
 """
 
 from decimal import Decimal
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from sqlalchemy.orm import Session
 
 from app.api.routes_auth import get_current_user_id
 from app.core.exceptions import ServiceUnavailableError
 from app.db.session import get_db
+from app.models.models import User
+from app.models.tax_models import AnnualTaxIdentity
 from app.services.fastcac_service import (
     verification_options,
     verify_business_cac,
 )
+from app.services.tax_identity import get_identity
 from app.services.tax_service import TaxProfileService
 from app.utils.feature_gate import require_plan_feature
 
 router = APIRouter(prefix="/tax", tags=["tax-profile"])
+
+Money = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=2, allow_inf_nan=False)]
+Year = Annotated[int, Query(ge=2020, le=2100)]
+
+
+class IdentityUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    entity: Literal["individual", "sole_proprietor", "partnership", "ltd", "plc", "other", "unknown"] = "unknown"
+    external_turnover: Money = Decimal(0)
+    fixed_assets: Money | None = None
+    professional_services: StrictBool | None = None
+    declared_turnover: Money | None = None
+
+
+@router.get("/identity")
+def read_identity(year: Year, current_user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db)):
+    return get_identity(db, current_user_id, year)
+
+
+@router.put("/identity")
+def update_identity(
+    year: Year, data: IdentityUpdate,
+    current_user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db),
+):
+    # Lock an existing parent even on first declaration for this year.
+    db.query(User.id).filter_by(id=current_user_id).with_for_update().one()
+    annual = db.get(AnnualTaxIdentity, (current_user_id, year))
+    if annual is None:
+        annual = AnnualTaxIdentity(user_id=current_user_id, year=year)
+        db.add(annual)
+    else:
+        annual.confirmed_size = get_identity(db, current_user_id, year)["size"]
+    for field, value in data.model_dump(exclude_unset=True).items():
+        setattr(annual, field, value)
+    db.flush()
+    result = get_identity(db, current_user_id, year)
+    if not annual.confirmed_size:
+        annual.confirmed_size = result["size"]
+    db.commit()
+    return result
 
 
 class TaxProfileUpdate(BaseModel):

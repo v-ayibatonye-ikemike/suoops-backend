@@ -47,6 +47,18 @@ def _seed(db):
     return issuer, inv
 
 
+def test_invoice_quota_returns_exact_wallet_only_to_owner(db_session):
+    from app.api.routes_invoice import get_invoice_quota
+
+    issuer, _ = _seed(db_session)
+    issuer.wallet_balance_kobo = 24999
+    db_session.commit()
+    quota = get_invoice_quota(issuer.id, issuer.id, db_session)
+    assert quota.can_create
+    assert quota.model_dump()["wallet_balance_kobo"] == 24999
+    assert get_invoice_quota(issuer.id + 1, issuer.id, db_session).wallet_balance_kobo is None
+
+
 @pytest.mark.asyncio
 async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeypatch):
     from app.services import invoice_payment_service as payments
@@ -57,7 +69,7 @@ async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeyp
     monkeypatch.setattr(payments.settings, "BITNOB_LIVE_CHECKOUT_ENABLED", True)
     monkeypatch.setattr(payments, "merchant_uses_platform_balance", lambda _: True)
     with patch("app.services.merchant_payment_policy.merchant_verified", return_value=True):
-        reference = reserve_bitnob_checkout(db_session, invoice, issuer)
+        reference = reserve_bitnob_checkout(db_session, invoice, issuer, deposit_rate=Decimal("1500"))
         assert reserve_bitnob_checkout(db_session, invoice, issuer) == reference
     with patch("app.services.collections.get_collection_provider_named") as provider:
         with pytest.raises(PaymentInitError, match="reserved for USDT"):

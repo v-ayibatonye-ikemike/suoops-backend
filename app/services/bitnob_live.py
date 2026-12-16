@@ -374,8 +374,12 @@ def fetch_deposit_rate(
     return Decimal(rate)
 
 
+def supported_deposit_total(amount_kobo: int) -> bool:
+    return 50_000 <= amount_kobo <= 1_000_000_000 and amount_kobo % 100 == 0
+
+
 def estimate_deposit_units(amount_kobo: int, asset: str, rate: Decimal) -> int:
-    if not 50_000 <= amount_kobo <= 1_000_000_000 or amount_kobo % 100 or rate <= 0:
+    if not supported_deposit_total(amount_kobo) or rate <= 0:
         raise BitnobLiveError("Deposit estimate requires a supported whole-naira amount and positive rate.")
     precision = _asset_spec(asset).network_precision
     units = int((Decimal(amount_kobo).scaleb(precision - 2) / rate).to_integral_value(rounding=ROUND_CEILING))
@@ -394,7 +398,7 @@ def fetch_crypto_quote(
     config: BaseAppSettings, amount_kobo: int, asset: str, *, transport: httpx.BaseTransport | None = None,
 ) -> UsdtQuote:
     _asset_spec(asset)
-    if not 50_000 <= amount_kobo <= 1_000_000_000 or amount_kobo % 100:
+    if not supported_deposit_total(amount_kobo):
         raise BitnobLiveError("Bitnob quote requires whole naira within the supported trade range.")
     credentials = _client_credentials(config)
     terms: dict[str, object] = {

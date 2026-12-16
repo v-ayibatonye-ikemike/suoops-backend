@@ -196,7 +196,9 @@ def check_usdt_collection(db: Session, invoice, kobo: int):
     return seller
 
 
-def reserve_bitnob_checkout(db: Session, invoice, issuer, *, asset: str = "USDT") -> str:
+def reserve_bitnob_checkout(
+    db: Session, invoice, issuer, *, asset: str = "USDT", deposit_rate: Decimal | None = None,
+) -> str:
     from app.models import models
     from app.services.merchant_payment_policy import merchant_verified
     from app.utils.invoice_assets import checkout_assets, reserved_asset
@@ -246,6 +248,18 @@ def reserve_bitnob_checkout(db: Session, invoice, issuer, *, asset: str = "USDT"
         ):
             db.rollback()
             raise PaymentInitError("This invoice needs payment review before crypto checkout.", 409)
+        from app.services.bitnob_live import BitnobLiveError, estimate_deposit_units
+
+        total = escrow.gross_kobo + escrow.fee_kobo + (escrow.delivery_fee_kobo or 0)
+        try:
+            if deposit_rate is None:
+                raise BitnobLiveError("Missing pre-reservation rate.")
+            estimate_deposit_units(total, asset, deposit_rate)
+        except BitnobLiveError as exc:
+            db.rollback()
+            raise PaymentInitError(
+                "This coin is unavailable for this total. Choose another payment method.", 422,
+            ) from exc
     reference = f"SUOOPS-{asset}-{uuid.uuid4().hex}"
     locked.bitnob_checkout_reference = reference
     db.commit()
