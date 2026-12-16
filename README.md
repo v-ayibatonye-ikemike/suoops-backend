@@ -20,6 +20,12 @@ record or retry with another reference. For ambiguous results, reconcile against
 Paystack and the company bank statement. Remove the test account setting after
 the run. A successful test does not prove that card collections settle to balance.
 
+## Customer invoice delivery
+
+Revenue invoice PDFs use a single link and matching QR code to `/pay/{invoice_id}`.
+Keep bank details and payment instructions on live checkout, not in PDFs, email or WhatsApp.
+Only pending invoices invite payment. Receipt QR codes still open `/verify/{invoice_id}`.
+
 ## Stack
 FastAPI, SQLAlchemy, PostgreSQL, Redis (tasks), Celery, ReportLab (PDF), Paystack (payment abstraction), S3-compatible storage.
 

@@ -207,7 +207,7 @@
       {% endif %}
       <div class="meta-item">
         <div class="meta-label">Status</div>
-        <div class="meta-value">{{ invoice.status.upper() }}</div>
+        <div class="meta-value">{{ invoice.status.replace('_', ' ').upper() }}</div>
       </div>
     </div>
 
@@ -276,51 +276,20 @@
       </div>
 
       <!-- Payment Box -->
-      {% if bank_details and (bank_details.bank_name or bank_details.account_number) %}
-      <div class="payment-box">
-        <div class="pay-title">&#x1F4B3; Payment Instructions</div>
-        <div class="payment-grid">
-          {% if bank_details.bank_name %}
-          <div>
-            <div class="pay-label">Bank</div>
-            <div class="pay-value">{{ bank_details.bank_name }}</div>
-          </div>
-          {% endif %}
-          {% if bank_details.account_number %}
-          <div>
-            <div class="pay-label">Account Number</div>
-            <div class="pay-value">{{ bank_details.account_number }}</div>
-          </div>
-          {% endif %}
-          {% if bank_details.account_name %}
-          <div>
-            <div class="pay-label">Account Name</div>
-            <div class="pay-value">{{ bank_details.account_name }}</div>
-          </div>
-          {% endif %}
+      {% if customer_portal_url %}
+      {% set pending = invoice.status == 'pending' %}
+      <div class="payment-box" style="display:flex; align-items:center; break-inside:avoid">
+        <div style="flex:1">
+          <div class="pay-title">SuoOps &middot; {{ 'Payment options' if pending else 'Invoice status' }}</div>
+          <p style="font-size:12px; color:#23473c">
+            Tap below{% if qr_code %} or scan the code{% endif %} to check the latest status{% if pending %} and choose a payment method{% endif %}.
+            {% if invoice.status == 'awaiting_confirmation' %}Please don’t pay again.{% endif %}
+          </p>
+          <a href="{{ customer_portal_url }}" class="confirm-cta" style="background:#076449; color:white">{{ 'View invoice & pay' if pending else 'View invoice status' }}</a>
         </div>
-        {% if customer_portal_url %}
-        <a href="{{ customer_portal_url }}" class="confirm-cta" target="_blank" rel="noopener">
-          &#x2713; I've Paid &mdash; Confirm Transfer
-        </a>
+        {% if qr_code %}
+        <img src="{{ qr_code }}" alt="Open invoice on SuoOps" style="width:108px;height:108px;margin-left:18px" />
         {% endif %}
-      </div>
-      {% elif online_payments_enabled and customer_portal_url %}
-      <div class="payment-box">
-        <div class="pay-title">&#x1F4B3; Pay online</div>
-        <div class="payment-grid">
-          <div>
-            <div class="pay-value">Pay securely by card or bank transfer at the payment portal below &mdash; it confirms automatically.</div>
-          </div>
-        </div>
-        <a href="{{ customer_portal_url }}" class="confirm-cta" target="_blank" rel="noopener">
-          &#x1F4B3; Pay this invoice online
-        </a>
-      </div>
-      {% else %}
-      <div class="payment-warning">
-        <div class="warn-title">&#x26A0;&#xFE0F; Payment Details Missing</div>
-        <p>Bank transfer details haven't been configured. Contact the business directly for payment instructions.</p>
       </div>
       {% endif %}
 
@@ -338,7 +307,7 @@
       {% endif %}
 
       <!-- Verify (QR + text grouped) + Thank You -->
-      {% if qr_code %}
+      {% if qr_code and not customer_portal_url %}
       <div class="bottom-row">
         <div class="verify-card">
           <img src="{{ qr_code }}" alt="QR verification" />
@@ -349,11 +318,6 @@
         </div>
         <div class="thank-you">
           Thank you for your business!
-          {% if customer_portal_url %}
-          <br/>Payment Portal: <a href="{{ customer_portal_url }}">{{ customer_portal_url }}</a>
-          {% else %}
-          <br/>After making payment, please notify us and your receipt will be sent automatically.
-          {% endif %}
         </div>
       </div>
       {% endif %}
@@ -361,13 +325,8 @@
 
     <!-- Footer -->
     <div class="invoice-footer">
-      {% if not qr_code %}
+      {% if customer_portal_url or not qr_code %}
       <div>Thank you for your business!</div>
-      {% if customer_portal_url %}
-      <div>Payment Portal: <a href="{{ customer_portal_url }}">{{ customer_portal_url }}</a></div>
-      {% else %}
-      <div>After making payment, please notify us and your receipt will be sent automatically.</div>
-      {% endif %}
       {% endif %}
       <div class="footer-note">VAT details are provisional and subject to regulatory updates. Powered by SuoOps.</div>
     </div>

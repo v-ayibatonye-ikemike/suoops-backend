@@ -12,8 +12,8 @@ import aiosmtplib
 import httpx
 
 from app.core.config import settings
-from app.utils.invoice_money import display_total
 from app.utils.email_content import add_html_alternative
+from app.utils.invoice_money import display_total
 from app.utils.smtp import email_api_enabled, send_email_message
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -53,24 +53,16 @@ async def send_invoice_email(
         body = f"""
 Hello {invoice.customer.name if invoice.customer else 'Customer'},
 
-Your invoice {invoice.invoice_id} for {display_total(invoice)} has been generated.
-
 Invoice Details:
 - Invoice ID: {invoice.invoice_id}
 - Amount: {display_total(invoice)}
-- Status: {invoice.status.upper()}
+- Status: {invoice.status.replace('_', ' ').title()}
 {f"- Due Date: {invoice.due_date.strftime('%B %d, %Y')}" if invoice.due_date else ""}
 
-📌 Click here to make payment:
+{"View invoice & pay" if invoice.status == "pending" else "View invoice status"}:
 {payment_link}
 
-On the payment page you can:
-- View bank name, account number, and account name
-- Use one-click "Copy" buttons or copy all details at once
-- Notify the business after you've made the transfer
-
-After you complete the transfer, tap "I've sent the transfer" on that page
-so the business can confirm and your receipt will be issued.
+Check the latest status before paying. If you already paid, please don't pay again.
 
 Please find your invoice attached as a PDF.
 
