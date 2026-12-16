@@ -11,9 +11,9 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app import metrics
 from app.core.exceptions import InvalidInvoiceStatusError, InvoiceNotFoundError
 from app.models import models
-from app.utils.invoice_money import display_total
 from app.utils.async_utils import run_async
 from app.utils.invoice_delivery import invoice_has_contact, is_online_only
+from app.utils.invoice_money import display_total
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +156,33 @@ class InvoiceStatusMixin:
             return invoice
 
         cancelling = status == "cancelled" and not via_online and not bitnob_credit_verified
+        if invoice.online_fee_kobo is not None:
+            if previous_status != "pending":
+                raise ValueError("This online invoice is closed. Paid invoices require a refund.")
+            if cancelling:
+                from app.models.payment_models import PaymentStatus, PaymentTransaction
+
+                unresolved = self.db.query(PaymentTransaction.id).filter(
+                    PaymentTransaction.user_id == issuer_id,
+                    PaymentTransaction.payment_metadata["invoice_id"].as_string() == invoice.invoice_id,
+                    or_(
+                        PaymentTransaction.status.notin_([PaymentStatus.FAILED, PaymentStatus.CANCELLED]),
+                        PaymentTransaction.paid_at.isnot(None),
+                    ),
+                ).first()
+                escrow = self.db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).first()
+                if (
+                    unresolved or invoice.bitnob_checkout_reference or invoice.paid_at
+                    or (escrow and (escrow.status != "pending" or escrow.held_for_review or escrow.charge_reference))
+                ):
+                    raise ValueError("Checkout is unresolved. Contact support before cancelling.")
+                if escrow:
+                    escrow.status = "canceled"
+                invoice.pdf_url = None
+            elif status != "paid" or not via_online:
+                raise ValueError("Only a verified online payment can settle this invoice.")
+            else:
+                invoice.platform_fee_kobo = invoice.online_fee_kobo
         if cancelling and invoice.bitnob_checkout_reference:
             _close_unfunded_checkout(self.db, invoice)
         elif bitnob_credit_verified:
@@ -253,7 +280,9 @@ class InvoiceStatusMixin:
         if bitnob_credit_verified:
             from app.services.escrow_service import activate_escrow_on_payment
 
-            activate_escrow_on_payment(self.db, invoice, charge_reference=invoice.bitnob_checkout_reference, commit=False)
+            activate_escrow_on_payment(
+                self.db, invoice, charge_reference=invoice.bitnob_checkout_reference, commit=False
+            )
         self.db.commit()
 
         if invoice.paid_at and invoice.paid_at.tzinfo is None:
@@ -407,6 +436,8 @@ class InvoiceStatusMixin:
                 new_status="awaiting_confirmation",
             )
 
+        if invoice.online_fee_kobo is not None or invoice.issuer.online_payments_active:
+            raise ValueError("Only a verified online payment can settle this invoice.")
         previous_status = invoice.status
         invoice.status = "awaiting_confirmation"
         self.db.commit()
@@ -857,7 +888,7 @@ class InvoiceStatusMixin:
                 client.send_document(
                     user.phone,
                     invoice.pdf_url,
-                    f"Receipt_{invoice.invoice_id}.pdf",
+                    f"Receipt-{getattr(invoice, 'display_number', None) or invoice.invoice_id}.pdf",
                     f"🧾 Receipt for {customer_name} - {display_total(invoice)}",
                 )
 

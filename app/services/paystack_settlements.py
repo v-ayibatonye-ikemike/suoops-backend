@@ -1,13 +1,17 @@
 """Main-account settlement membership; Settle to Balance is an account setting."""
 
 import datetime as dt
+import logging
 from collections.abc import Iterator
 
 import httpx
 
 from app.services.collections.base import CollectionError
 from app.services.collections.paystack import _PAYSTACK_BASE, _headers
+from app.services.international_pricing import reconcile_charge
 from app.services.paystack_http import paystack_client
+
+logger = logging.getLogger(__name__)
 
 
 def _rows(client: httpx.Client, path: str, **params: str) -> Iterator[dict]:
@@ -47,6 +51,7 @@ def _eligible(row: dict) -> bool:
 
 def settled_charges(start: dt.date, end: dt.date) -> dict[tuple[str, str, int], int]:
     result: dict[tuple[str, str, int], int] = {}
+    seen: dict[tuple[str, str], tuple[int, int]] = {}
     try:
         with paystack_client(timeout=10) as client:
             params = {"from": start.isoformat(), "to": end.isoformat(), "subaccount": "none"}
@@ -58,10 +63,15 @@ def settled_charges(start: dt.date, end: dt.date) -> dict[tuple[str, str, int], 
                     if not _eligible(charge) or charge.get("split"):
                         continue
                     ref, amount = charge.get("reference"), charge.get("amount")
-                    if isinstance(ref, str) and ref.startswith("INVPAY-") and type(amount) is int and amount > 0:
-                        key = (ref, str(charge["id"]), amount)
-                        if result.setdefault(key, sid) != sid:
-                            raise CollectionError("Conflicting Paystack settlement membership")
+                    if not isinstance(ref, str) or not ref.startswith("INVPAY-"):
+                        continue
+                    identity = (ref, str(charge["id"]))
+                    if seen.setdefault(identity, (sid, amount)) != (sid, amount):
+                        raise CollectionError("Conflicting Paystack settlement membership")
+                    if reconcile_charge(charge.get("requested_amount", amount), amount, charge) is None:
+                        logger.warning("Inconsistent Paystack settlement amounts sid=%s charge=%s", sid, charge["id"])
+                        continue
+                    result[(*identity, amount)] = sid
     except (httpx.HTTPError, ValueError) as exc:
         raise CollectionError("Paystack settlement verification unavailable") from exc
     return result

@@ -436,6 +436,7 @@ def get_invoice_quota(current_user_id: CurrentUserDep, data_owner_id: DataOwnerD
     purchase_url = "/invoices/purchase-pack" if not can_create else None
 
     return schemas.InvoiceQuotaOut(
+        online_invoice_billing=gate.user.online_payments_active,
         wallet_balance_kobo=int(gate.user.wallet_balance_kobo or 0) if current_user_id == data_owner_id else None,
         invoice_balance=invoice_balance,
         current_plan=plan.value,
@@ -528,7 +529,8 @@ def _invoice_detail(db, invoice):
     detail = schemas.InvoiceOutDetailed.model_validate(invoice)
     if invoice.status == "cancelled":
         detail.checkout_closed = bool(
-            invoice.bitnob_checkout_reference or (invoice.currency == "USD" and checkout_reserved(db, invoice.id))
+            invoice.online_fee_kobo is not None or invoice.bitnob_checkout_reference
+            or (invoice.currency == "USD" and checkout_reserved(db, invoice.id))
         )
     return detail
 
@@ -604,7 +606,7 @@ def download_invoice_pdf(invoice_id: str, current_user_id: CurrentUserDep, data_
         return FileResponse(
             path=str(path),
             media_type="application/pdf",
-            filename=f"{invoice_id}.pdf",
+            filename=f"{invoice.display_number}.pdf",
         )
 
     # If it's an HTTP URL (S3), re-sign a FRESH presigned URL before redirecting —
@@ -787,7 +789,7 @@ async def initialize_invoice_pack_purchase(
     **Returns:**
     - authorization_url: Paystack checkout URL
     - reference: Payment reference for tracking
-    - amount: Total charged in Naira (tier + Paystack fee)
+    - amount: Tier amount in Naira before Paystack adds its processing fee
     - wallet_credit_naira: Amount credited to the wallet (the tier)
     """
     import uuid
@@ -796,7 +798,6 @@ async def initialize_invoice_pack_purchase(
 
     from app.core.config import settings
     from app.models.payment_models import PaymentProvider, PaymentStatus, PaymentTransaction
-    from app.services.payment_providers import calculate_amount_with_paystack_fee
     from app.services.paystack_http import paystack_async_client
     from app.utils.feature_gate import WALLET_TOPUP_TIERS
 
@@ -812,7 +813,6 @@ async def initialize_invoice_pack_purchase(
 
     # Customer covers the Paystack fee; the wallet is credited the full tier.
     wallet_credit_kobo = amount * 100
-    total_amount = int(calculate_amount_with_paystack_fee(amount))
 
     # Generate unique reference (INVPACK- so the webhook credits the wallet)
     reference = f"INVPACK-{current_user_id}-{uuid.uuid4().hex[:8].upper()}"
@@ -822,7 +822,7 @@ async def initialize_invoice_pack_purchase(
     transaction = PaymentTransaction(
         user_id=current_user_id,
         reference=reference,
-        amount=total_amount * 100,  # Store in kobo like other transactions
+        amount=wallet_credit_kobo,
         currency="NGN",
         provider=PaymentProvider.PAYSTACK,
         status=PaymentStatus.PENDING,
@@ -850,7 +850,7 @@ async def initialize_invoice_pack_purchase(
                 json={
                     "email": user.email
                     or (f"{user.phone}@suoops.com" if user.phone else f"user{current_user_id}@suoops.com"),
-                    "amount": int(total_amount * 100),  # Paystack expects kobo (includes fees)
+                    "amount": wallet_credit_kobo,
                     "reference": reference,
                     "callback_url": f"{settings.FRONTEND_URL}/dashboard/billing/success?reference={reference}",
                     "metadata": {
@@ -876,17 +876,16 @@ async def initialize_invoice_pack_purchase(
     auth_url = data["data"]["authorization_url"]
 
     logger.info(
-        "Wallet top-up payment initialized | user=%s credit_naira=%d charged_naira=%d ref=%s",
+        "Wallet top-up payment initialized | user=%s requested_naira=%d ref=%s",
         current_user_id,
         amount,
-        total_amount,
         reference,
     )
 
     return schemas.InvoicePackPurchaseInitOut(
         authorization_url=auth_url,
         reference=reference,
-        amount=total_amount,
+        amount=amount,
         invoices_to_add=0,
         wallet_credit_naira=amount,
     )

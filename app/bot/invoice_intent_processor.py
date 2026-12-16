@@ -826,7 +826,7 @@ class InvoiceIntentProcessor:
                 customer_phone,
                 customer_name,
                 business_name,
-                invoice.invoice_id,
+                getattr(invoice, "display_number", None) or invoice.invoice_id,
                 amount_text,
                 items_text,
                 payment_link,
@@ -910,7 +910,7 @@ class InvoiceIntentProcessor:
                         "type": "document",
                         "document": {
                             "link": pdf_url,
-                            "filename": f"Invoice_{invoice_id}.pdf",
+                            "filename": f"Invoice-{invoice_id}.pdf",
                         },
                     }
                 ],
@@ -957,7 +957,7 @@ class InvoiceIntentProcessor:
             self.client.send_document(
                 customer_phone,
                 invoice.pdf_url,
-                f"Invoice_{invoice.invoice_id}.pdf",
+                f"Invoice-{getattr(invoice, 'display_number', None) or invoice.invoice_id}.pdf",
                 f"Invoice {invoice.invoice_id} - {amount_text}",
             )
 
@@ -1064,7 +1064,7 @@ class InvoiceIntentProcessor:
                 queued_pdf = self.client.send_document(
                     customer_phone,
                     invoice.pdf_url,
-                    f"Invoice_{invoice.invoice_id}.pdf",
+                    f"Invoice-{getattr(invoice, 'display_number', None) or invoice.invoice_id}.pdf",
                     f"📄 Here's your invoice ({amount_text}){tip_suffix}",
                 )
         if not queued_pdf:

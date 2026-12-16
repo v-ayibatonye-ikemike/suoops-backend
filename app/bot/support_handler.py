@@ -172,6 +172,7 @@ _FAQ_ENTRIES: list[dict[str, Any]] = [
             "🧾 *Manual invoices* — 0.5% (min ₦100) from your prepaid wallet\n"
             "Caps: ₦400 below ₦500k; ₦500 from ₦500k; ₦1,000 from ₦5m; ₦2,000 from ₦10m."
             " Each cap includes its exact threshold.\n"
+            "*Online invoices* — free to create; 1% on payment, capped at ₦2,000. Processor fees separate.\n"
             "🛒 *Storefront orders* — 3% when the customer pays online\n\n"
             "So branding, inventory, tax reports, analytics & voice are all "
             "included — no plans.\n\n"

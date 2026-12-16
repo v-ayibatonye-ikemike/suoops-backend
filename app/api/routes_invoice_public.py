@@ -14,12 +14,13 @@ from app.models import models, schemas
 from app.services import exchange_rate, usd_checkout
 from app.services.invoice_service import build_invoice_service
 from app.utils.invoice_assets import checkout_assets, reserved_asset
-from app.utils.invoice_delivery import invoice_has_contact, is_online_only
+from app.utils.invoice_delivery import hide_merchant_bank, invoice_has_contact, is_online_only
 
 router = APIRouter(tags=["invoices-public"])
 
 
 class CheckoutRequest(BaseModel):
+    bank_transfer_only: bool = False
     quote_token: str | None = Field(default=None, max_length=2048)
 
 
@@ -109,10 +110,20 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
         and (not platform_balance or not split_settlement_frozen(issuer))
     )
     international = bool(
-        online_enabled and (not only_online or platform_balance) and merchant_cards_available(issuer)
+        online_enabled and (not only_online or platform_balance)
+        and merchant_cards_available(issuer)
     )
+    only_online = (
+        only_online or online_enabled or hide_merchant_bank(issuer)
+        or getattr(invoice, "online_fee_kobo", None) is not None
+    )
+    if only_online:
+        # Older documents can contain direct transfer instructions.
+        pdf_url = None
     return {
         "invoice_id": invoice.invoice_id,
+        "display_number": getattr(invoice, "display_number", None),
+        "cards_available": international,
         "usd_estimate": _usd_estimate(invoice.amount) if international and invoice.status == "pending" else None,
         "amount": invoice.amount,
         "currency": getattr(invoice, "currency", "NGN") or "NGN",
@@ -164,10 +175,14 @@ def confirm_transfer(request: Request, invoice_id: str, db: Session = Depends(ge
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if getattr(invoice, "currency", None) == "USDT" or usd_checkout.eligible(invoice, issuer) or is_online_only(
-        issuer,
-        has_contact=invoice_has_contact(invoice),
-        channel=getattr(invoice, "channel", None),
+    if (
+        hide_merchant_bank(issuer)
+        or invoice.online_fee_kobo is not None
+        or getattr(invoice, "currency", None) == "USDT"
+        or usd_checkout.eligible(invoice, issuer)
+        or is_online_only(
+            issuer, has_contact=invoice_has_contact(invoice), channel=getattr(invoice, "channel", None)
+        )
     ):
         raise HTTPException(status_code=400, detail="This invoice must be paid online.")
 
@@ -308,6 +323,7 @@ async def initialize_invoice_payment(
         return await start_invoice_payment(
             db, invoice, issuer, hold=held, charge_amount_kobo=charge_kobo,
             quote_token=checkout.quote_token if checkout else None,
+            bank_transfer_only=bool(checkout and checkout.bank_transfer_only),
         )
     except PaymentInitError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc

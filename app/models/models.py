@@ -183,6 +183,12 @@ class Invoice(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     invoice_id: Mapped[str] = mapped_column(String(40), unique=True, index=True)
+
+    @property
+    def display_number(self) -> str:
+        """Presentation only. Links and provider references still require invoice_id."""
+        return f"INV-{self.id:06d}" if self.id is not None else self.invoice_id
+
     source_message_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     issuer_id: Mapped[int] = mapped_column(ForeignKey("user.id"))  # type: ignore
     customer_id: Mapped[int] = mapped_column(ForeignKey("customer.id"), index=True)  # type: ignore
@@ -246,6 +252,8 @@ class Invoice(Base):
     # of recomputing at the current rate (which would rewrite history when rates
     # change). NULL only for legacy rows created before this column / for expenses.
     platform_fee_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # NULL preserves legacy billing. Even a rounded zero locks an invoice to online checkout.
+    online_fee_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     verified: Mapped[bool | None] = mapped_column(default=False, nullable=True)  # For expense verification
     expense_flag_reason: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)  # Additional notes
@@ -466,8 +474,7 @@ class User(Base):
     def online_payments_active(self) -> bool:
         """True when the business has opted into online merchant payments.
 
-        Ordinary invoices retain bank transfer; storefront orders remain
-        online-only so commission and buyer protection cannot be bypassed.
+        New naira invoices use this state at creation, not at settlement.
         """
         return bool(
             (self.paystack_subaccount_active and self.paystack_subaccount_code)

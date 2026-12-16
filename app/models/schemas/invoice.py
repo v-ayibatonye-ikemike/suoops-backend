@@ -112,6 +112,8 @@ class CustomerOut(BaseModel):
 
 class InvoiceOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    online_fee_kobo: int | None = None
+    display_number: str | None = None
 
     invoice_id: str
     amount: Decimal
@@ -237,6 +239,8 @@ class InvoiceLinePublicOut(BaseModel):
 
 class InvoicePublicOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
+    display_number: str | None = None
+    cards_available: bool = False
 
     invoice_id: str
     amount: Decimal
@@ -316,6 +320,7 @@ class InvoiceQuotaOut(BaseModel):
     """
 
     wallet_balance_kobo: int | None = None
+    online_invoice_billing: bool = False
     invoice_balance: int = Field(description="Legacy estimate at the minimum fee")
     total_invoices: int = Field(
         default=0, description="Total revenue invoices the user has created (drives onboarding activation)"

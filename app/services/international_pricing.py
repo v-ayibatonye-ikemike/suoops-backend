@@ -3,19 +3,45 @@
 from decimal import Decimal
 
 from app.utils.feature_gate import platform_fee_kobo
+from app.utils.invoice_delivery import online_invoice_fee
 
 
 def quote(target: int, amex: bool) -> dict[str, int]:
-    # Iterate upwards: the cap jumps at each band, so net is not monotonic.
+    # New online invoice quotes exclude the customer's provider surcharge.
     gross = target
     for _ in range(32):
-        processor = (gross * (45 if amex else 39) + 500) // 1000 + (0 if amex else 10000)
-        platform = platform_fee_kobo(Decimal(gross) / 100, channel="storefront")
+        # Card type is chosen at Paystack. Keep the legacy quote schema.
+        processor = 0
+        platform = online_invoice_fee(gross)
         net = gross - processor - platform
         if net == target:
             return dict(gross_kobo=gross, processor_kobo=processor, platform_kobo=platform, net_kobo=net)
         gross += target - net
     raise ArithmeticError("International price did not converge")
+
+
+def reconcile_charge(expected: int, paid: int | None, data: dict) -> dict | None:
+    """Only a verified requested amount and exact fee can explain a higher charge."""
+    if not isinstance(data, dict) or type(expected) is not int or expected <= 0:
+        return None
+    if type(paid) is not int or paid < expected:
+        return None
+    requested = data.get("requested_amount")
+    fee = data.get("fees")
+    if requested is not None and (type(requested) is not int or requested != expected):
+        return None
+    if fee is not None and (type(fee) is not int or not 0 <= fee < paid):
+        return None
+    extra = paid - expected
+    if extra and (requested != expected or extra != fee):
+        return None
+    return {
+        "requested_kobo": expected,
+        "paid_kobo": paid,
+        "processor_kobo": fee,
+        "customer_fee_kobo": extra,
+        "net_kobo": paid - fee if fee is not None else None,
+    }
 
 
 def verified_pricing(data: dict) -> dict:
@@ -53,9 +79,21 @@ def apply_pricing(transaction, invoice, escrow) -> None:
         return
     if invoice.channel == "storefront":
         platform = credit = escrow.fee_kobo
+    elif getattr(invoice, "online_fee_kobo", None) is not None:
+        platform = invoice.online_fee_kobo
+        credit = 0
     else:
         platform = platform_fee_kobo(Decimal(gross) / 100, channel="storefront")
         credit = min(platform, max(invoice.platform_fee_kobo or 0, 0))
+    amounts = meta.get("paystack_amounts")
+    if amounts is not None:
+        if not isinstance(amounts, dict) or amounts != reconcile_charge(
+            transaction.amount, amounts.get("paid_kobo"), {"fees": fee, "requested_amount": transaction.amount}
+        ):
+            escrow.held_for_review = True
+            escrow.review_reason = "Paystack amount breakdown needs reconciliation"
+            return
+        fee -= amounts["customer_fee_kobo"]
     net = gross - fee - platform + credit
     if net <= 0:
         escrow.held_for_review = True

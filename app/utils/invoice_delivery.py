@@ -1,12 +1,18 @@
 """
-Helpers for invoice payment delivery: storefront orders are online-only;
-ordinary invoices retain bank transfer alongside optional online checkout.
+Invoice delivery policy. Settlement details are not online payment instructions.
 
 Single source of truth so the pay page, PDF, WhatsApp templates and billing all
 agree — no duplicated logic.
 """
 
 from __future__ import annotations
+
+
+def online_invoice_fee(gross_kobo: int) -> int:
+    """One percent of principal rounded half up, capped at NGN 2,000."""
+    if gross_kobo <= 0:
+        raise ValueError("Invoice amount must be positive")
+    return min(200_000, (gross_kobo + 50) // 100)
 
 
 def invoice_has_contact(invoice) -> bool:
@@ -19,11 +25,14 @@ def is_online_only(issuer, *, has_contact: bool, channel: str | None = None) -> 
     """
     True when an invoice must be paid online (bank account hidden from customer).
 
-    Storefront orders must stay online so collections cannot bypass commission
-    or buyer protection. Ordinary invoices have already paid the platform fee
-    from the seller's wallet and may retain either payment option.
+    Channel restriction only. Ordinary invoices also have a locked billing
+    policy (online_fee_kobo) independent of current merchant settings.
     """
     return channel == "storefront"
+
+
+def hide_merchant_bank(issuer, channel: str | None = None) -> bool:
+    return channel == "storefront" or bool(getattr(issuer, "online_payments_active", False))
 
 
 def template_bank_params(issuer, *, online_only: bool) -> tuple[str, str, str]:
@@ -34,7 +43,7 @@ def template_bank_params(issuer, *, online_only: bool) -> tuple[str, str, str]:
     "pay online" instruction so payment flows through the configured gateway.
     Returns non-empty placeholders (Meta rejects empty template params).
     """
-    if online_only:
+    if online_only or hide_merchant_bank(issuer):
         biz = getattr(issuer, "business_name", None) or getattr(issuer, "name", None) or "your order"
         return ("Pay securely online", "Use the link below \U0001f447", biz)
     return (

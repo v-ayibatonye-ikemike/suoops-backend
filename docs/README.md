@@ -1,5 +1,27 @@
 # SuoOps Documentation
 
+For online-enabled merchants, bank transfer is an NGN gateway checkout, not
+an instruction to pay the merchant's settlement account. The public pay
+endpoint accepts `bank_transfer_only: true` to restrict checkout to transfers.
+Never fall back to merchant details when a gateway is unavailable. Offline
+merchants retain direct transfer and manual confirmation.
+
+Use `display_number` for customer-facing invoice labels. This is a stable
+reference based on the invoice row (e.g. INV-000124), not a per-store
+counter. Do not use it for lookups, QR codes, payment URLs or reconciliation;
+those continue to use the original `invoice_id`. Only present card payments
+when `cards_available` is true.
+
+Apply `20261216_online_fee` before starting the API and workers together.
+NULL means the old billing rules (also used for manual invoices, Quick Sale
+and storefront). A non-null `online_fee_kobo` locks the new NGN invoice to
+provider checkout: 1% of principal, rounded half up to kobo, maximum ₦2,000.
+Only a verified payment posts `platform_fee_kobo`; the seller pays through
+the split or reduced payout, never both. Keep the buyer fee at zero.
+Unpaid cancellation is final. Do not clear pending payment attempts manually:
+confirm provider closure first. Late funds require reconciliation. Do not
+roll back to a billing-unaware application after new invoices exist.
+
 This directory contains public-facing documentation for SuoOps platform features and provisional fiscalization readiness (FIRS accreditation pending – no live external gateway integration yet). Any former references to NRS registration are historical and will be phased out; external compliance claims are forward-looking only.
 
 ## Files
@@ -301,7 +323,22 @@ Ordinary invoice links retain bank transfer alongside optional gateway checkout
 when the seller has enabled online payments. Storefront orders stay online-only.
 The shared web/storefront/WhatsApp initializer explicitly sends NGN and rejects
 foreign-priced invoices before creating a transaction or contacting a gateway.
-No domestic-fee gross-up is used for these invoice collections.
+Paystack, not SuoOps, calculates customer processing fees at checkout. Keep
+automatic fee pass-through enabled. Wallet top-ups request only the selected
+tier. International pricing recommendations cover SuoOps fees only.
+
+Paystack verification must match the recorded principal. Accept a larger
+charge only if `requested_amount` equals that principal and the excess exactly
+matches `fees` in kobo. `paystack_amounts` separates principal, gross payment,
+processor fee, customer share and calculated net; net is not proof of settlement.
+International seller deductions exclude the customer share. Preserve the
+original principal for existing links, wallet credits and refunds. Before rollout
+compare a redacted verification response and matching settlement and refund
+records for each payment channel; hold unexplained differences for review.
+Settlement membership is keyed by reference, provider transaction ID and
+verified gross payment. Conflicting amounts for the same charge block release.
+Escrow refunds cover goods, service and delivery once; Paystack's separate
+customer surcharge is not added to the refund request.
 
 Keep `PAYSTACK_INTERNATIONAL_PAYMENTS_APPROVED=false` until Paystack confirms
 international-card approval covers this platform/subaccount use case, card

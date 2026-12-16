@@ -134,7 +134,7 @@ class WhatsAppChannel:
             document_sent = client.send_document(
                 recipient_phone,
                 pdf_url,
-                f"Invoice_{invoice.invoice_id}.pdf",
+                f"Invoice-{getattr(invoice, 'display_number', None) or invoice.invoice_id}.pdf",
                 f"Invoice {invoice.invoice_id} - {fmt_money_full(invoice.amount, invoice.currency, convert=False)}",
             )
             if not document_sent:
@@ -231,7 +231,7 @@ class WhatsAppChannel:
                         "type": "document",
                         "document": {
                             "link": pdf_url,
-                            "filename": f"Invoice_{invoice.invoice_id}.pdf",
+                            "filename": f"Invoice-{getattr(invoice, 'display_number', None) or invoice.invoice_id}.pdf",
                         },
                     }
                 ],
@@ -352,7 +352,9 @@ class WhatsAppChannel:
                                     "type": "document",
                                     "document": {
                                         "link": pdf_url,
-                                        "filename": f"Receipt_{invoice.invoice_id}.pdf",
+                                        "filename": "Receipt-{}.pdf".format(
+                                            getattr(invoice, "display_number", None) or invoice.invoice_id
+                                        ),
                                     },
                                 }
                             ],
@@ -385,7 +387,7 @@ class WhatsAppChannel:
                         client.send_document(
                             recipient_phone,
                             pdf_url,
-                            f"Receipt_{invoice.invoice_id}.pdf",
+                            f"Receipt-{getattr(invoice, 'display_number', None) or invoice.invoice_id}.pdf",
                             f"Payment Receipt - {amount_text}",
                         )
                     return True
@@ -408,7 +410,7 @@ class WhatsAppChannel:
                 client.send_document(
                     recipient_phone,
                     pdf_url,
-                    f"Receipt_{invoice.invoice_id}.pdf",
+                    f"Receipt-{getattr(invoice, 'display_number', None) or invoice.invoice_id}.pdf",
                     f"Payment Receipt - {fmt_money_full(invoice.amount, invoice.currency, convert=False)}",
                 )
 

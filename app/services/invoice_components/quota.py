@@ -42,10 +42,12 @@ class InvoiceQuotaMixin:
             raise UserNotFoundError()
 
         wallet = self._wallet_kobo(user)
-        can_create = wallet >= MANUAL_INVOICE_MIN_FEE_KOBO
+        can_create = user.online_payments_active or wallet >= MANUAL_INVOICE_MIN_FEE_KOBO
         naira = wallet / 100
 
-        if not can_create:
+        if user.online_payments_active:
+            message = "Online invoices: no wallet charge. 1% on payment, capped at ₦2,000."
+        elif not can_create:
             message = (
                 "Your invoice wallet is empty. Top up to keep creating invoices, "
                 "or share your storefront link so customers order and pay online."

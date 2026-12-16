@@ -88,6 +88,9 @@ def try_handle_inline_edit(
         # Nothing recent to edit; let the normal flow handle the text.
         return False
 
+    if getattr(invoice, "online_fee_kobo", None) is not None:
+        client.send_text(sender, "Online invoice amounts are fixed. Cancel the unpaid invoice and create a new one.")
+        return True
     old_amount = float(invoice.amount or 0)
     if abs(old_amount - new_amount) < 0.01:
         client.send_text(

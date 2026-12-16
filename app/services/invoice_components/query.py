@@ -59,8 +59,11 @@ class InvoiceQueryMixin:
         # SQL so it spans ALL invoices, not just the current page.
         if search and search.strip():
             like = f"%{search.strip()}%"
+            number = search.strip().upper().removeprefix("#").removeprefix("INV-")
+            match_number = number.isascii() and number.isdecimal() and 6 <= len(number) <= 10
             query = query.outerjoin(models.Customer, models.Invoice.customer_id == models.Customer.id).filter(
                 _sa_or(
+                    _cast(models.Invoice.id, _String) == str(int(number)) if match_number else False,
                     models.Invoice.invoice_id.ilike(like),
                     _cast(models.Invoice.amount, _String).ilike(like),
                     models.Customer.name.ilike(like),
