@@ -30,7 +30,7 @@ def _usd_estimate(amount: Decimal) -> str | None:
     return str((Decimal(str(amount)) / observation.rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
-def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
+def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[str, object]:
     customer_name = getattr(invoice.customer, "name", None) if invoice.customer else None
     lines_data = [
         {"description": ln.description, "quantity": ln.quantity, "unit_price": ln.unit_price}
@@ -73,6 +73,18 @@ def _public_invoice_payload(invoice, issuer) -> dict[str, object]:
         coins = checkout_assets() if currency == "NGN" else ["USDT"]
         if bitnob_reserved:
             coins = [coin for coin in coins if coin == selected]
+        elif currency == "NGN":
+            from app.services.bitnob_live import supported_deposit_total
+
+            total = int(invoice.amount * 100)
+            if db is not None:
+                hold = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one_or_none()
+                if hold is not None:
+                    total = hold.gross_kobo + hold.fee_kobo + (hold.delivery_fee_kobo or 0)
+                elif invoice.channel == "storefront":
+                    coins = []
+            if not supported_deposit_total(total):
+                coins = []
     only_online = only_online or usd_available or bitnob_reserved or currency == "USDT" or invoice.status == "cancelled"
     from app.services.flutterwave_subaccount_service import split_settlement_frozen
     from app.services.merchant_payment_policy import (
@@ -140,7 +152,7 @@ def get_invoice_public(request: Request, invoice_id: str, db: Session = Depends(
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    return schemas.InvoicePublicOut.model_validate(_public_invoice_payload(invoice, issuer))
+    return schemas.InvoicePublicOut.model_validate(_public_invoice_payload(invoice, issuer, db))
 
 
 @router.post("/{invoice_id}/confirm-transfer", response_model=schemas.InvoicePublicOut)
@@ -165,7 +177,7 @@ def confirm_transfer(request: Request, invoice_id: str, db: Session = Depends(ge
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    return schemas.InvoicePublicOut.model_validate(_public_invoice_payload(invoice, issuer))
+    return schemas.InvoicePublicOut.model_validate(_public_invoice_payload(invoice, issuer, db))
 
 
 @router.get("/{invoice_id}/ngn-quote")

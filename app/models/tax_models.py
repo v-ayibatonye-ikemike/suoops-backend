@@ -12,6 +12,7 @@ fields store provisional registration metadata only.
 """
 
 from datetime import datetime, timezone
+from decimal import Decimal
 from enum import Enum
 from typing import Dict
 
@@ -33,11 +34,13 @@ from app.db.base_class import Base
 
 
 class BusinessSize(str, Enum):
-    """Business size classification based on Nigeria Tax Act 2025 (NTA 2025) effective Jan 1, 2026"""
+    """Analytics only; never establishes eligibility for tax relief."""
 
-    SMALL = "small"  # Turnover ≤ ₦100M, Assets ≤ ₦250M (CIT exempt - 0%)
-    MEDIUM = "medium"  # Turnover ₦100M-₦250M (CIT 20%)
-    LARGE = "large"  # Turnover > ₦250M (CIT 30%)
+    UNCLASSIFIED = "unclassified"
+    MICRO = "micro"
+    SMALL = "small"
+    MEDIUM = "medium"
+    LARGE = "large"
 
 
 class VATCategory(str, Enum):
@@ -47,6 +50,19 @@ class VATCategory(str, Enum):
     ZERO_RATED = "zero_rated"  # 0% VAT (medical, education, basic food)
     EXEMPT = "exempt"  # No VAT (financial services)
     EXPORT = "export"  # 0% for exports
+
+
+class AnnualTaxIdentity(Base):
+    __tablename__ = "annual_tax_identity"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    year: Mapped[int] = mapped_column(primary_key=True)
+    entity: Mapped[str] = mapped_column(String(20), default="unknown")
+    external_turnover: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    declared_turnover: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    fixed_assets: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    professional_services: Mapped[bool | None]
+    confirmed_size: Mapped[str | None] = mapped_column(String(20))
 
 
 class TaxProfile(Base):
@@ -66,7 +82,7 @@ class TaxProfile(Base):
     user_id = Column(Integer, ForeignKey("user.id"), unique=True, nullable=False)
 
     # Business classification (auto-calculated)
-    business_size = Column(String(20), default=BusinessSize.SMALL)
+    business_size = Column(String(20), default=BusinessSize.UNCLASSIFIED)
     annual_turnover = Column(Numeric(15, 2), default=0)
     fixed_assets = Column(Numeric(15, 2), default=0)
 
@@ -280,8 +296,26 @@ class MonthlyTaxReport(Base):
     # Financial data
     assessable_profit = Column(Numeric(15, 2), default=0)
     levy_amount = Column(Numeric(15, 2), default=0)
-    pit_amount = Column(Numeric(15, 2), default=0, nullable=True)  # Personal Income Tax
-    cit_amount = Column(Numeric(15, 2), default=0, nullable=True)  # Company Income Tax (PRO+ plans)
+    regime = Column(String(10), nullable=True)
+    cit_mode = Column(String(10), nullable=True)
+    pit_amount = Column(Numeric(15, 2), nullable=True)
+    cit_amount = Column(Numeric(15, 2), nullable=True)
+
+    @property
+    def income_summary(self) -> str:
+        if self.regime == "PIT" and self.period_type != "year":
+            return "PIT is estimated only in the annual report."
+        if self.regime == "PIT" and self.pit_amount is not None:
+            return f"Estimated PIT: NGN {self.pit_amount:,.2f}"
+        if self.regime == "CIT" and self.cit_amount is not None:
+            if self.cit_mode == "scenarios":
+                return (
+                    f"CIT scenarios: 0% = NGN 0; 30% = NGN {self.cit_amount:,.2f}. "
+                    "Review required; no exemption granted."
+                )
+            if self.cit_mode == "standard":
+                return f"Estimated CIT at 30%: NGN {self.cit_amount:,.2f}"
+        return "Income tax: review business details before estimating."
     vat_collected = Column(Numeric(15, 2), default=0)
     taxable_sales = Column(Numeric(15, 2), default=0)
     zero_rated_sales = Column(Numeric(15, 2), default=0)

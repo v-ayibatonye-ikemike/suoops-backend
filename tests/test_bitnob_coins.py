@@ -36,6 +36,27 @@ def sale(db_session, monkeypatch):
     return issuer, invoice
 
 
+@pytest.mark.parametrize("amount,allowed", [
+    ("499", False), ("500", True), ("500.25", False), ("10000000", True), ("10000001", False),
+])
+def test_public_coin_total(sale, db_session, amount, allowed):
+    issuer, invoice = sale
+    invoice.amount = Decimal(amount)
+    assert bool(_public_invoice_payload(invoice, issuer, db_session)["crypto_assets"]) is allowed
+
+
+def test_small_token_estimate_does_not_lock_invoice(sale, db_session, monkeypatch):
+    issuer, invoice = sale
+    invoice.amount = Decimal("500")
+    db_session.commit()
+    monkeypatch.setattr(checkout, "fetch_deposit_rate", lambda *_: Decimal("1500"))
+    with pytest.raises(HTTPException) as error:
+        _initialize_crypto(Response(), invoice.invoice_id, db_session, "USDC")
+    assert error.value.status_code == 422
+    db_session.refresh(invoice)
+    assert invoice.bitnob_checkout_reference is None
+
+
 @pytest.mark.parametrize("asset", ["ETH", "SOL", "BTC", "USDC"])
 def test_unavailable_does_not_reserve(sale, db_session, monkeypatch, asset):
     issuer, invoice = sale
@@ -64,7 +85,8 @@ def test_reserved_coin(sale, db_session, monkeypatch, asset, chain, address, pri
         if path == "/api/exchange-rates":
             assert request.method == "GET" and request.url.query == f"from={asset}&to=NGN".encode()
             return httpx.Response(200, json={"data": {
-                "base_currency": asset, "target_currency": "NGN", "sell_rate": "100000000" if asset == "BTC" else "1500",
+                "base_currency": asset, "target_currency": "NGN",
+                "sell_rate": "100000000" if asset == "BTC" else "1500",
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }})
         if path == "/api/exchange-rates/conversions/order":

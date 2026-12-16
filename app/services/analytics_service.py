@@ -1147,6 +1147,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
     # ── 4. Tax / VAT compliance signal (15%) ──────────────────────────
     from app.models.tax_models import MonthlyTaxReport, TaxProfile
     from app.services.merchant_payment_policy import business_matches
+    from app.services.tax_identity import current_size
 
     tax_profile = db.query(TaxProfile).filter(TaxProfile.user_id == user_id).first()
     has_tax_report = db.query(MonthlyTaxReport.id).filter(MonthlyTaxReport.user_id == user_id).first() is not None
@@ -1338,7 +1339,7 @@ def calculate_business_snapshot(db: Session, user_id: int) -> dict:
         "tax_compliance": {
             "vat_registered": vat_registered,
             "has_generated_tax_report": has_tax_report,
-            "business_size": tax_profile.business_size if tax_profile else None,
+            "business_size": current_size(db, user_id),
             "tin_verified": tin_verified,
             "cac_verified": cac_verified,
             "cac_registered_name": tax_profile.cac_registered_name if cac_verified and tax_profile else None,

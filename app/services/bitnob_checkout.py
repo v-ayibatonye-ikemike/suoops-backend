@@ -129,7 +129,7 @@ def prepare_checkout(db: Session, invoice: Invoice, issuer: User, *, asset: str 
     rate = None
     if invoice.currency == "NGN" and (not existing or existing.state == "awaiting_deposit"):
         rate = fetch_deposit_rate(settings, asset)
-    reference = reserve_bitnob_checkout(db, invoice, issuer, asset=asset)
+    reference = reserve_bitnob_checkout(db, invoice, issuer, asset=asset, deposit_rate=rate)
     locked = _lock_invoice(db, invoice_id)
     if locked is None:
         db.rollback()
