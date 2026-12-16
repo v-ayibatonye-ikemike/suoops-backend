@@ -1,5 +1,8 @@
 # Annual tax identity
 
+Regeneration retains an attached PDF only when report values, income regime,
+revenue basis and gross totals are unchanged and regeneration is not forced.
+
 PIT estimates and bands are annual only. Day, week and month reports keep income, expenses and profit but return null PIT, never a zero allowance-based estimate. Regenerate old reports before relying on their contents.
 
 Reports snapshot the regime and CIT mode when generated. Missing or ambiguous legal forms require review. Only PIT profiles get a personal estimate. Company scenarios compare 0% with 30% of nonnegative recorded period profit; they do not grant an exemption. External sales inform annual classification only, not period profit. Estimates exclude unrecorded deductions and are not returns.

@@ -298,6 +298,7 @@ class MonthlyTaxReport(Base):
     levy_amount = Column(Numeric(15, 2), default=0)
     regime = Column(String(10), nullable=True)
     cit_mode = Column(String(10), nullable=True)
+    pdf_basis_totals = Column(String(128), nullable=True)
     pit_amount = Column(Numeric(15, 2), nullable=True)
     cit_amount = Column(Numeric(15, 2), nullable=True)
 

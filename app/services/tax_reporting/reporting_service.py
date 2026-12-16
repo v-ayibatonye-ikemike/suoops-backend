@@ -160,6 +160,15 @@ class TaxReportingService:
         # Get VAT data
         vat_data = self._compute_vat_data(user_id, start_date, end_date, basis)
 
+        # Equal net profit can mask changes to both gross amounts in the PDF.
+        from app.services.tax_reporting.computations import (
+            compute_expenses_by_date_range,
+            compute_revenue_by_date_range,
+        )
+
+        revenue = compute_revenue_by_date_range(self.db, user_id, start_date, end_date, basis)
+        expenses = compute_expenses_by_date_range(self.db, user_id, start_date, end_date)
+
         # Create or update report
         if not existing:
             report = self._create_report(
@@ -181,6 +190,9 @@ class TaxReportingService:
 
         report.regime = identity["regime"]
         report.cit_mode = identity["cit_mode"]
+        report.pdf_basis_totals = f"{basis}:{revenue:.2f}:{expenses:.2f}"
+        if force_regenerate or self.db.is_modified(report, include_collections=False):
+            report.pdf_url = None
         self.db.commit()
         self.db.refresh(report)
         return report
@@ -320,8 +332,6 @@ class TaxReportingService:
         report.cogs_amount = cogs_data.get("cogs_amount", Decimal(0))
         report.inventory_purchases = cogs_data.get("purchases_amount", Decimal(0))
         report.inventory_value = cogs_data.get("current_inventory_value", Decimal(0))
-        # Clear old PDF so it gets regenerated with the latest template
-        report.pdf_url = None
         return report
 
     def generate_monthly_report(

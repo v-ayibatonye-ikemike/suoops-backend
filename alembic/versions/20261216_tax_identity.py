@@ -11,6 +11,7 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.add_column("monthly_tax_reports", sa.Column("pdf_basis_totals", sa.String(128)))
     op.add_column("monthly_tax_reports", sa.Column("regime", sa.String(10)))
     op.add_column("monthly_tax_reports", sa.Column("cit_mode", sa.String(10)))
     op.create_table(
@@ -27,6 +28,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.drop_column("monthly_tax_reports", "pdf_basis_totals")
     op.drop_column("monthly_tax_reports", "cit_mode")
     op.drop_column("monthly_tax_reports", "regime")
     op.drop_table("annual_tax_identity")
