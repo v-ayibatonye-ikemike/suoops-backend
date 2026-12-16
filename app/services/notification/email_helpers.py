@@ -82,7 +82,7 @@ Powered by SuoOps
                     response.raise_for_status()
                 pdf_attachment = MIMEApplication(response.content, _subtype="pdf")
                 pdf_attachment.add_header(
-                    "Content-Disposition", "attachment", filename=f"Invoice-{number}.pdf"
+                    "Content-Disposition", "attachment", filename=f"Invoice_{number}.pdf"
                 )
                 msg.attach(pdf_attachment)
             except Exception as e:  # pragma: no cover
@@ -166,7 +166,7 @@ Powered by SuoOps
                     response.raise_for_status()
                 pdf_attachment = MIMEApplication(response.content, _subtype="pdf")
                 pdf_attachment.add_header(
-                    "Content-Disposition", "attachment", filename=f"Receipt-{number}.pdf"
+                    "Content-Disposition", "attachment", filename=f"Receipt_{number}.pdf"
                 )
                 msg.attach(pdf_attachment)
             except Exception as e:  # pragma: no cover
