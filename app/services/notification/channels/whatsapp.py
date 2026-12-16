@@ -256,32 +256,22 @@ class WhatsAppChannel:
         )
 
     def _build_payment_message(self, invoice: models.Invoice, business_name: str) -> str:
-        """Build payment message with bank details."""
+        """Keep payment instructions on the live invoice."""
         message = (
             f"📄 New Invoice from {business_name}\n\n"
             f"Invoice ID: {invoice.invoice_id}\n"
             f"Amount: {fmt_money_full(invoice.amount, invoice.currency, convert=False)}\n"
-            f"Status: {invoice.status.upper()}\n"
+            f"Status: {invoice.status.replace('_', ' ').title()}\n"
         )
 
         if invoice.due_date:
             message += f"Due: {invoice.due_date.strftime('%B %d, %Y')}\n"
 
-        # Add bank details if available
-        issuer = getattr(invoice, "issuer", None)
-        if issuer and getattr(issuer, "bank_name", None) and getattr(issuer, "account_number", None):
-            message += (
-                "\n💳 Payment Details (Bank Transfer):\n"
-                f"Bank: {issuer.bank_name}\n"
-                f"Account: {issuer.account_number}\n"
-            )
-            if getattr(issuer, "account_name", None):
-                message += f"Name: {issuer.account_name}\n"
-
         # Add payment link
         frontend_url = getattr(settings, "FRONTEND_URL", "https://suoops.com")
         payment_link = f"{frontend_url.rstrip('/')}/pay/{invoice.invoice_id}"
-        message += f"\n🔗 View & Pay: {payment_link}"
+        action = "View invoice & pay" if invoice.status == "pending" else "View invoice status"
+        message += f"\n🔗 {action}:\n{payment_link}"
 
         return message
 

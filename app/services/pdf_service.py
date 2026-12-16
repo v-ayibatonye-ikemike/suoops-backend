@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import qrcode
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from reportlab.lib.pagesizes import A4
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 from app.core.config import settings
@@ -54,7 +55,7 @@ class PDFService:
         logo_url: str | None = None,
         user_plan: str = "free",  # Default to free plan
     ) -> str:
-        """Generate PDF with bank transfer payment instructions and business logo.
+        """Generate PDF with live checkout instructions and business logo.
 
         Args:
             invoice: Invoice model instance
@@ -66,7 +67,8 @@ class PDFService:
             URL or path to generated PDF
         """
         customer_portal_url = self._build_customer_portal_url(invoice.invoice_id)
-        qr_code_data = self._generate_qr_code(invoice.invoice_id)
+        expense = getattr(invoice, "invoice_type", None) == "expense"
+        qr_code_data = self._generate_qr_code(invoice.invoice_id) if expense else self._qr_for_url(customer_portal_url)
 
         if settings.HTML_PDF_ENABLED and _WEASY_AVAILABLE:
             try:
@@ -94,37 +96,24 @@ class PDFService:
         c.drawString(40, 800, f"Invoice {invoice.invoice_id}")
         c.setFont("Helvetica", 12)
         c.drawString(40, 780, f"Customer: {invoice.customer.name}")
-        _sym = invoice_symbol(invoice)
-        if getattr(invoice, "currency", None) == "USDT":
-            bank_details = None
+        _sym = invoice_symbol(invoice).replace("₦", "NGN ")
         c.drawString(40, 760, f"Amount: {_sym}{display_value(invoice, invoice.amount):,.2f}")
 
-        # Add bank transfer details
-        if bank_details:
-            y = 720
+        y = 720
+        if not expense:
+            status = invoice.status
+            label = "View invoice & pay" if status == "pending" else "View invoice status"
+            c.drawString(40, 740, f"Status: {status.replace('_', ' ').title()}")
+            c.setFillColorRGB(0, 0.35, 0.28)
             c.setFont("Helvetica-Bold", 12)
-            c.drawString(40, y, "Payment Details (Bank Transfer):")
+            c.drawString(40, y, label)
+            c.linkURL(customer_portal_url, (40, y - 5, 180, y + 14))
+            c.setFillColorRGB(0, 0, 0)
             c.setFont("Helvetica", 10)
-            y -= 20
-            if bank_details.get("bank_name"):
-                c.drawString(50, y, f"Bank: {bank_details['bank_name']}")
-                y -= 15
-            if bank_details.get("account_number"):
-                c.drawString(50, y, f"Account Number: {bank_details['account_number']}")
-                y -= 15
-            if bank_details.get("account_name"):
-                c.drawString(50, y, f"Account Name: {bank_details['account_name']}")
-                y -= 20
-        else:
-            y = 720
-
-        c.setFont("Helvetica", 10)
-        c.drawString(40, y, "After transferring, let us know here:")
-        y -= 15
-        c.setFillColorRGB(0, 0, 0.6)
-        c.drawString(40, y, customer_portal_url)
-        c.setFillColorRGB(0, 0, 0)
-        y -= 25
+            c.drawString(40, 700, "Tap the link or scan the code to check the latest status.")
+            image = ImageReader(BytesIO(base64.b64decode(qr_code_data.split(",", 1)[1])))
+            c.drawImage(image, 450, 654, 84, 84)
+            y = 650
         # Invoice lines
         c.setFont("Helvetica-Bold", 12)
         y -= 10
@@ -634,16 +623,18 @@ class PDFService:
         # QR points at the branded verification PAGE (not the raw API), so a scan
         # opens a human-readable "Verified by SuoOps" card, not JSON.
         frontend = settings.FRONTEND_URL.rstrip("/")
-        verify_url = f"{frontend}/verify/{invoice_id}"
+        return self._qr_for_url(f"{frontend}/verify/{invoice_id}")
 
+    @staticmethod
+    def _qr_for_url(url: str) -> str:
         # Create QR code
         qr = qrcode.QRCode(
             version=1,  # Size of QR code (1-40, 1 is smallest)
             error_correction=qrcode.constants.ERROR_CORRECT_M,  # ~15% error correction
             box_size=10,  # Size of each box in pixels
-            border=2,  # Border size in boxes
+            border=4,
         )
-        qr.add_data(verify_url)
+        qr.add_data(url)
         qr.make(fit=True)
 
         # Generate image

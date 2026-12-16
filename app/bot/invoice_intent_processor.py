@@ -1241,7 +1241,7 @@ class InvoiceIntentProcessor:
         return ", ".join(items)
 
     def _build_payment_link_message(self, invoice, issuer) -> str:
-        """Build a message with payment link and bank details for customer."""
+        """Build a customer message linking to the live invoice."""
         frontend_url = getattr(settings, "FRONTEND_URL", "https://suoops.com")
         payment_link = f"{frontend_url.rstrip('/')}/pay/{invoice.invoice_id}"
         amount_text = fmt_money_full(invoice.amount, getattr(invoice, "currency", "NGN") or "NGN", convert=False)
@@ -1259,26 +1259,9 @@ class InvoiceIntentProcessor:
         message = f"📄 *Invoice from {biz_name}*\nAmount: *{amount_text}*"
         if items_summary:
             message += f"\n\n📋 Items:\n{items_summary}"
-        message += f"\n\n🔗 View & Pay Securely:\n{payment_link}"
-
-        # Add bank transfer details if available (unless online-only — then the
-        # customer must pay via the link so the payment flows through Paystack).
-        from app.utils.invoice_delivery import invoice_has_contact, is_online_only
-
-        online_only = is_online_only(
-            issuer,
-            has_contact=invoice_has_contact(invoice),
-            channel=getattr(invoice, "channel", None),
-        )
-        if issuer and issuer.bank_name and issuer.account_number and not online_only:
-            message += (
-                f"\n\n💳 Or pay via Bank Transfer:\n" f"Bank: {issuer.bank_name}\n" f"Account: {issuer.account_number}"
-            )
-            if getattr(issuer, "account_name", None):
-                message += f"\nName: {issuer.account_name}"
-
-        message += "\n\n📝 After transfer, tap the link above and click 'I've sent the transfer'."
-        message += "\n\n🔒 _Powered by Suoops — suoops.com_"
+        action = "View invoice & pay" if invoice.status == "pending" else "View invoice status"
+        message += f"\n\n🔗 {action}:\n{payment_link}"
+        message += "\n\n_Powered by SuoOps_"
 
         return message
 
