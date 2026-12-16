@@ -494,32 +494,49 @@ def _handle_paystack_invoice_pack(payload: dict, db: Session, signature: str | N
     if not reference or not reference.startswith("INVPACK-"):
         return {"status": "ignored", "reason": "not invoice pack"}
 
-    duplicate = _record_webhook(db, "paystack:invoice_pack", reference, signature)
-    if duplicate:
-        logger.info("Paystack invoice pack webhook duplicate for %s", reference)
-        return {"status": "duplicate", "reference": reference}
-
     if event_type != "charge.success":
-        db.commit()
         return {"status": "ignored", "event": event_type}
 
-    metadata = data.get("metadata") or {}
-    user_id = metadata.get("user_id")
+    from app.models.payment_models import PaymentProvider, PaymentStatus, PaymentTransaction
+    from app.services.collections import get_collection_provider_named
+    from app.services.international_pricing import reconcile_charge
+
+    transaction = db.query(PaymentTransaction).filter_by(reference=reference, provider=PaymentProvider.PAYSTACK).first()
+    if not transaction:
+        logger.error("Unknown wallet transaction ref=%s", reference)
+        return {"status": "error", "message": "Unknown wallet transaction"}
+    if transaction.status == PaymentStatus.SUCCESS:
+        return {"status": "duplicate", "reference": reference}
+    status = get_collection_provider_named("paystack").verify_charge(reference)
+    if status.status == "unknown":
+        raise HTTPException(status_code=503, detail="Wallet payment verification unavailable")
+    verified = (status.raw or {}).get("data") or {}
+    amounts = reconcile_charge(transaction.amount, status.amount_kobo, verified)
+    if (
+        transaction.status != PaymentStatus.PENDING or status.status != "successful"
+        or verified.get("reference") != reference or status.currency != transaction.currency
+        or status.currency != "NGN" or amounts is None
+    ):
+        logger.error("Wallet payment verification mismatch ref=%s", reference)
+        return {"status": "error", "message": "Wallet payment mismatch"}
+    metadata = transaction.payment_metadata or {}
+    user_id = transaction.user_id
     # New model: top-ups credit the prepaid wallet (kobo). Legacy in-flight
     # purchases carried invoices_to_add (bought at ₦25) — convert those too.
     wallet_credit_kobo = int(metadata.get("wallet_credit_kobo") or int(metadata.get("invoices_to_add", 0) or 0) * 2500)
     invoices_to_add = 0  # legacy count field, no longer credited
     pro_days = int(metadata.get("pro_days", 0) or 0)
 
-    if not user_id:
-        logger.error("Paystack invoice pack webhook missing user_id: %s", metadata)
-        db.commit()
-        return {"status": "error", "message": "Missing user_id"}
+    if wallet_credit_kobo <= 0 and pro_days <= 0:
+        logger.error("No recorded credit for wallet transaction ref=%s", reference)
+        return {"status": "error", "message": "Missing wallet credit"}
 
-    user = db.query(models.User).filter(models.User.id == user_id).one_or_none()
+    if _record_webhook(db, "paystack:invoice_pack", reference, signature):
+        return {"status": "duplicate", "reference": reference}
+    user = db.query(models.User).filter_by(id=user_id).populate_existing().with_for_update().one_or_none()
     if not user:
         logger.error("Paystack invoice pack webhook user %s not found", user_id)
-        db.commit()
+        db.rollback()
         return {"status": "error", "message": "User not found"}
 
     # Wallet top-ups don't change plan; in-flight Pro packs still grant their
@@ -534,14 +551,10 @@ def _handle_paystack_invoice_pack(payload: dict, db: Session, signature: str | N
 
         grant_pro_features(user, pro_days)
 
-    # Update payment transaction if exists
-    from app.models.payment_models import PaymentStatus, PaymentTransaction
-
-    transaction = db.query(PaymentTransaction).filter(PaymentTransaction.reference == reference).one_or_none()
-    if transaction:
-        transaction.status = PaymentStatus.SUCCESS
-        if pro_days > 0:
-            transaction.plan_after = user.plan.value
+    transaction.payment_metadata = {**metadata, "paystack_amounts": amounts}
+    transaction.status = PaymentStatus.SUCCESS
+    if pro_days > 0:
+        transaction.plan_after = user.plan.value
 
     db.commit()
 
@@ -638,6 +651,23 @@ def _finalize_invoice_payment(
 
     db.refresh(invoice, with_for_update=True)
     usd_quote = (transaction.payment_metadata or {}).get("usd_checkout") if transaction else None
+    if invoice.online_fee_kobo is not None and (
+        invoice.status == "cancelled" or not transaction
+        or (transaction.payment_metadata or {}).get("online_fee_kobo") != invoice.online_fee_kobo
+        or transaction.amount != int(invoice.amount * 100)
+    ):
+        if not transaction:
+            db.rollback()
+            raise HTTPException(status_code=503, detail="Missing online invoice transaction")
+        escrow = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).with_for_update().one_or_none()
+        if escrow:
+            escrow.held_for_review = True
+            escrow.review_reason = "Late payment or online invoice charge mismatch"
+        transaction.status = PaymentStatus.SUCCESS
+        transaction.payment_metadata = {**(transaction.payment_metadata or {}), "late_payment_review": True}
+        db.commit()
+        logger.error("Online payment requires review: %s", reference)
+        return {"status": "review", "invoice_id": invoice_id}
     if usd_quote:
         from decimal import Decimal
 
@@ -748,10 +778,18 @@ def _handle_paystack_invoice_payment(payload: dict, db: Session, signature: str 
         raise HTTPException(status_code=503, detail="Payment verification unavailable. Retry later.") from exc
     if status.status != "successful":
         return {"status": "ignored", "reason": "charge not successful on verify"}
-    if transaction is not None and (
-        status.amount_kobo is None
-        or (status.currency or "").upper() != transaction.currency.upper()
-        or int(status.amount_kobo) < int(transaction.amount)
+    from app.services.international_pricing import reconcile_charge, verified_pricing
+
+    if transaction is None:
+        logger.error("No recorded Paystack invoice transaction ref=%s", reference)
+        return {"status": "error", "message": "Unknown invoice transaction"}
+    verified = (status.raw or {}).get("data") or {}
+    amounts = reconcile_charge(transaction.amount, status.amount_kobo, verified)
+    if (
+        amounts is None or (status.currency or "").upper() != transaction.currency.upper()
+        or verified.get("reference", reference) != reference
+        or (amounts["customer_fee_kobo"] and verified.get("reference") != reference)
+        or ("paystack_amounts" in stored and stored["paystack_amounts"] != amounts)
     ):
         logger.error(
             "Paystack webhook amount/currency mismatch ref=%s verify=%s %s expected=%s %s",
@@ -763,13 +801,10 @@ def _handle_paystack_invoice_payment(payload: dict, db: Session, signature: str 
         )
         return {"status": "error", "message": "amount or currency mismatch"}
 
-    meta = (transaction.payment_metadata or {}) if transaction else {}
-    if transaction is not None and meta.get("requires_merchant_verification"):
-        verified = (status.raw or {}).get("data") or {}
+    meta = {**stored, "paystack_amounts": amounts}
+    if meta.get("requires_merchant_verification"):
         if meta.get("requires_provider_settlement"):
-            from app.services.international_pricing import verified_pricing
-
-            if verified.get("reference") != reference or status.amount_kobo != transaction.amount:
+            if verified.get("reference") != reference:
                 logger.error("Paystack held charge verification mismatch ref=%s", reference)
                 return {"status": "error", "message": "held charge mismatch"}
             meta = {
@@ -782,7 +817,7 @@ def _handle_paystack_invoice_payment(payload: dict, db: Session, signature: str 
                 meta["verified_pricing"] = verified_pricing(verified)
         if verified.get("channel") == "bank_transfer" and not meta.get("usd_checkout"):
             meta = {**meta, "requires_merchant_verification": False}
-        transaction.payment_metadata = meta
+    transaction.payment_metadata = meta
 
     # Confirmed genuine — record dedup (only now) then finalize.
     if _record_webhook(db, "paystack:invoice_payment", reference, signature) and _invoice_payment_completed(

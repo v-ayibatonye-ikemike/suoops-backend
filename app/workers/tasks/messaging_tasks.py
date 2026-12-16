@@ -808,7 +808,7 @@ def _send_customer_whatsapp_reminder(
             from app.utils.invoice_delivery import template_bank_params
 
             bank_name, account_number, _ = template_bank_params(
-                issuer, online_only=bool(getattr(issuer, "online_payments_active", False))
+                issuer, online_only=inv.online_fee_kobo is not None or inv.channel == "storefront"
             )
 
             components = [

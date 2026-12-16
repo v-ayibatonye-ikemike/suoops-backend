@@ -45,7 +45,8 @@ async def send_invoice_email(
         msg = MIMEMultipart()
         msg["From"] = from_email
         msg["To"] = recipient_email
-        msg["Subject"] = f"{subject} - {invoice.invoice_id}"
+        number = getattr(invoice, "display_number", None) or invoice.invoice_id
+        msg["Subject"] = f"{subject} - {number}"
 
         frontend_url = getattr(settings, "FRONTEND_URL", "https://suoops.com")
         payment_link = f"{frontend_url.rstrip('/')}/pay/{invoice.invoice_id}"
@@ -54,7 +55,7 @@ async def send_invoice_email(
 Hello {invoice.customer.name if invoice.customer else 'Customer'},
 
 Invoice Details:
-- Invoice ID: {invoice.invoice_id}
+- Invoice number: {number}
 - Amount: {display_total(invoice)}
 - Status: {invoice.status.replace('_', ' ').title()}
 {f"- Due Date: {invoice.due_date.strftime('%B %d, %Y')}" if invoice.due_date else ""}
@@ -81,7 +82,7 @@ Powered by SuoOps
                     response.raise_for_status()
                 pdf_attachment = MIMEApplication(response.content, _subtype="pdf")
                 pdf_attachment.add_header(
-                    "Content-Disposition", "attachment", filename=f"Invoice_{invoice.invoice_id}.pdf"
+                    "Content-Disposition", "attachment", filename=f"Invoice-{number}.pdf"
                 )
                 msg.attach(pdf_attachment)
             except Exception as e:  # pragma: no cover
@@ -132,15 +133,16 @@ async def send_receipt_email(
         except Exception:  # pragma: no cover
             business_name = None
         subject_business = f"{business_name} - " if business_name else ""
-        msg["Subject"] = f"Payment Receipt - {subject_business}{invoice.invoice_id}"
+        number = getattr(invoice, "display_number", None) or invoice.invoice_id
+        msg["Subject"] = f"Payment Receipt - {subject_business}{number}"
 
         body = f"""
 Hello {invoice.customer.name if invoice.customer else 'Customer'},
 
-Thank you for your payment! We have received your payment for invoice {invoice.invoice_id}.
+Thank you for your payment! We have received your payment for invoice {number}.
 
 Payment Confirmation:
-- Invoice ID: {invoice.invoice_id}
+- Invoice number: {number}
 - Amount Paid: {display_total(invoice)}
 - Status: PAID ✓
 - Payment Date: {datetime.now(timezone.utc).strftime('%B %d, %Y %H:%M:%S UTC')}
@@ -164,7 +166,7 @@ Powered by SuoOps
                     response.raise_for_status()
                 pdf_attachment = MIMEApplication(response.content, _subtype="pdf")
                 pdf_attachment.add_header(
-                    "Content-Disposition", "attachment", filename=f"Receipt_{invoice.invoice_id}.pdf"
+                    "Content-Disposition", "attachment", filename=f"Receipt-{number}.pdf"
                 )
                 msg.attach(pdf_attachment)
             except Exception as e:  # pragma: no cover

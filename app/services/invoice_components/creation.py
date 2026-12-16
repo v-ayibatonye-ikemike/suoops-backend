@@ -14,7 +14,7 @@ from app.core.exceptions import MissingBankDetailsError, SaleOperationConflictEr
 from app.models import models
 from app.services.fiscalization_service import VATCalculator
 from app.utils.id_generator import generate_id
-from app.utils.invoice_delivery import invoice_has_contact, is_online_only
+from app.utils.invoice_delivery import hide_merchant_bank, online_invoice_fee
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +156,12 @@ class InvoiceCreationMixin:
                 )
                 return existing
 
+        online = False
+        if invoice_type == "revenue" and not settle_paid and data.get("channel") != "storefront":
+            owner = self.db.query(models.User).filter_by(id=issuer_id).populate_existing().with_for_update().one()
+            online = owner.online_payments_active
+            if online:
+                consume_balance = False
         if consume_balance:
             self.enforce_quota(issuer_id, invoice_type, amount=data.get("amount"))
 
@@ -203,7 +209,7 @@ class InvoiceCreationMixin:
         if invoice_type == "expense":
             status = "paid"
             paid_at = dt.datetime.now(dt.timezone.utc)
-        elif has_contact_info or data.get("currency") == "USDT":
+        elif online or has_contact_info or data.get("currency") == "USDT":
             # Has contact info - pending notification
             status = "pending"
             paid_at = None
@@ -259,10 +265,10 @@ class InvoiceCreationMixin:
 
         # Lock in the SuoOps commission for this invoice at creation so reports
         # read the fee actually charged, not a recompute at the current rate.
-        # Storefront/online orders are billed the storefront rate (Paystack
-        # collects it on payment); every other revenue invoice is billed the
-        # manual rate from the wallet. Expenses carry no fee.
-        if invoice.currency == "USDT":
+        if online:
+            invoice.online_fee_kobo = online_invoice_fee(int(invoice.amount * 100))
+            invoice.platform_fee_kobo = 0
+        elif invoice.currency == "USDT":
             invoice.platform_fee_kobo = 0
         elif invoice_type == "revenue":
             from app.utils.feature_gate import platform_fee_kobo
@@ -449,7 +455,7 @@ class InvoiceCreationMixin:
         from app.workers.tasks import generate_invoice_pdf_async
 
         bank_details = None
-        online_only = is_online_only(user, has_contact=invoice_has_contact(invoice), channel=invoice.channel)
+        online_only = invoice.online_fee_kobo is not None or hide_merchant_bank(user, invoice.channel)
         if invoice_type == "revenue" and not online_only and invoice.currency != "USDT":
             bank_details = self._ensure_bank_details(user)
 
@@ -474,7 +480,7 @@ class InvoiceCreationMixin:
     def _generate_pdf(self, invoice: models.Invoice, invoice_type: str, user: models.User) -> str | None:
         from app.storage.s3_client import s3_client
 
-        online_only = is_online_only(user, has_contact=invoice_has_contact(invoice), channel=invoice.channel)
+        online_only = invoice.online_fee_kobo is not None or hide_merchant_bank(user, invoice.channel)
         bank_details = (
             self._ensure_bank_details(user)
             if invoice_type == "revenue" and not online_only and invoice.currency != "USDT" else None

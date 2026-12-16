@@ -47,6 +47,28 @@ def test_invalid_charge_excluded(get, change):
     assert not settled_charges(DAY, DAY)
 
 
+def test_customer_fee_indexes_only_paid_amount(get):
+    charge = {**CHARGE, "requested_amount": 56000, "fees": 900, "amount": 56900}
+    get.side_effect = [page([SETTLEMENT]), page([charge])]
+    assert settled_charges(DAY, DAY) == {("INVPAY-example", "17", 56900): 42}
+
+
+@pytest.mark.parametrize("change", [
+    {"requested_amount": 55000}, {"requested_amount": 55000, "fees": 999},
+    {"requested_amount": 56001}, {"requested_amount": "56000"},
+    {"fees": True}, {"fees": -1}, {"fees": 56000},
+])
+def test_inconsistent_settlement_amounts_excluded(get, change):
+    get.side_effect = [page([SETTLEMENT]), page([{**CHARGE, **change}])]
+    assert not settled_charges(DAY, DAY)
+
+
+def test_same_charge_cannot_settle_for_two_amounts(get):
+    get.side_effect = [page([SETTLEMENT]), page([CHARGE, {**CHARGE, "amount": 56900}])]
+    with pytest.raises(CollectionError, match="Conflicting"):
+        settled_charges(DAY, DAY)
+
+
 @pytest.mark.parametrize("failure", [httpx.ReadTimeout("timeout"), page([CHARGE], count=None)])
 def test_unavailable_or_incomplete_evidence(get, failure):
     get.side_effect = [page([SETTLEMENT]), failure]

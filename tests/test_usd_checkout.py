@@ -70,7 +70,8 @@ def test_cbn_uses_latest_weighted_average_and_keeps_friday_for_monday(monkeypatc
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_checkout_reserves_exact_ngn_charge_and_reuses_link(db_session, usd_invoice, monkeypatch, cancel):
+@pytest.mark.parametrize("extra", [0, 1950])
+async def test_checkout_reserves_exact_ngn_charge_and_reuses_link(db_session, usd_invoice, monkeypatch, cancel, extra):
     merchant, invoice = usd_invoice
     for name, value in {
         "USD_NGN_CHECKOUT_ENABLED": True, "ESCROW_ENABLED": True, "PAYSTACK_SECRET": "fixture",
@@ -123,7 +124,9 @@ async def test_checkout_reserves_exact_ngn_charge_and_reuses_link(db_session, us
         verified.raw = {"data": {"reference": reference, "channel": "bank_transfer"}}
         assert _handle_paystack_invoice_payment(event, db_session, None)["status"] == "error"
         assert invoice.status == ("cancelled" if cancel else "pending")
-        verified.amount_kobo = quote["ngn_kobo"]
+        verified.amount_kobo = quote["ngn_kobo"] + extra
+        if extra:
+            verified.raw["data"].update(requested_amount=quote["ngn_kobo"], fees=extra)
         with patch("app.services.invoice_components.status.InvoiceStatusMixin._complete_paid_invoice"):
             result = _handle_paystack_invoice_payment(event, db_session, None)
         if cancel:
@@ -137,3 +140,16 @@ async def test_checkout_reserves_exact_ngn_charge_and_reuses_link(db_session, us
     assert escrow.status == "held"
     assert transaction.payment_metadata["requires_provider_settlement"] is True
     assert transaction.payment_metadata["provider_transaction_id"] == "1234"
+    assert transaction.amount == quote["ngn_kobo"]
+    assert transaction.payment_metadata["paystack_amounts"]["customer_fee_kobo"] == extra
+    if extra:
+        from app.services.escrow_service import _provider_settlement_cleared
+
+        with (
+            patch("app.services.merchant_payment_policy.merchant_verified", return_value=True),
+            patch("app.services.paystack_settlements.settled_charges") as settled,
+        ):
+            settled.return_value = {(reference, "1234", transaction.amount): "s1"}
+            assert not _provider_settlement_cleared(db_session, escrow)
+            settled.return_value = {(reference, "1234", transaction.amount + extra): "s2"}
+            assert _provider_settlement_cleared(db_session, escrow)

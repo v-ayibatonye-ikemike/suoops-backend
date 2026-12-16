@@ -51,3 +51,14 @@ def test_list_hides_unpaid_storefront(db_session):
     assert "INV-NORMAL-PEND" in ids  # a normal pending invoice still shows
     # The total count also excludes the abandoned order.
     assert total == 2
+
+
+def test_invoice_number_search_preserves_payment_id(db_session):
+    seller = _seed(db_session)
+    svc = build_invoice_service(db_session)
+    original = db_session.query(models.Invoice).filter_by(invoice_id="INV-NORMAL-PEND").one()
+    number = f"INV-{original.id:06d}"
+    assert original.display_number == number
+    rows, total = svc.list_invoices(seller.id, search=f"#{number}", limit=100)
+    assert total == 1
+    assert rows[0].invoice_id == "INV-NORMAL-PEND"

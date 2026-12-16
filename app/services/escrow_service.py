@@ -441,6 +441,10 @@ def create_order_escrow(
     # so the seller is paid the FULL goods value. The fee is retained by the
     # platform out of the buyer's payment — it is never deducted from the seller.
     payout_kobo = gross_kobo
+    if getattr(invoice, "online_fee_kobo", None) is not None:
+        if fee_kobo or invoice.currency != "NGN" or not 0 <= invoice.online_fee_kobo < gross_kobo:
+            raise EscrowError("Online invoice commission does not match this checkout")
+        payout_kobo -= invoice.online_fee_kobo
     if invoice.currency == "USDT":
         # The fixed input already includes protection; refund the full converted gross.
         payout_kobo -= fee_kobo
@@ -671,8 +675,20 @@ def _provider_settlement_cleared(db: Session, escrow, cache: dict | None = None)
         logger.exception("Card settlement verification unavailable for escrow=%s; payout remains held", escrow.id)
         return False
     identity = (escrow.charge_reference, str(provider_id))
+    settled_amount = transaction.amount
+    if collector == "paystack" and "paystack_amounts" in meta:
+        from app.services.international_pricing import reconcile_charge
+
+        amounts = meta["paystack_amounts"]
+        if not isinstance(amounts, dict) or amounts != reconcile_charge(
+            transaction.amount, amounts.get("paid_kobo"),
+            {"requested_amount": transaction.amount, "fees": amounts.get("processor_kobo")},
+        ):
+            logger.error("Invalid Paystack charge breakdown; escrow=%s remains held", escrow.id)
+            return False
+        settled_amount = amounts["paid_kobo"]
     settlement_id = cache[cache_key].get(
-        (*identity, transaction.amount) if collector == "paystack" else identity
+        (*identity, settled_amount) if collector == "paystack" else identity
     )
     if not settlement_id:
         logger.info("Card collection has not settled; escrow=%s remains held", escrow.id)
@@ -1169,9 +1185,8 @@ def _collector_for_charge(db: Session, charge_reference: str) -> str:
 def refund_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason: str = "dispute") -> bool:
     """Refund the buyer for a held/disputed order via the COLLECTING provider.
 
-    A refund reverses the exact original charge, so it routes back through the
-    provider that collected the order (Paystack or Flutterwave). The full gross
-    amount is refunded (funds were held, never transferred to the seller).
+    Refund goods, service and delivery through the collecting provider.
+    A Paystack surcharge collected outside the order is not held in escrow.
     Idempotent: once ``refunded`` it is a no-op. Raises EscrowError on a genuine
     failure so the caller can retry (row stays in its current state).
     """
@@ -1225,8 +1240,6 @@ def refund_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason: 
     try:
         data = collector.refund(
             reference=escrow.charge_reference,
-            # Make the buyer whole: refund everything they paid — goods, the
-            # platform service fee (charged on top at checkout) and delivery.
             amount_kobo=(
                 int(escrow.gross_kobo)
                 + int(getattr(escrow, "fee_kobo", 0) or 0)

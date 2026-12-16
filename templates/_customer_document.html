@@ -1,0 +1,85 @@
+{% set d = document_data(invoice, is_receipt|default(false)) %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{ d.title }} {{ d.number }}</title>
+<style>
+  @page {
+    size: A4; margin: 17mm 17mm 22mm;
+    @bottom-left { content: "Powered by SuoOps"; font: 9pt sans-serif; color: #526a66 }
+    @bottom-right { content: string(number) "    /    " counter(page); font: 9pt sans-serif; color: #526a66 }
+  }
+  body { margin: 0; font: 10pt/1.5 "DejaVu Sans", sans-serif; color: #142f2b; overflow-wrap: anywhere }
+  header, section, .portal { display: flex; align-items: center; break-inside: avoid }
+  header { padding-bottom: 16pt; border-bottom: 2pt solid #006e51 }
+  header img { width: 54pt; height: 54pt; object-fit: contain; margin-right: 12pt }
+  header strong { max-width: 52%; font-size: 17pt }
+  aside { margin-left: auto; text-align: right; max-width: 46% }
+  h1 { margin: 0; font-size: 26pt; line-height: 1.2 }
+  .number { string-set: number content(); color: #526a66 }
+  section { margin: 24pt 0 30pt; align-items: flex-start }
+  section div { max-width: 51% }
+  section strong { display: block; font-size: 13pt }
+  small, th, b { font-weight: bold; color: #006e51; letter-spacing: .6pt }
+  small, th { font-size: 8pt }
+  table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums }
+  tr, article { break-inside: avoid }
+  th, td { text-align: right; padding: 10pt 0 10pt 6pt; border-bottom: .6pt solid #d6e3df }
+  th { color: #526a66 }
+  th:first-child, td:first-child { text-align: left; width: 40%; padding-left: 0 }
+  th:nth-child(2) { width: 8% }
+  td:last-child { font-weight: bold }
+  article { margin-top: 14pt; text-align: right }
+  article span { display: inline-block; min-width: 155pt; max-width: 65%; margin-left: 12pt }
+  .total { color: #006e51; font-weight: bold; font-size: 12pt; margin-top: 8pt }
+  .total span { font-size: 20pt }
+  .portal { margin: 28pt 0 12pt; padding-top: 14pt; border-top: .6pt solid #d6e3df; text-align: left }
+  .portal img { width: 78pt; margin-right: 16pt }
+  a { color: #006e51; font-size: 13pt; font-weight: bold }
+  footer { text-align: left; color: #526a66; font-size: 9pt }
+</style>
+</head>
+<body>
+<header>
+  {% if logo_url %}<img src="{{ logo_url }}" alt="">{% endif %}
+  <strong>{{ business_name or d.merchant }}</strong>
+  <aside><h1>{{ d.title }}</h1><div class="number">{{ d.number }}</div></aside>
+</header>
+<section>
+  <div>
+    <small>{{ 'RECEIVED FROM' if is_receipt else 'BILL TO' }}</small>
+    <strong>{{ d.customer }}</strong>
+    {% for contact in d.contacts %}{{ contact }}<br>{% endfor %}
+  </div>
+  <aside>
+    <b>{{ d.status }}</b>
+    {% for key, value in d.dates %}<br>{{ key }}: {{ value }}{% endfor %}
+    {% if is_receipt %}<br>Paid: {{ paid_at_display }}{% endif %}
+  </aside>
+</section>
+<table>
+  <thead><tr><th>DESCRIPTION</th><th>QTY</th><th>UNIT PRICE</th><th>AMOUNT</th></tr></thead>
+  <tbody>
+  {% for row in d['items'] %}
+    <tr>{% for value in row %}<td>{{ value }}</td>{% endfor %}</tr>
+  {% endfor %}
+  </tbody>
+</table>
+<article>
+  {% for key, value in d.adjustments %}<div>{{ key }}<span>{{ value }}</span></div>{% endfor %}
+  <div class="total">{{ d.label }}<span>{{ d.total }}</span></div>
+  {% if customer_portal_url %}
+  <div class="portal">
+    {% if qr_code %}<img src="{{ qr_code }}" alt="QR code">{% endif %}
+    <div><a href="{{ customer_portal_url }}">{{ d.action }}</a><br>{{ d.hint }}</div>
+  </div>
+  {% endif %}
+  <footer>
+    {% if created_by_name %}Prepared by: {{ created_by_name }}<br>{% endif %}
+    {% if confirmed_by_name %}Confirmed by: {{ confirmed_by_name }}{% endif %}
+    {% if watermark_text and not is_receipt %}{{ watermark_text }}{% endif %}
+  </footer>
+</article>
+</body>
+</html>

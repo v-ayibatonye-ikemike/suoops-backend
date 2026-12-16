@@ -47,6 +47,70 @@ def _seed(db):
     return issuer, inv
 
 
+@pytest.mark.parametrize("amount,fee", [(49, 0), (50, 1), (150000, 1500), (20000000, 200000), (500000000, 200000)])
+def test_online_invoice_rate(amount, fee):
+    from app.utils.invoice_delivery import online_invoice_fee
+
+    assert online_invoice_fee(amount) == fee
+
+
+def _new_online(db):
+    from app.services.invoice_service import build_invoice_service
+
+    issuer, _ = _seed(db)
+    issuer.wallet_balance_kobo = 0
+    issuer.invoice_balance = 0
+    db.commit()
+    svc = build_invoice_service(db)
+    with patch.object(svc, "_generate_pdf", return_value=None):
+        invoice = svc.create_invoice(issuer.id, {
+            "customer_name": "Example", "amount": Decimal("1500.00"), "currency": "NGN",
+            "lines": [{"description": "Design", "unit_price": Decimal("1500.00"), "quantity": 1}],
+        })
+    assert invoice.status == "pending"
+    assert invoice.online_fee_kobo == 1500
+    assert invoice.platform_fee_kobo == issuer.wallet_balance_kobo == 0
+    return svc, issuer, invoice
+
+
+def test_online_only_survives_settings_and_cancellation(db_session):
+    svc, issuer, invoice = _new_online(db_session)
+    issuer.paystack_subaccount_active = False
+    db_session.commit()
+    for status in ("paid", "awaiting_confirmation"):
+        with pytest.raises(ValueError, match="verified online"):
+            svc.update_status(issuer.id, invoice.invoice_id, status, force=True)
+    svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
+    assert invoice.platform_fee_kobo == issuer.wallet_balance_kobo == 0
+    with pytest.raises(ValueError, match="closed"):
+        svc.update_status(issuer.id, invoice.invoice_id, "pending")
+
+
+@pytest.mark.asyncio
+async def test_success_invoice_split_retries_and_cancellation(db_session):
+    svc, issuer, invoice = _new_online(db_session)
+    invoice.customer.email = "buyer@example.com"
+    db_session.commit()
+    with patch("httpx.AsyncClient") as client:
+        response = Mock()
+        response.json.return_value = {"status": True, "data": {"authorization_url": "https://paystack.test/pay"}}
+        post = AsyncMock(return_value=response)
+        client.return_value.__aenter__.return_value.post = post
+        first = await start_invoice_payment(db_session, invoice, issuer, bank_transfer_only=True)
+        again = await start_invoice_payment(db_session, invoice, issuer, bank_transfer_only=True)
+        assert first["reference"] == again["reference"]
+        post.assert_awaited_once()
+        assert post.call_args.kwargs["json"]["transaction_charge"] == 1500
+        assert post.call_args.kwargs["json"]["amount"] == 150000
+    with pytest.raises(ValueError, match="unresolved"):
+        svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
+    assert invoice.platform_fee_kobo == 0
+    for _ in range(2):
+        svc.update_status(issuer.id, invoice.invoice_id, "paid", via_online=True)
+        assert invoice.platform_fee_kobo == 1500
+        assert issuer.wallet_balance_kobo == 0
+
+
 def test_invoice_quota_returns_exact_wallet_only_to_owner(db_session):
     from app.api.routes_invoice import get_invoice_quota
 
@@ -64,6 +128,8 @@ async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeyp
     from app.services import invoice_payment_service as payments
 
     issuer, invoice = _seed(db_session)
+    invoice.online_fee_kobo = 11000
+    db_session.commit()
     monkeypatch.setattr(payments.settings, "ENV", "prod")
     monkeypatch.setattr(payments.settings, "ESCROW_ENABLED", True)
     monkeypatch.setattr(payments.settings, "BITNOB_LIVE_CHECKOUT_ENABLED", True)
@@ -71,6 +137,13 @@ async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeyp
     with patch("app.services.merchant_payment_policy.merchant_verified", return_value=True):
         reference = reserve_bitnob_checkout(db_session, invoice, issuer, deposit_rate=Decimal("1500"))
         assert reserve_bitnob_checkout(db_session, invoice, issuer) == reference
+    escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
+    assert escrow.payout_kobo == 1089000
+    assert escrow.fee_kobo == 0
+    from app.services.invoice_service import build_invoice_service
+
+    with pytest.raises(ValueError, match="unresolved"):
+        build_invoice_service(db_session).update_status(issuer.id, invoice.invoice_id, "cancelled")
     with patch("app.services.collections.get_collection_provider_named") as provider:
         with pytest.raises(PaymentInitError, match="reserved for USDT"):
             await start_invoice_payment(db_session, invoice, issuer)
@@ -307,7 +380,8 @@ def test_collection_limit_boundaries(db_session, tier, order, held):
 
 
 @pytest.mark.asyncio
-async def test_start_invoice_payment_populates_plan_columns(db_session):
+@pytest.mark.parametrize("transfer_only", [False, True])
+async def test_start_invoice_payment_populates_plan_columns(db_session, monkeypatch, transfer_only):
     """The PaymentTransaction must set the legacy NOT NULL plan_before/plan_after
     columns; omitting them previously caused a NotNullViolation on commit."""
     issuer, inv = _seed(db_session)
@@ -319,9 +393,10 @@ async def test_start_invoice_payment_populates_plan_columns(db_session):
         "data": {"authorization_url": "https://paystack.test/pay/xyz"},
     }
 
+    monkeypatch.setattr("app.services.invoice_payment_service.merchant_cards_available", lambda _: True)
     with patch("httpx.AsyncClient") as mock_client:
         mock_client.return_value.__aenter__.return_value.post = AsyncMock(return_value=mock_response)
-        result = await start_invoice_payment(db_session, inv, issuer)
+        result = await start_invoice_payment(db_session, inv, issuer, bank_transfer_only=transfer_only)
 
     assert result["authorization_url"] == "https://paystack.test/pay/xyz"
     assert result["reference"].startswith("INVPAY-INV-PAYTEST-1-")
@@ -337,6 +412,7 @@ async def test_start_invoice_payment_populates_plan_columns(db_session):
     assert payload["amount"] == tx.amount
     assert payload["subaccount"] == issuer.paystack_subaccount_code
     assert payload["transaction_charge"] == 0
+    assert payload["channels"] == (["bank_transfer"] if transfer_only else ["card", "bank_transfer"])
 
 
 @pytest.mark.asyncio
@@ -353,13 +429,13 @@ async def test_foreign_priced_invoice_cannot_be_charged_as_naira(db_session, cur
 
 
 @pytest.mark.parametrize("approved,active,currency,channel,online,international,only", [
-    (False, True, "NGN", "whatsapp", True, False, False),
-    (True, True, "NGN", "whatsapp", True, True, False),
+    (False, True, "NGN", "whatsapp", True, False, True),
+    (True, True, "NGN", "whatsapp", True, True, True),
     (True, False, "NGN", "whatsapp", False, False, False),
-    (True, True, "USD", "whatsapp", False, False, False),
+    (True, True, "USD", "whatsapp", False, False, True),
     (True, True, "NGN", "storefront", True, False, True),
 ])
-def test_invoice_options_keep_bank_transfer_and_gate_international_claims(
+def test_invoice_options_hide_online_bank_details_and_gate_international_claims(
     db_session, monkeypatch, approved, active, currency, channel, online, international, only,
 ):
     from app.api.routes_invoice_public import _public_invoice_payload
@@ -377,6 +453,9 @@ def test_invoice_options_keep_bank_transfer_and_gate_international_claims(
     assert result["international_cards_available"] is international
     assert result["online_only"] is only
     assert result["account_number"] == (None if only else issuer.account_number)
+    assert result["cards_available"] is international
+    assert result["bank_name"] == (None if only else issuer.bank_name)
+    assert result["account_name"] == (None if only else issuer.account_name)
 
 
 def test_normal_invoice_online_checkout_reuses_shared_service(client, db_session, monkeypatch):

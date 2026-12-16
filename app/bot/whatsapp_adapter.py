@@ -1268,7 +1268,8 @@ class WhatsAppHandler:
             "👛 *Your invoice wallet*\n\n"
             f"Balance: *₦{wallet_naira:,}*\n\n"
             "Manual invoices cost 0.5% (min ₦100, amount-based caps up to ₦2,000) from your wallet at "
-            "creation. Storefront orders are free — the customer pays 3% online.\n\n"
+            "creation. Online invoices cost ₦0 upfront and 1% on payment (max ₦2,000). "
+            "For storefront orders the customer pays 3% online.\n\n"
         )
         if wallet_naira < 500:
             msg += "⚠️ Running low — "

@@ -10,11 +10,11 @@ from typing import TYPE_CHECKING
 import qrcode
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 from app.core.config import settings
 from app.models.models import Invoice
+from app.services.pdf_document import document_data, render_document
 from app.utils.invoice_money import display_value, invoice_symbol
 
 if TYPE_CHECKING:  # pragma: no cover - for type hints only
@@ -47,6 +47,24 @@ class PDFService:
         )
         # Expose Python builtins the templates need
         self.jinja.globals["float"] = float
+        self.jinja.globals["document_data"] = document_data
+
+    def _document_logo(self, logo_url):
+        if not logo_url or logo_url.startswith("data:image/"):
+            return logo_url
+        return self._fetch_receipt_as_data_url(logo_url)
+
+    def _issuer_logo(self, invoice):
+        stored = getattr(getattr(invoice, "issuer", None), "logo_url", None)
+        if not stored or stored.startswith("data:image/"):
+            return stored
+        try:
+            key = self.s3.extract_key_from_url(stored)
+            if key:
+                return self.s3.get_presigned_url(key, expires_in=3600) or stored
+        except Exception:
+            logger.warning("Could not refresh merchant logo for %s", invoice.invoice_id)
+        return stored
 
     def generate_invoice_pdf(
         self,
@@ -68,6 +86,8 @@ class PDFService:
         """
         customer_portal_url = self._build_customer_portal_url(invoice.invoice_id)
         expense = getattr(invoice, "invoice_type", None) == "expense"
+        if not expense and not logo_url:
+            logo_url = self._issuer_logo(invoice)
         qr_code_data = self._generate_qr_code(invoice.invoice_id) if expense else self._qr_for_url(customer_portal_url)
 
         if settings.HTML_PDF_ENABLED and _WEASY_AVAILABLE:
@@ -89,7 +109,13 @@ class PDFService:
                 logger.error("WeasyPrint timed out after %ds for %s", _PDF_TIMEOUT, invoice.invoice_id)
             except Exception as e:  # noqa: BLE001
                 logger.warning("HTML PDF generation failed (%s); falling back to ReportLab", e)
-        # fallback path
+        if not expense:
+            pdf_bytes = render_document(
+                invoice, customer_portal_url, qr_code_data, self._document_logo(logo_url)
+            )
+            return self.s3.upload_bytes(pdf_bytes, f"invoices/{invoice.invoice_id}.pdf")
+
+        # Expense fallback
         buffer = BytesIO()
         c = canvas.Canvas(buffer, pagesize=A4)
         c.setFont("Helvetica-Bold", 16)
@@ -100,20 +126,6 @@ class PDFService:
         c.drawString(40, 760, f"Amount: {_sym}{display_value(invoice, invoice.amount):,.2f}")
 
         y = 720
-        if not expense:
-            status = invoice.status
-            label = "View invoice & pay" if status == "pending" else "View invoice status"
-            c.drawString(40, 740, f"Status: {status.replace('_', ' ').title()}")
-            c.setFillColorRGB(0, 0.35, 0.28)
-            c.setFont("Helvetica-Bold", 12)
-            c.drawString(40, y, label)
-            c.linkURL(customer_portal_url, (40, y - 5, 180, y + 14))
-            c.setFillColorRGB(0, 0, 0)
-            c.setFont("Helvetica", 10)
-            c.drawString(40, 700, "Tap the link or scan the code to check the latest status.")
-            image = ImageReader(BytesIO(base64.b64decode(qr_code_data.split(",", 1)[1])))
-            c.drawImage(image, 450, 654, 84, 84)
-            y = 650
         # Invoice lines
         c.setFont("Helvetica-Bold", 12)
         y -= 10
@@ -133,11 +145,7 @@ class PDFService:
         return url
 
     def generate_receipt_pdf(self, invoice: Invoice) -> str:
-        """Generate a payment receipt PDF with PAID watermark.
-
-        Uses HTML template if available (receipt.html), otherwise
-        falls back to a minimal ReportLab layout with diagonal PAID watermark.
-        """
+        """Generate a payment receipt with a linked verification page."""
         paid_at_display = None
         if getattr(invoice, "paid_at", None):
             try:
@@ -149,21 +157,10 @@ class PDFService:
 
         # Generate QR code for receipt verification
         qr_code_data = self._generate_qr_code(invoice.invoice_id)
+        verification_url = self._verification_url(invoice.invoice_id)
 
-        # Get business info (logo and name) from issuer
-        logo_url = None
-        business_name = None
-        if hasattr(invoice, "issuer") and invoice.issuer:
-            business_name = getattr(invoice.issuer, "business_name", None)
-            # Generate fresh presigned URL for logo if stored
-            stored_logo_url = getattr(invoice.issuer, "logo_url", None)
-            if stored_logo_url:
-                logo_key = self.s3.extract_key_from_url(stored_logo_url)
-                if logo_key:
-                    logo_url = self.s3.get_presigned_url(logo_key, expires_in=3600)
-                if not logo_url:
-                    # Fallback to stored URL if key extraction fails
-                    logo_url = stored_logo_url
+        logo_url = self._issuer_logo(invoice)
+        business_name = getattr(getattr(invoice, "issuer", None), "business_name", None)
 
         if settings.HTML_PDF_ENABLED and _WEASY_AVAILABLE:
             try:
@@ -173,7 +170,6 @@ class PDFService:
                     template = self.jinja.get_template(template_name)
                 except Exception:  # noqa: BLE001
                     template = self.jinja.get_template("invoice.html")
-                watermark_text = "PAID"  # force PAID watermark on receipt
 
                 # Get creator name if available
                 created_by_name = None
@@ -193,9 +189,8 @@ class PDFService:
                     bank_details=None,
                     logo_url=logo_url,
                     business_name=business_name,
-                    customer_portal_url=None,
+                    customer_portal_url=verification_url,
                     qr_code=qr_code_data,
-                    watermark_text=watermark_text,
                     paid_at_display=paid_at_display,
                     is_receipt=True,
                     created_by_name=created_by_name,
@@ -212,49 +207,9 @@ class PDFService:
             except Exception as e:  # noqa: BLE001
                 logger.warning("Receipt HTML generation failed (%s); using fallback", e)
 
-        # Fallback ReportLab rendering
-        buf = BytesIO()
-        c = canvas.Canvas(buf, pagesize=A4)
-        c.setFont("Helvetica-Bold", 18)
-        c.drawString(40, 800, f"Payment Receipt {invoice.invoice_id}")
-        c.setFont("Helvetica", 11)
-        y = 775
-        c.drawString(40, y, f"Customer: {getattr(invoice.customer, 'name', 'Customer')}")
-        y -= 15
-        _sym = invoice_symbol(invoice)
-        c.drawString(40, y, f"Amount Paid: {_sym}{display_value(invoice, invoice.amount):,.2f}")
-        y -= 15
-        c.drawString(40, y, "Status: PAID")
-        y -= 15
-        c.drawString(40, y, f"Payment Date: {paid_at_display}")
-        y -= 15
-
-        # Add creator and confirmer info
-        if hasattr(invoice, "created_by") and invoice.created_by:
-            c.drawString(40, y, f"Invoice Created by: {invoice.created_by.name}")
-            y -= 15
-        if hasattr(invoice, "status_updated_by") and invoice.status_updated_by:
-            c.drawString(40, y, f"Payment Confirmed by: {invoice.status_updated_by.name}")
-            y -= 15
-
-        y -= 10
-        c.setFont("Helvetica", 9)
-        c.drawString(
-            40,
-            y,
-            "Thank you for your payment. This receipt confirms full settlement of this invoice.",
+        pdf_bytes = render_document(
+            invoice, verification_url, qr_code_data, self._document_logo(logo_url), paid_at_display
         )
-        # PAID watermark
-        c.saveState()
-        c.setFont("Helvetica-Bold", 70)
-        c.setFillColorRGB(0.0, 0.6, 0.2)  # solid color (ReportLab lacks alpha pre 3.0)
-        c.translate(300, 400)
-        c.rotate(30)
-        c.drawString(-160, 0, "PAID")
-        c.restoreState()
-        c.showPage()
-        c.save()
-        pdf_bytes = buf.getvalue()
         key = f"receipts/{invoice.invoice_id}.pdf"
         url = self.s3.upload_bytes(pdf_bytes, key)
         logger.info("Uploaded fallback receipt PDF for %s", invoice.invoice_id)
@@ -297,7 +252,11 @@ class PDFService:
         # the buyer pays through the portal link, so the invoice must NOT show a
         # "bank details missing — contact the business" warning.
         issuer = getattr(invoice, "issuer", None)
-        online_payments_enabled = bool(issuer is not None and getattr(issuer, "online_payments_active", False))
+        online_payments_enabled = bool(
+            getattr(invoice, "online_fee_kobo", None) is not None or getattr(issuer, "online_payments_active", False)
+        )
+        if online_payments_enabled or getattr(invoice, "channel", None) == "storefront":
+            bank_details = None
 
         # Determine currency symbol from invoice
         currency = getattr(invoice, "currency", "NGN") or "NGN"
@@ -627,8 +586,11 @@ class PDFService:
         """
         # QR points at the branded verification PAGE (not the raw API), so a scan
         # opens a human-readable "Verified by SuoOps" card, not JSON.
-        frontend = settings.FRONTEND_URL.rstrip("/")
-        return self._qr_for_url(f"{frontend}/verify/{invoice_id}")
+        return self._qr_for_url(self._verification_url(invoice_id))
+
+    @staticmethod
+    def _verification_url(invoice_id: str) -> str:
+        return f"{settings.FRONTEND_URL.rstrip('/')}/verify/{invoice_id}"
 
     @staticmethod
     def _qr_for_url(url: str) -> str:

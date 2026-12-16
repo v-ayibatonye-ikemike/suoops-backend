@@ -93,6 +93,34 @@ def _prepare_invoice_collection(
         db.rollback()
         raise PaymentInitError("This checkout is no longer payable. Check its payment status.", 409)
     gross = int(locked.amount * 100)
+    if locked.online_fee_kobo is not None:
+        from app.utils.invoice_delivery import online_invoice_fee
+
+        if (
+            locked.online_fee_kobo != online_invoice_fee(gross)
+            or locked.currency != "NGN" or locked.channel == "storefront"
+            or (escrow and (escrow.fee_kobo or escrow.payout_kobo != gross - locked.online_fee_kobo))
+        ):
+            db.rollback()
+            raise PaymentInitError("The invoice fee changed. Contact support.", 409)
+        prior = db.query(PaymentTransaction).filter(
+            PaymentTransaction.user_id == issuer.id,
+            PaymentTransaction.payment_metadata["invoice_id"].as_string() == locked.invoice_id,
+            PaymentTransaction.status.notin_([PaymentStatus.FAILED, PaymentStatus.CANCELLED]),
+        ).first()
+        if prior:
+            url = (prior.payment_metadata or {}).get("authorization_url")
+            if (
+                prior.status == PaymentStatus.PENDING and url and defer_commit
+                and prior.amount == gross and prior.payment_metadata.get("collector") == collector_name
+                and prior.payment_metadata.get("online_fee_kobo") == locked.online_fee_kobo
+            ):
+                return escrow, None, {
+                    "authorization_url": url, "reference": prior.reference, "amount": prior.amount / 100,
+                    "bank_transfer_only": prior.payment_metadata.get("bank_transfer_only", False),
+                }
+            db.rollback()
+            raise PaymentInitError("A payment attempt is unresolved. Contact support before retrying.", 409)
     quote = None
     currency = (locked.currency or "NGN").upper()
     if currency == "USD" and not split and usd_checkout.eligible(locked, issuer):
@@ -274,6 +302,7 @@ async def start_invoice_payment(
     charge_amount_kobo: int | None = None,
     *,
     quote_token: str | None = None,
+    bank_transfer_only: bool = False,
 ) -> dict:
     """
     Initialize a payment for ``invoice`` on the configured collecting rail.
@@ -343,6 +372,8 @@ async def start_invoice_payment(
     )
     if resumed:
         db.rollback()
+        if resumed.pop("bank_transfer_only", bank_transfer_only) != bank_transfer_only:
+            raise PaymentInitError("A checkout is already open. Continue with the original payment method.", 409)
         return resumed
     if merchant_collection_provider(issuer) != collector_name:
         raise PaymentInitError("Merchant payment eligibility changed. Please retry checkout.", 409)
@@ -361,7 +392,9 @@ async def start_invoice_payment(
     from app.utils.feature_gate import platform_fee_kobo
 
     is_storefront = getattr(invoice, "channel", None) == "storefront"
-    commission_kobo = min(platform_fee_kobo(amount), int(amount * 100)) if is_storefront else 0
+    commission_kobo = (
+        min(platform_fee_kobo(amount), int(amount * 100)) if is_storefront else (invoice.online_fee_kobo or 0)
+    )
 
     customer = getattr(invoice, "customer", None)
     customer_email = (
@@ -394,6 +427,8 @@ async def start_invoice_payment(
             "issuer_id": issuer.id,
             "collector": collector_name,
             "merchant_tier": merchant_tier(issuer),
+            "online_fee_kobo": invoice.online_fee_kobo,
+            "bank_transfer_only": bank_transfer_only,
             **({"usd_checkout": usd_quote, "requires_provider_settlement": True,
                 "requires_merchant_verification": True} if usd_quote else {}),
         },
@@ -434,16 +469,16 @@ async def start_invoice_payment(
                     "issuer_id": issuer.id,
                     "escrow_hold": True,
                     "collector": collector.name,
-                    "cards_allowed": cards_allowed,
+                    "cards_allowed": cards_allowed and not bank_transfer_only,
                 },
             )
         except CollectionError as exc:
-            if not usd_quote:
+            if not usd_quote and invoice.online_fee_kobo is None:
                 transaction.status = PaymentStatus.FAILED
             db.commit()
             logger.error("Escrow collection init error (ref=%s): %s", reference, exc)
             raise PaymentInitError("Payment gateway error. Please try again.", 502) from exc
-        if usd_quote:
+        if usd_quote or invoice.online_fee_kobo is not None:
             db.refresh(invoice, with_for_update=True)
             if invoice.status != "pending":
                 db.rollback()
@@ -477,7 +512,9 @@ async def start_invoice_payment(
                 "subaccount": issuer.paystack_subaccount_code,
                 "bearer": "subaccount",
                 "transaction_charge": commission_kobo,
-                "channels": ["card", "bank_transfer"] if cards_allowed else ["bank_transfer"],
+                "channels": (
+                    ["card", "bank_transfer"] if cards_allowed and not bank_transfer_only else ["bank_transfer"]
+                ),
             }
             resp = await client.post(
                 "https://api.paystack.co/transaction/initialize",
@@ -490,7 +527,8 @@ async def start_invoice_payment(
             resp.raise_for_status()
             data = resp.json()
     except httpx.HTTPError as exc:
-        transaction.status = PaymentStatus.FAILED
+        if invoice.online_fee_kobo is None:
+            transaction.status = PaymentStatus.FAILED
         db.commit()
         logger.error("Paystack invoice-pay init error (ref=%s): %s", reference, exc)
         raise PaymentInitError("Payment gateway error. Please try again.", 502) from exc
@@ -500,6 +538,12 @@ async def start_invoice_payment(
         db.commit()
         raise PaymentInitError(data.get("message", "Payment initialization failed"), 502)
 
+    if invoice.online_fee_kobo is not None:
+        db.refresh(transaction, with_for_update=True)
+        transaction.payment_metadata = {
+            **(transaction.payment_metadata or {}), "authorization_url": data["data"]["authorization_url"]
+        }
+        db.commit()
     return {
         "authorization_url": data["data"]["authorization_url"],
         "reference": reference,
