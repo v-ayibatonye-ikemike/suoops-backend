@@ -20,6 +20,7 @@ def _seed(db):
         account_number="0123456789",
         account_name="OWNER",
         paystack_subaccount_active=True,
+        online_terms_v1_at=models.utcnow(),
         paystack_subaccount_code="ACCT_test123",
     )
     db.add(issuer)
@@ -87,6 +88,31 @@ def _new_online(db):
     assert invoice.online_fee_kobo == 5000
     assert invoice.platform_fee_kobo == issuer.wallet_balance_kobo == 0
     return svc, issuer, invoice
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_paused_links_stay_private_and_new_manual_sales_exceed_online_limits(db_session, legacy):
+    from app.api.routes_invoice_public import _public_invoice_payload
+
+    svc, issuer, invoice = _new_online(db_session)
+    issuer.online_terms_v1_at = None
+    issuer.wallet_balance_kobo = 100_000
+    if legacy:
+        invoice.online_fee_kobo = None
+        invoice.legacy_bank_hidden = True
+    db_session.commit()
+    payload = _public_invoice_payload(invoice, issuer, db_session)
+    assert payload["online_only"] and not payload["online_payments_enabled"]
+    assert payload["account_number"] is None and payload["bank_name"] is None
+    assert not payload["crypto_assets"]
+    amount = Decimal("1500000.00")
+    with patch.object(svc, "_generate_pdf", return_value=None):
+        manual = svc.create_invoice(issuer.id, {
+            "customer_name": "Manual", "amount": amount, "currency": "NGN",
+            "lines": [{"description": "Order", "unit_price": amount, "quantity": 1}],
+        })
+    assert manual.online_fee_kobo is None and not manual.legacy_bank_hidden
+    assert issuer.wallet_balance_kobo == 50_000
 
 
 def test_online_only_survives_settings_and_cancellation(db_session):
@@ -394,12 +420,13 @@ def test_bitnob_surplus_uses_one_intent_even_when_submission_times_out(db_sessio
 
 @pytest.mark.parametrize("tier,order,held", [("basic", 200000, 500000), ("identity", 400000, 1000000)])
 def test_collection_limit_boundaries(db_session, tier, order, held):
-    from app.services.escrow_service import collection_limit_error, create_order_escrow
+    from app.services.escrow_service import collection_limit_error, create_order_escrow, remaining_collection_kobo
 
     user, invoice = _seed(db_session)
     with patch("app.services.merchant_payment_policy.merchant_tier", return_value=tier):
         assert collection_limit_error(db_session, user, order * 100) is None
         assert collection_limit_error(db_session, user, order * 100 + 1)
+        assert remaining_collection_kobo(db_session, user, held) == held * 100
         create_order_escrow(
             db_session, invoice=invoice, seller=user, gross_naira=Decimal(held - order),
             customer_lat=None, customer_lng=None, no_delivery=True, checkout_fee_kobo=0,
@@ -409,8 +436,12 @@ def test_collection_limit_boundaries(db_session, tier, order, held):
         escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
         escrow.gross_kobo += 1
         db_session.commit()
+        assert remaining_collection_kobo(db_session, user, held) == order * 100 - 1
         assert collection_limit_error(db_session, user, order * 100)
         assert collection_limit_error(db_session, user, order * 100, invoice.id) is None
+        escrow.gross_kobo = held * 100 + 1
+        db_session.commit()
+        assert remaining_collection_kobo(db_session, user, held) == 0
 
 
 @pytest.mark.asyncio

@@ -267,6 +267,7 @@ async def test_trusted_checkout_and_historical_rail_survive_switch(
     merchant.user.paystack_subaccount_active = False
     merchant.user.paystack_subaccount_code = None
     merchant.user.online_payments_opt_in = True
+    merchant.user.online_terms_v1_at = datetime.now(timezone.utc)
     db_session.commit()
     cls = FlutterwaveCollectionProvider if trusted == "flutterwave" else PaystackCollectionProvider
     other_cls = PaystackCollectionProvider if trusted == "flutterwave" else FlutterwaveCollectionProvider

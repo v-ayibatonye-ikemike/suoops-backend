@@ -86,7 +86,7 @@ def can_resubmit_business(user: User, attempt: MerchantVerification | None) -> b
 
 
 def verification_status(db: Session, user: User) -> dict:
-    from app.services.escrow_service import collection_limits
+    from app.services.escrow_service import collection_limits, remaining_collection_kobo
 
     attempt = latest_attempt(db, user.id)
     profile = user.tax_profile
@@ -114,6 +114,9 @@ def verification_status(db: Session, user: User) -> dict:
                                  and utc(attempt.expires_at) <= datetime.now(timezone.utc)),
         "order_limit_naira": order_limit,
         "held_limit_naira": held_limit,
+        "remaining_collection_kobo": (
+            remaining_collection_kobo(db, user, held_limit) if held_limit is not None else None
+        ),
         "available": configured(),
         "cac_available": verification_options()["cac"]["available"],
         "business_verified": matched,

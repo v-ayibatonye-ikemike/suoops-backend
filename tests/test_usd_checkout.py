@@ -19,6 +19,7 @@ from tests.test_invoice_payment_service import _seed
 def usd_invoice(db_session, monkeypatch):
     merchant, invoice = _seed(db_session)
     merchant.online_payments_opt_in = True
+    merchant.online_terms_v1_at = models.utcnow()
     invoice.currency = "USD"
     invoice.amount = Decimal("100.01")
     invoice.invoice_type = "revenue"

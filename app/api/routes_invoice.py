@@ -65,13 +65,21 @@ def get_online_payments_status(current_user_id: CurrentUserDep, db: DbDep):
     )
 
 
+class OnlinePaymentsAcceptance(BaseModel):
+    accepted_terms: Literal["online-collections-v1"]
+
+
 @router.post("/enable-online-payments", response_model=OnlinePaymentsUpdateOut)
 @limiter.limit("5/minute")
 async def enable_online_payments(
     request: Request,
     current_user_id: CurrentUserDep,
     db: DbDep,
+    data_owner_id: DataOwnerDep,
+    acceptance: OnlinePaymentsAcceptance,
 ):
+    if current_user_id != data_owner_id:
+        raise HTTPException(status_code=403, detail="Only the business owner can enable online payments.")
     user = db.query(models.User).filter(models.User.id == current_user_id).one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -101,10 +109,11 @@ async def enable_online_payments(
             if not secret or not settings.ESCROW_ENABLED:
                 raise HTTPException(status_code=503, detail="Online payments are not configured.")
             user.online_payments_opt_in = True
-            db.commit()
             code = None
         else:
             code = await PaystackSubaccountService(db).ensure_subaccount(user)
+        user.online_terms_v1_at = datetime.now(timezone.utc)
+        db.commit()
     except (SubaccountError, FlutterwaveSubaccountError) as exc:
         db.rollback()
         logger.warning("Could not enable online payments for user %s: %s", current_user_id, exc)
@@ -130,6 +139,7 @@ def disable_online_payments(
     user.paystack_subaccount_active = False
     user.flutterwave_subaccount_active = False
     user.online_payments_opt_in = False
+    user.online_terms_v1_at = None
     db.commit()
     return OnlinePaymentsUpdateOut(
         enabled=False,

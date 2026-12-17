@@ -254,6 +254,7 @@ class Invoice(Base):
     platform_fee_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # NULL preserves legacy billing. Even a rounded zero locks an invoice to online checkout.
     online_fee_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    legacy_bank_hidden: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
     verified: Mapped[bool | None] = mapped_column(default=False, nullable=True)  # For expense verification
     expense_flag_reason: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)  # Additional notes
@@ -381,6 +382,7 @@ class User(Base):
     flutterwave_subaccount_bank_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     flutterwave_subaccount_active: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
     online_payments_opt_in: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
+    online_terms_v1_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Public storefront: a shareable catalog of the business's inventory.
     storefront_enabled: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
@@ -476,7 +478,7 @@ class User(Base):
 
         New naira invoices use this state at creation, not at settlement.
         """
-        return bool(
+        return self.online_terms_v1_at is not None and bool(
             (self.paystack_subaccount_active and self.paystack_subaccount_code)
             or (self.flutterwave_subaccount_active and self.flutterwave_subaccount_code)
             or (self.online_payments_opt_in and self.bank_name and self.account_number and self.account_name)
@@ -485,7 +487,7 @@ class User(Base):
     @online_payments_active.inplace.expression
     @classmethod
     def _online_payments_active_expression(cls) -> ColumnElement[bool]:
-        return or_(
+        return cls.online_terms_v1_at.isnot(None) & or_(
             and_(cls.paystack_subaccount_active.is_(True), cls.paystack_subaccount_code.isnot(None)),
             and_(cls.flutterwave_subaccount_active.is_(True), cls.flutterwave_subaccount_code.isnot(None)),
             and_(

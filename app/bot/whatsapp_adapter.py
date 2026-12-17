@@ -1268,9 +1268,7 @@ class WhatsAppHandler:
             "👛 *Your invoice wallet*\n\n"
             f"Balance: *₦{wallet_naira:,}*\n\n"
             "Manual invoices cost 0.5% (min ₦50, cap ₦400 below ₦1m, higher caps from ₦1m) at "
-            "creation. Online invoices cost ₦0 upfront and 1% on payment "
-            "(minimum ₦50, cap ₦1,000 below ₦1m, ₦2,000 from ₦1m). "
-            "For storefront orders the customer pays 3% online (minimum ₦50).\n\n"
+            "creation. Quick Sale uses the same fee. Full pricing: https://suoops.com/terms\n\n"
         )
         if wallet_naira < 500:
             msg += "⚠️ Running low — "
@@ -1287,14 +1285,14 @@ class WhatsAppHandler:
             link = f"{frontend}/store/{user.storefront_slug}"
             self.client.send_text(
                 sender,
-                "🛒 *Your storefront*\n\n"
+                "🛒 *Your storefront* · Preview. Full rollout planned for January 2027.\n\n"
                 f"Share this link so customers order & pay you online:\n{link}\n\n"
                 "Customers pay a small 3% fee (minimum ₦50) at checkout — you keep your full price, nothing upfront.",
             )
         else:
             self.client.send_text(
                 sender,
-                "🛒 *Set up your storefront*\n\n"
+                "🛒 *Set up your storefront* · Preview. Full rollout planned for January 2027.\n\n"
                 "Let customers browse your products, order, and pay you online "
                 "(you keep 97%, no upfront cost).\n\n"
                 "Enable it here: suoops.com/dashboard/settings",

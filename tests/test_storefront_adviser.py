@@ -32,6 +32,7 @@ def store_owner(db_session):
         storefront_hours={"0": {"open": "09:00", "close": "18:00"}},
         logo_url="https://example.com/logo.png",
         paystack_subaccount_active=True,
+        online_terms_v1_at=models.utcnow(),
         paystack_subaccount_code="ACCT_test",
     )
     db_session.add(owner)

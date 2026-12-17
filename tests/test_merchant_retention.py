@@ -175,6 +175,7 @@ def storefront_merchant(db_session, monkeypatch):
     user.storefront_enabled, user.store_status, user.storefront_slug = True, "active", "retention-store"
     user.storefront_city, user.storefront_state = "Ikeja", "Lagos"
     user.paystack_subaccount_active, user.paystack_subaccount_code = True, "ACCT_TEST"
+    user.online_terms_v1_at = dt.datetime.now(dt.timezone.utc)
     invoice(db_session, user, status="paid", paid_at=NOW - dt.timedelta(days=35))
     product = Product(
         user_id=user.id, sku="RET-PHYSICAL", name="Bag", description="Everyday bag",

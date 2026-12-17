@@ -98,13 +98,9 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
     flutterwave = merchant_collection_provider(issuer) == "flutterwave"
     platform_balance = merchant_uses_platform_balance(issuer)
     online_enabled = bool(
-        invoice.status != "cancelled" and not bitnob_reserved
+        invoice.status != "cancelled" and not bitnob_reserved and issuer.online_payments_active
         and (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
-        and (
-            issuer.online_payments_active
-            if platform_balance or only_online
-            else issuer.paystack_subaccount_active and issuer.paystack_subaccount_code
-        )
+        and (platform_balance or only_online or (issuer.paystack_subaccount_active and issuer.paystack_subaccount_code))
         and currency.upper() == "NGN"
         and (not platform_balance or settings.ESCROW_ENABLED)
         and (not platform_balance or not split_settlement_frozen(issuer))
@@ -115,6 +111,7 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
     )
     only_online = (
         only_online or online_enabled or hide_merchant_bank(issuer)
+        or getattr(invoice, "legacy_bank_hidden", False)
         or getattr(invoice, "online_fee_kobo", None) is not None
     )
     if only_online:
@@ -177,6 +174,7 @@ def confirm_transfer(request: Request, invoice_id: str, db: Session = Depends(ge
 
     if (
         hide_merchant_bank(issuer)
+        or invoice.legacy_bank_hidden
         or invoice.online_fee_kobo is not None
         or getattr(invoice, "currency", None) == "USDT"
         or usd_checkout.eligible(invoice, issuer)

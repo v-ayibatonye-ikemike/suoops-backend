@@ -436,7 +436,7 @@ class InvoiceStatusMixin:
                 new_status="awaiting_confirmation",
             )
 
-        if invoice.online_fee_kobo is not None or invoice.issuer.online_payments_active:
+        if invoice.legacy_bank_hidden or invoice.online_fee_kobo is not None or invoice.issuer.online_payments_active:
             raise ValueError("Only a verified online payment can settle this invoice.")
         previous_status = invoice.status
         invoice.status = "awaiting_confirmation"

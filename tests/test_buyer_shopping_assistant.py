@@ -177,6 +177,7 @@ def approved_store(db_session, buyer_store):
     owner.account_name = owner.business_name
     owner.account_number = "0123456789"
     owner.online_payments_opt_in = True
+    owner.online_terms_v1_at = models.utcnow()
     owner.storefront_state = "Lagos"
     owner.logo_url = "https://example.com/logo.png"
     owner.tax_profile = TaxProfile(
@@ -246,6 +247,7 @@ def test_directory_and_assistant_recheck_approval(client, db_session, buyer_stor
         storefront_description="Soap shop", storefront_state="Lagos", logo_url=owner.logo_url,
         bank_name=owner.bank_name, account_number="0123456788", account_name="Another Shop",
         online_payments_opt_in=True,
+        online_terms_v1_at=models.utcnow(),
     )
     db_session.add(other)
     db_session.flush()

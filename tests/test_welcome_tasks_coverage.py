@@ -92,18 +92,12 @@ def test_instant_welcome_email_only(monkeypatch, db_session):
     assert subject == "Welcome to SuoOps — Your Business, in One Place"
     for expected in (
         "I created SuoOps",
-        "commerce operating system",
-        "shareable storefront",
-        "buyer protection",
-        "courier delivery",
-        "QR-verifiable invoices",
-        "inventory",
+        "professional invoices",
+        "Quick Sale",
+        "issue a receipt",
         "expenses",
-        "team access",
-        "tax reports",
         "No plans or monthly fees",
         "https://suoops.com/dashboard/settings#profile",
-        "https://suoops.com/dashboard/inventory",
         "https://suoops.com/dashboard/expenses",
         "https://suoops.com/dashboard/analytics",
         "https://suoops.com/dashboard/tax",
@@ -111,6 +105,8 @@ def test_instant_welcome_email_only(monkeypatch, db_session):
         "Founder & CEO, SuoOps",
     ):
         assert expected in plain
+    for promotion in ("storefront", "courier delivery", "online-payments", "AI assistant"):
+        assert promotion.lower() not in (plain + html).lower()
     assert "Founder &amp; CEO, SuoOps" in html
     assert "https://wa.me/2348106865807?text=Hi" in html
     assert "+234 818 376 3636" not in html

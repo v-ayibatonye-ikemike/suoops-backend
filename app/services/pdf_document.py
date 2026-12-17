@@ -27,6 +27,7 @@ def document_data(invoice, receipt=False):
         online = (
             getattr(invoice, "online_fee_kobo", None) is not None
             or getattr(issuer, "online_payments_active", False) or getattr(invoice, "channel", None) == "storefront"
+            or getattr(invoice, "legacy_bank_hidden", False)
         )
         hint = "Open or scan for secure checkout." if online else "Open or scan for payment instructions."
 

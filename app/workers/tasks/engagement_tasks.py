@@ -450,13 +450,10 @@ def _send_activation(db, user, name: str, days_since_signup: int, stats: dict[st
             (
                 f"Hi {name},\n\n"
                 "Quick note on pricing — it's refreshingly simple:\n\n"
-                "Every feature is free. You only pay when you invoice:\n"
-                "✅ Storefront orders — 3% when your customer pays online (nothing upfront)\n"
-                "✅ Manual invoices — 0.5% (min ₦100, amount-based caps up to ₦2,000) from your prepaid wallet\n\n"
-                "So custom branding, tax reports, inventory, team, voice notes,\n"
-                "daily summaries and insights are all included — no plan to buy.\n\n"
-                "Top up your wallet anytime (₦1,250 / ₦5,000 / ₦20,000), or just share\n"
-                "your storefront link and let customers pay you online.\n\n"
+                "Manual invoices and Quick Sale cost 0.5% from your prepaid wallet "
+                "(minimum ₦50, cap ₦400 below ₦1 million, higher caps from ₦1 million).\n\n"
+                "Send an invoice if you are owed money. Already paid? Record a sale for a receipt.\n\n"
+                "Top up your wallet anytime (₦1,250 / ₦5,000 / ₦20,000).\n\n"
                 "Your dashboard: https://suoops.com/dashboard\n\n"
                 "— SuoOps"
             ),
@@ -497,8 +494,7 @@ def _send_monetization(db, user, name: str, invoice_count: int, stats: dict[str,
         body = (
             f"You've sent {invoice_count} invoices — that's great progress! "
             "Your invoice wallet is now empty. Top up to keep creating manual "
-            "invoices (0.5%, min ₦100, amount-based caps up to ₦2,000) — or share your storefront so "
-            "customers order and pay you online, no wallet needed."
+            "invoices (0.5%, min ₦50, cap ₦400 below ₦1 million, higher caps from ₦1 million)."
         )
         tip = "Top up ₦1,250, ₦5,000 or ₦20,000 in Settings → Billing."
         cta_url = "https://suoops.com/dashboard/billing/purchase"
