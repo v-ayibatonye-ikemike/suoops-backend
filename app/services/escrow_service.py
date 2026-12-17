@@ -210,13 +210,21 @@ def collection_limit_error(
     db: Session, seller: models.User, gross_kobo: int, invoice_id: int | None = None
 ) -> str | None:
     """Check with the seller locked before reserving; exclude the current invoice on retries."""
-    from app.models.payment_models import PaymentStatus, PaymentTransaction
-
     order, outstanding = collection_limits(db, seller)
     if order is not None and gross_kobo > order * 100:
         return f"This business can't accept online payments above ₦{order:,} per order yet."
     if outstanding is None:
         return None
+    if gross_kobo > remaining_collection_kobo(db, seller, outstanding, invoice_id):
+        return "This business has too many pending or held payments right now. Please try again later."
+    return None
+
+
+def remaining_collection_kobo(
+    db: Session, seller: models.User, held_limit_naira: int, invoice_id: int | None = None
+) -> int:
+    """Snapshot for a new sale, or exclude the current invoice when retrying checkout."""
+    from app.models.payment_models import PaymentStatus, PaymentTransaction
 
     escrow = models.StorefrontOrderEscrow
     reserved = db.query(func.sum(escrow.gross_kobo)).filter(
@@ -252,9 +260,7 @@ def collection_limit_error(
         .subquery()
     )
     reserved += db.query(func.sum(splits.c.kobo)).scalar() or 0
-    if reserved + gross_kobo > outstanding * 100:
-        return "This business has too many pending or held payments right now. Please try again later."
-    return None
+    return max(0, held_limit_naira * 100 - int(reserved))
 
 
 def seller_velocity_hold_reason(db: Session, seller: models.User, order_naira) -> str | None:

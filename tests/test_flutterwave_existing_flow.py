@@ -67,6 +67,7 @@ def test_platform_collection_opt_in_works_without_provider_subaccounts(db_sessio
     issuer.paystack_subaccount_active = False
     issuer.paystack_subaccount_code = None
     issuer.online_payments_opt_in = True
+    issuer.online_terms_v1_at = models.utcnow()
     db_session.commit()
     assert issuer.online_payments_active
     assert db_session.query(models.User).filter(models.User.online_payments_active).one().id == issuer.id

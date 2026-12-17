@@ -254,6 +254,7 @@ class PDFService:
         issuer = getattr(invoice, "issuer", None)
         online_payments_enabled = bool(
             getattr(invoice, "online_fee_kobo", None) is not None or getattr(issuer, "online_payments_active", False)
+            or getattr(invoice, "legacy_bank_hidden", False)
         )
         if online_payments_enabled or getattr(invoice, "channel", None) == "storefront":
             bank_details = None

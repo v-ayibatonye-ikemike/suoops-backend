@@ -17,6 +17,7 @@ def _seed_service_store(db):
         account_number="0123456789",
         account_name="COACH",
         paystack_subaccount_active=True,
+        online_terms_v1_at=models.utcnow(),
         paystack_subaccount_code="ACCT_svc",
         storefront_enabled=True,
         store_status="active",

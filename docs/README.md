@@ -23,6 +23,21 @@ are 3% (minimum ₦50): cap ₦2,000 below ₦1m, ₦4,000 exactly at ₦1m, the
 ₦2,000 more per additional ₦500,000 or part thereof.
 Only a verified payment posts `platform_fee_kobo`; the seller pays through
 the split or reduced payout, never both. Keep the buyer fee at zero.
+
+Migration `20261217_online_review` leaves all previous activations unaccepted.
+Deploy the migration and updated API/workers together; drain old checkout writers
+before cutover. Do not roll back to a version that ignores consent. Owners must
+POST `{"accepted_terms":"online-collections-v1"}` to `/invoices/enable-online-payments`.
+The owner timestamp gates new checkouts, not settlement or reconciliation.
+Formerly hidden bank details stay private on pre-migration invoices. New manual
+invoices and Quick Sale are wallet-billed without online exposure limits.
+
+For the January 2027 preview, authenticated merchant verification responses include
+`remaining_collection_kobo` (null when there is no fixed held limit). Unlike
+`order_limit_naira` and `held_limit_naira`, this is in kobo. It is a snapshot
+of capacity after outstanding reservations, not a daily allowance, a payout
+balance or a promise of approval. Checkout still locks the seller and rechecks
+the order, excluding its own reservation on retry. Never expose capacity to buyers.
 Unpaid cancellation is final. Do not clear pending payment attempts manually:
 confirm provider closure first. Late funds require reconciliation. Do not
 roll back to a billing-unaware application after new invoices exist.

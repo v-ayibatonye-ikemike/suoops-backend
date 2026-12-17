@@ -82,6 +82,7 @@ def test_status_is_authenticated_and_does_not_infer_approval_from_cac(client, db
     assert result.json()["tier"] == "basic"
     assert result.json()["order_limit_naira"] == 200000
     assert result.json()["held_limit_naira"] == 500000
+    assert result.json()["remaining_collection_kobo"] == 50_000_000
     assert not result.json()["eligible"]
     assert result.json()["identity_fee_kobo"] == 30000
     assert result.json()["reserved_kobo"] == 0

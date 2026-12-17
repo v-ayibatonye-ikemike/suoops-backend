@@ -16,7 +16,7 @@ from test_whatsapp_postgres import postgres as postgres
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from app.core.config import settings
-from app.models.models import User
+from app.models.models import User, utcnow
 from app.services.flutterwave_subaccount_service import FlutterwaveSubaccountService
 
 pytestmark = pytest.mark.skipif(
@@ -138,6 +138,7 @@ def test_parallel_invoice_checkout_reuses_one_zero_fee_payout_record(request):
             account_number="0123456789",
             account_name="OWNER",
             online_payments_opt_in=True,
+            online_terms_v1_at=utcnow(),
         )
         customer = Customer(name="Buyer")
         db.add_all([user, customer])
