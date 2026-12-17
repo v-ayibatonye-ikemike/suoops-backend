@@ -61,6 +61,7 @@ def test_activation_state_progresses_and_excludes_expenses(client, db_session, p
 
     setattr(user, f"{provider}_subaccount_active", True)
     setattr(user, f"{provider}_subaccount_code", "ACCT_fixture" if provider == "paystack" else "RS_fixture")
+    user.online_terms_v1_at = models.utcnow()
     user.storefront_enabled = True
     user.storefront_slug = "ada-foods"
     user.storefront_description = "Fresh meals"
@@ -130,6 +131,7 @@ def test_activation_state_progresses_and_excludes_expenses(client, db_session, p
 @pytest.mark.parametrize("provider", ["paystack", "flutterwave"])
 def test_activation_state_does_not_count_an_unconfirmed_bank_mapping(client, db_session, provider):
     user = models.User(name="Unconfirmed Merchant")
+    user.online_terms_v1_at = models.utcnow()
     setattr(user, f"{provider}_subaccount_active", True)
     db_session.add(user)
     db_session.commit()

@@ -232,7 +232,8 @@ def test_flutterwave_activation_and_disable_do_not_require_paystack(client, db_s
     monkeypatch.setattr(settings, "ESCROW_COLLECTOR_PROVIDER", "flutterwave")
     monkeypatch.setattr(settings, "PAYSTACK_SECRET", None)
     headers = {"Authorization": "Bearer " + create_access_token(str(issuer.id))}
-    result = client.post("/invoices/enable-online-payments", headers=headers)
+    result = client.post("/invoices/enable-online-payments", headers=headers,
+                         json={"accepted_terms": "online-collections-v1"})
     assert result.status_code == 200, result.text
     assert result.json()["subaccount_code"] is None
     db_session.refresh(issuer)
