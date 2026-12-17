@@ -156,6 +156,11 @@ class InvoiceCreationMixin:
                 )
                 return existing
 
+        from app.utils.feature_gate import MIN_SALE_NAIRA
+
+        if invoice_type == "revenue" and Decimal(str(data["amount"])) < MIN_SALE_NAIRA:
+            raise ValueError(f"Minimum sale amount is ₦{MIN_SALE_NAIRA}.")
+
         online = False
         if invoice_type == "revenue" and not settle_paid and data.get("channel") != "storefront":
             owner = self.db.query(models.User).filter_by(id=issuer_id).populate_existing().with_for_update().one()

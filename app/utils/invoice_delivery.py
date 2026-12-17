@@ -9,10 +9,13 @@ from __future__ import annotations
 
 
 def online_invoice_fee(gross_kobo: int) -> int:
-    """One percent of principal rounded half up, capped at NGN 2,000."""
+    """One percent rounded half up, with a higher cap from ₦1m."""
+    from app.utils.feature_gate import HIGH_VALUE_NAIRA, MIN_PLATFORM_FEE_KOBO
+
     if gross_kobo <= 0:
         raise ValueError("Invoice amount must be positive")
-    return min(200_000, (gross_kobo + 50) // 100)
+    cap = 100_000 if gross_kobo < HIGH_VALUE_NAIRA * 100 else 200_000
+    return min(cap, max(MIN_PLATFORM_FEE_KOBO, (gross_kobo + 50) // 100))
 
 
 def invoice_has_contact(invoice) -> bool:

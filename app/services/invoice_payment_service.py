@@ -96,8 +96,10 @@ def _prepare_invoice_collection(
     if locked.online_fee_kobo is not None:
         from app.utils.invoice_delivery import online_invoice_fee
 
+        # Previously issued invoices locked 1% with a single ₦2,000 cap.
+        legacy_fee = min(200_000, (gross + 50) // 100)
         if (
-            locked.online_fee_kobo != online_invoice_fee(gross)
+            locked.online_fee_kobo not in (online_invoice_fee(gross), legacy_fee)
             or locked.currency != "NGN" or locked.channel == "storefront"
             or (escrow and (escrow.fee_kobo or escrow.payout_kobo != gross - locked.online_fee_kobo))
         ):
@@ -392,9 +394,11 @@ async def start_invoice_payment(
     from app.utils.feature_gate import platform_fee_kobo
 
     is_storefront = getattr(invoice, "channel", None) == "storefront"
-    commission_kobo = (
-        min(platform_fee_kobo(amount), int(amount * 100)) if is_storefront else (invoice.online_fee_kobo or 0)
-    )
+    if is_storefront:
+        locked_fee = invoice.platform_fee_kobo
+        commission_kobo = min(platform_fee_kobo(amount) if locked_fee is None else locked_fee, int(amount * 100))
+    else:
+        commission_kobo = invoice.online_fee_kobo or 0
 
     customer = getattr(invoice, "customer", None)
     customer_email = (

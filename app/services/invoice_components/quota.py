@@ -46,7 +46,7 @@ class InvoiceQuotaMixin:
         naira = wallet / 100
 
         if user.online_payments_active:
-            message = "Online invoices: no wallet charge. 1% on payment, capped at ₦2,000."
+            message = "Online invoices: 1% on payment (minimum ₦50). Cap: ₦1,000 below ₦1m, ₦2,000 from ₦1m."
         elif not can_create:
             message = (
                 "Your invoice wallet is empty. Top up to keep creating invoices, "

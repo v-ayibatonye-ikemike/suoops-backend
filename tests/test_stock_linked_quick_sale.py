@@ -40,7 +40,7 @@ def sale_context(monkeypatch):
     session.add(owner)
     session.commit()
     product = Product(
-        user_id=owner.id, sku="SOAP", name="Soap", selling_price=Decimal("25.50"),
+        user_id=owner.id, sku="SOAP", name="Soap", selling_price=Decimal("100.00"),
         cost_price=Decimal("10"), quantity_in_stock=5, track_stock=True,
         is_active=True, fulfilment_type="physical",
     )
@@ -69,12 +69,12 @@ def sale_context(monkeypatch):
 def sale_payload(product, *, quantity=2, operation_id=None):
     return {
         "operation_id": operation_id or str(uuid4()),
-        "amount": str(Decimal("25.50") * quantity),
+        "amount": str(Decimal("100.00") * quantity),
         "payment_method": "cash",
         "customer_name": "Returning buyer",
         "lines": [{
             "product_id": product.id, "description": "Soap",
-            "quantity": quantity, "unit_price": "25.50",
+            "quantity": quantity, "unit_price": "100.00",
         }],
     }
 
@@ -91,7 +91,7 @@ def test_catalogue_sale_updates_stock_fee_receipt_and_customer_once(sale_context
     assert data["receipt_pdf_url"]
     assert data["customer_name"] == "Returning buyer"
     assert product.quantity_in_stock == 3
-    assert owner.wallet_balance_kobo == balance - platform_fee_kobo(51, channel="manual")
+    assert owner.wallet_balance_kobo == balance - platform_fee_kobo(200, channel="manual")
     movements = session.query(StockMovement).filter_by(product_id=product.id).all()
     assert len(movements) == 1
     assert movements[0].quantity == -2
@@ -102,7 +102,7 @@ def test_catalogue_sale_updates_stock_fee_receipt_and_customer_once(sale_context
     assert product.quantity_in_stock == 3
     assert session.query(models.Invoice).count() == 1
     assert session.query(StockMovement).count() == 1
-    assert owner.wallet_balance_kobo == balance - platform_fee_kobo(51, channel="manual")
+    assert owner.wallet_balance_kobo == balance - platform_fee_kobo(200, channel="manual")
 
 
 def test_stock_shortage_rolls_back_sale_wallet_and_earlier_lines(sale_context):
@@ -110,7 +110,7 @@ def test_stock_shortage_rolls_back_sale_wallet_and_earlier_lines(sale_context):
     balance = owner.wallet_balance_kobo
     payload = sale_payload(product, quantity=3)
     payload["lines"] *= 2
-    payload["amount"] = "153.00"
+    payload["amount"] = "600.00"
     result = client.post("/invoices/quick-sale", json=payload)
     assert result.status_code == 400, result.text
     assert "Insufficient stock" in result.json()["detail"]
@@ -142,7 +142,7 @@ def test_same_operation_cannot_be_reused_for_another_sale(sale_context):
 
 def test_replay_succeeds_after_the_last_wallet_fee_was_used(sale_context):
     client, session, owner, product = sale_context
-    owner.wallet_balance_kobo = platform_fee_kobo(51, channel="manual")
+    owner.wallet_balance_kobo = platform_fee_kobo(200, channel="manual")
     session.commit()
     payload = sale_payload(product)
     first = client.post("/invoices/quick-sale", json=payload)
@@ -219,7 +219,7 @@ def test_member_sale_charges_owner_and_tracks_the_member(sale_context):
     assert data["status_updated_by_user_id"] == member.id
     session.expire_all()
     assert session.query(models.Invoice).one().issuer_id == owner.id
-    assert owner.wallet_balance_kobo == before - platform_fee_kobo(51, channel="manual")
+    assert owner.wallet_balance_kobo == before - platform_fee_kobo(200, channel="manual")
     assert member.wallet_balance_kobo == 0
     assert product.quantity_in_stock == 3
 
@@ -240,7 +240,7 @@ def test_receipt_failure_does_not_repeat_a_committed_sale(sale_context, monkeypa
     assert session.query(models.Invoice).count() == 1
     assert session.query(StockMovement).count() == 1
     assert product.quantity_in_stock == 3
-    assert owner.wallet_balance_kobo == before - platform_fee_kobo(51, channel="manual")
+    assert owner.wallet_balance_kobo == before - platform_fee_kobo(200, channel="manual")
 
 
 def test_low_wallet_rejection_has_no_stock_or_sale_side_effects(sale_context):

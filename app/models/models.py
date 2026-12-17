@@ -333,9 +333,9 @@ class User(Base):
     # Invoice balance: purchased invoices available to use (100 invoices = ₦2,500 pack)
     # Decremented when creating revenue invoices. Users buy packs to replenish.
     invoice_balance: Mapped[int] = mapped_column(Integer, default=2, server_default="2")
-    # Prepaid wallet balance in KOBO. Manual invoices deduct 0.5%, minimum ₦100,
+    # Prepaid wallet balance in KOBO. Manual invoices deduct 0.5%, minimum ₦50,
     # with amount-based caps at creation; this is the active billing field. New signups start with
-    # a ₦100 starter wallet (one free small invoice's worth of goodwill).
+    # a ₦100 starter wallet.
     # invoice_balance above is legacy (migrated into this wallet at ₦30/credit).
     wallet_balance_kobo: Mapped[int] = mapped_column(Integer, default=10000, server_default="10000")
     # Legacy field - kept for backward compatibility, will be deprecated

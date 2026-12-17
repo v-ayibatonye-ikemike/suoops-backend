@@ -47,11 +47,27 @@ def _seed(db):
     return issuer, inv
 
 
-@pytest.mark.parametrize("amount,fee", [(49, 0), (50, 1), (150000, 1500), (20000000, 200000), (500000000, 200000)])
+@pytest.mark.parametrize("amount,fee", [
+    (10000, 5000), (150000, 5000), (500000, 5000), (500050, 5001), (20000000, 100000),
+    (99999999, 100000), (100000000, 200000), (100000001, 200000), (500000000, 200000),
+])
 def test_online_invoice_rate(amount, fee):
     from app.utils.invoice_delivery import online_invoice_fee
 
     assert online_invoice_fee(amount) == fee
+
+
+def test_new_online_sale_minimum(db_session):
+    from app.services.invoice_service import build_invoice_service
+
+    issuer, _ = _seed(db_session)
+    svc = build_invoice_service(db_session)
+    with pytest.raises(ValueError, match="Minimum sale amount is ₦100"):
+        svc.create_invoice(issuer.id, {"customer_name": "Buyer", "amount": Decimal("99.99")})
+    with patch.object(svc, "_generate_pdf", return_value=None):
+        invoice = svc.create_invoice(issuer.id, {"customer_name": "Buyer", "amount": Decimal("100")})
+    assert invoice.online_fee_kobo == 5000
+    assert invoice.platform_fee_kobo == 0
 
 
 def _new_online(db):
@@ -68,7 +84,7 @@ def _new_online(db):
             "lines": [{"description": "Design", "unit_price": Decimal("1500.00"), "quantity": 1}],
         })
     assert invoice.status == "pending"
-    assert invoice.online_fee_kobo == 1500
+    assert invoice.online_fee_kobo == 5000
     assert invoice.platform_fee_kobo == issuer.wallet_balance_kobo == 0
     return svc, issuer, invoice
 
@@ -87,6 +103,24 @@ def test_online_only_survives_settings_and_cancellation(db_session):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("amount,locked_fee", [
+    ("1500", 1500), ("1500", 5000), ("200000", 100_000), ("200000", 200_000),
+])
+async def test_current_and_previously_issued_fees_remain_payable(db_session, amount, locked_fee):
+    issuer, invoice = _seed(db_session)
+    invoice.amount = Decimal(amount)
+    invoice.online_fee_kobo = locked_fee
+    db_session.commit()
+    with patch("httpx.AsyncClient") as client:
+        response = Mock()
+        response.json.return_value = {"status": True, "data": {"authorization_url": "https://paystack.test/pay"}}
+        post = AsyncMock(return_value=response)
+        client.return_value.__aenter__.return_value.post = post
+        await start_invoice_payment(db_session, invoice, issuer)
+        assert post.call_args.kwargs["json"]["transaction_charge"] == locked_fee
+
+
+@pytest.mark.asyncio
 async def test_success_invoice_split_retries_and_cancellation(db_session):
     svc, issuer, invoice = _new_online(db_session)
     invoice.customer.email = "buyer@example.com"
@@ -100,14 +134,14 @@ async def test_success_invoice_split_retries_and_cancellation(db_session):
         again = await start_invoice_payment(db_session, invoice, issuer, bank_transfer_only=True)
         assert first["reference"] == again["reference"]
         post.assert_awaited_once()
-        assert post.call_args.kwargs["json"]["transaction_charge"] == 1500
+        assert post.call_args.kwargs["json"]["transaction_charge"] == 5000
         assert post.call_args.kwargs["json"]["amount"] == 150000
     with pytest.raises(ValueError, match="unresolved"):
         svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
     assert invoice.platform_fee_kobo == 0
     for _ in range(2):
         svc.update_status(issuer.id, invoice.invoice_id, "paid", via_online=True)
-        assert invoice.platform_fee_kobo == 1500
+        assert invoice.platform_fee_kobo == 5000
         assert issuer.wallet_balance_kobo == 0
 
 
