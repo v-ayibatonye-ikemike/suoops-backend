@@ -91,6 +91,11 @@ def try_handle_inline_edit(
     if getattr(invoice, "online_fee_kobo", None) is not None:
         client.send_text(sender, "Online invoice amounts are fixed. Cancel the unpaid invoice and create a new one.")
         return True
+    from app.utils.feature_gate import MIN_SALE_NAIRA
+
+    if new_amount < MIN_SALE_NAIRA:
+        client.send_text(sender, f"Minimum invoice amount is ₦{MIN_SALE_NAIRA}.")
+        return True
     old_amount = float(invoice.amount or 0)
     if abs(old_amount - new_amount) < 0.01:
         client.send_text(

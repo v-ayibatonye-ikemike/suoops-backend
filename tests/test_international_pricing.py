@@ -27,7 +27,7 @@ def test_online_invoice_international_commission_is_not_stacked():
         apply_pricing(tx, invoice, escrow)
         assert escrow.payout_kobo == 148500
         assert tx.payment_metadata["international_fees"]["platform_kobo"] == 1500
-    assert quote(148500, False)["gross_kobo"] == 150000
+    assert quote(145000, False)["gross_kobo"] == 150000
 
 
 @pytest.mark.parametrize("store", [True, False])

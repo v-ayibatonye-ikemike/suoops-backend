@@ -29,37 +29,38 @@ PRO_FEATURES_PRICE = 1500  # ₦1,500/month (legacy recurring plan, not sold)
 # ── Commission billing model ──
 # The platform takes a percentage per invoice, but the rate/caps differ by
 # channel:
-#   • Manual invoices     → 0.5%, floor ₦100, with amount-based caps.
+#   • Manual invoices     → 0.5%, floor ₦50, with amount-based caps.
 #     Charged from the business's prepaid wallet at creation (the business pays
 #     it), so the rate is kept low.
-#   • Storefront / online → 3%, floor ₦20, cap ₦2,000 per ₦500,000 band.
+#   • Storefront → 3%, floor ₦50, higher caps starting at ₦1 million.
 #     Passed to Paystack as a commission the customer pays at checkout.
 
 # Storefront / online commission.
 STOREFRONT_FEE_PERCENT = 3
-STOREFRONT_MIN_FEE_KOBO = 2000  # ₦20 floor per storefront order
+MIN_SALE_NAIRA = 100
+MIN_PLATFORM_FEE_KOBO = 5_000
+STOREFRONT_MIN_FEE_KOBO = MIN_PLATFORM_FEE_KOBO
 STOREFRONT_CAP_BASE_KOBO = 200000  # ₦2,000 cap per ₦500,000 band
 STOREFRONT_CAP_TIER_NAIRA = 500000  # storefront cap steps every ₦500,000
 
-# Manual caps start at the exact threshold; amounts below ₦500,000 keep the ₦400 cap.
+HIGH_VALUE_NAIRA = 1_000_000
 MANUAL_FEE_PERCENT = 0.5  # 0.5% of the invoice amount
-MANUAL_MIN_FEE_KOBO = 10000  # ₦100 floor per manual invoice
+MANUAL_MIN_FEE_KOBO = MIN_PLATFORM_FEE_KOBO
 MANUAL_MAX_FEE_KOBO = 40000  # ₦400 cap below the first threshold
 MANUAL_FEE_CAP_TIERS = (
-    (500_000, 50_000),
+    (HIGH_VALUE_NAIRA, 50_000),
     (5_000_000, 100_000),
     (10_000_000, 200_000),
 )
 
-# Tiered fee cap (storefront). ``base_kobo`` for the first ₦500,000, then
-# +``base_kobo`` for every additional ₦500,000 band the amount crosses into.
+# Storefront resumes the original band count at ₦1 million.
 FEE_CAP_TIER_NAIRA = STOREFRONT_CAP_TIER_NAIRA  # storefront tier (₦500,000)
 
 # ── Backward-compatible aliases (existing imports keep working) ──
 PLATFORM_FEE_PERCENT = STOREFRONT_FEE_PERCENT
 FEE_CAP_BASE_KOBO = STOREFRONT_CAP_BASE_KOBO
 # Wallet affordability floor: the smallest wallet balance that can fund one
-# manual invoice (₦100, matching the manual fee floor).
+# manual invoice.
 MANUAL_INVOICE_MIN_FEE_KOBO = MANUAL_MIN_FEE_KOBO
 MANUAL_INVOICE_MAX_FEE_KOBO = MANUAL_MAX_FEE_KOBO
 
@@ -74,15 +75,13 @@ def fee_cap_kobo(
 ) -> int:
     """Tiered fee cap in kobo for a transaction of ``amount`` Naira.
 
-    ``base_kobo`` for the first ``tier_naira`` band, then +``base_kobo`` for
-    every additional band the amount CROSSES into (exact multiples stay in the
-    lower band).
+    One base cap below ₦1m, two at ₦1m, then round up by ₦500k bands.
     """
     from decimal import Decimal
     from math import ceil
 
     amt = Decimal(str(amount or 0))
-    if amt <= 0:
+    if amt < HIGH_VALUE_NAIRA:
         tiers = 1
     else:
         tiers = max(1, ceil(amt / Decimal(tier_naira)))
@@ -92,10 +91,8 @@ def fee_cap_kobo(
 def platform_fee_kobo(amount, channel: str = "storefront") -> int:
     """Platform commission in kobo for ``amount`` Naira.
 
-    ``channel="manual"``     → 0.5%, floor ₦100; caps of ₦400 below ₦500,000,
-    ₦500 from ₦500,000, ₦1,000 from ₦5,000,000 and ₦2,000 from ₦10,000,000.
-    ``channel="storefront"`` → 3%, floor ₦20, cap ₦2,000 per ₦500,000 band
-    (default, also used for any online/Paystack commission).
+    Manual: 0.5%, minimum ₦50, tiered caps starting at ₦400.
+    Storefront: 3%, minimum ₦50, tiered caps starting at ₦2,000.
 
     Amount is in Naira, so pct% of it in kobo is simply ``amount * pct``.
     """
@@ -111,7 +108,6 @@ def platform_fee_kobo(amount, channel: str = "storefront") -> int:
                 cap_kobo = tier_cap_kobo
         return max(min(fee_kobo, cap_kobo), MANUAL_MIN_FEE_KOBO)
 
-    # Storefront / online (default): 3% with a tiered ₦2,000-per-₦500,000 cap.
     fee_kobo = (amt * Decimal(str(STOREFRONT_FEE_PERCENT))).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
     return min(
         max(int(fee_kobo), STOREFRONT_MIN_FEE_KOBO),
@@ -185,7 +181,7 @@ class FeatureGate:
         """
         Check if the wallet can cover at least the minimum manual-invoice fee.
 
-        The precise per-invoice fee (3%, min ₦20, tiered ₦2,000-per-₦500k cap) is charged at creation; this
+        The precise manual invoice fee is charged at creation; this
         is a cheap pre-gate so we fail fast when the wallet is effectively empty.
 
         Returns:

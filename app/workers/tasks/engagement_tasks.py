@@ -512,7 +512,7 @@ def _send_monetization(db, user, name: str, invoice_count: int, stats: dict[str,
         body = (
             f"You've sent {invoice_count} invoices so far — you're clearly getting value from SuoOps. "
             f"Your wallet is down to ₦{wallet_naira}. Top up so invoicing never pauses "
-            "(0.5% per invoice, min ₦100, amount-based caps up to ₦2,000)."
+            "(0.5% per manual invoice, min ₦50, cap ₦400 below ₦1m, higher caps from ₦1m)."
         )
         tip = "Top up before you run out so there's no interruption."
         cta_url = "https://suoops.com/dashboard/billing/purchase"

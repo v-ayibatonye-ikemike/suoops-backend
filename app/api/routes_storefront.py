@@ -1618,8 +1618,10 @@ async def create_store_order(
     # fee and any delivery are charged to the BUYER on top at the payment layer,
     # so the seller's revenue/tax figures (which read invoice.amount) are never
     # inflated by our fee. Buyer's total charge = goods + service fee + delivery.
-    from app.utils.feature_gate import platform_fee_kobo
+    from app.utils.feature_gate import MIN_SALE_NAIRA, platform_fee_kobo
 
+    if total < MIN_SALE_NAIRA:
+        raise HTTPException(status_code=422, detail=f"Minimum order before fees and delivery is ₦{MIN_SALE_NAIRA}.")
     service_fee_kobo = platform_fee_kobo(total)
     charge_kobo = int(total * 100) + service_fee_kobo + int(delivery_fee * 100)
     if payload.expected_total_kobo is not None and payload.expected_total_kobo != charge_kobo:
