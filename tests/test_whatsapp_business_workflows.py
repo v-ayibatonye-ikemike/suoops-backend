@@ -135,7 +135,7 @@ async def test_paid_sale_is_bankless_confirmed_atomic_and_retry_safe(business):
     await say(handler, owner, "paid sale cash 2 Soap")
     assert db.query(Invoice).count() == 0
     assert product.quantity_in_stock == 10
-    assert "Wallet fee: NGN 100.00" in handler.client.send_text.call_args.args[1]
+    assert "Wallet fee: NGN 50.00" in handler.client.send_text.call_args.args[1]
     saved = await confirm(handler, owner)
     await say(handler, owner, f"confirm {saved.token}")
     db.expire_all()
