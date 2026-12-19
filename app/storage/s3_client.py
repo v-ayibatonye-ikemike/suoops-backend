@@ -192,11 +192,10 @@ class S3Client:
             File bytes or None if download fails / client unavailable.
         """
         if self._client is None:
-            # Try filesystem fallback
-            if self._filesystem_root:
-                local_path = self._filesystem_root / key
-                if local_path.exists():
-                    return local_path.read_bytes()
+            root = self._filesystem_root or Path("storage") / self.bucket
+            local_path = root / key
+            if local_path.is_file():
+                return local_path.read_bytes()
             return None
         try:
             response = self._client.get_object(Bucket=self.bucket, Key=key)

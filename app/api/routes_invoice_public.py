@@ -11,8 +11,9 @@ from app.api.rate_limit import limiter
 from app.core.config import settings
 from app.db.session import get_db
 from app.models import models, schemas
-from app.services import exchange_rate, usd_checkout
+from app.services import exchange_rate, invoice_pdf_share, usd_checkout
 from app.services.invoice_service import build_invoice_service
+from app.storage.s3_client import s3_client
 from app.utils.invoice_assets import checkout_assets, reserved_asset
 from app.utils.invoice_delivery import hide_merchant_bank, invoice_has_contact, is_online_only
 
@@ -149,6 +150,29 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
         "receipt_pdf_url": receipt_pdf_url,
         "lines": lines_data,
     }
+
+
+@router.get("/pdf-share/{token}", response_class=Response)
+@limiter.limit("120/minute")
+def get_shared_invoice_pdf(request: Request, token: str, db: Session = Depends(get_db)) -> Response:
+    invoice_id = invoice_pdf_share.resolve_token(token)
+    invoice = db.query(models.Invoice).filter_by(invoice_id=invoice_id).one_or_none() if invoice_id else None
+    if invoice is None or not invoice_pdf_share.can_share(invoice):
+        raise HTTPException(status_code=404, detail="PDF link expired or unavailable.")
+    document = s3_client.download_bytes(f"invoices/{invoice.invoice_id}.pdf")
+    if document is None:
+        raise HTTPException(status_code=503, detail="PDF temporarily unavailable.")
+    return Response(
+        document,
+        media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'inline; filename="{invoice.display_number}.pdf"',
+            "Referrer-Policy": "no-referrer",
+            "X-Robots-Tag": "noindex, nofollow",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/{invoice_id}", response_model=schemas.InvoicePublicOut)

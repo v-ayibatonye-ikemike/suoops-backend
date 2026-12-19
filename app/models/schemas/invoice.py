@@ -176,7 +176,9 @@ class InvoiceOut(BaseModel):
         result = {
             k: getattr(data, k, None)
             for k in cls.model_fields.keys()
-            if k not in {"created_by_name", "status_updated_by_name", "customer_name", "checkout_closed"}
+            if k not in {
+                "created_by_name", "status_updated_by_name", "customer_name", "checkout_closed", "pdf_share_available"
+            }
         }
 
         # Populate created_by_name
@@ -213,6 +215,7 @@ class InvoiceLineOut(BaseModel):
 class InvoiceOutDetailed(InvoiceOut):
     model_config = ConfigDict(from_attributes=True)
     checkout_closed: bool = False
+    pdf_share_available: bool = False
 
     discount_amount: Decimal | None = None
     customer: CustomerOut | None = None

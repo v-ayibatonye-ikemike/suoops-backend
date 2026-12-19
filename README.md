@@ -26,6 +26,11 @@ Revenue invoice PDFs use a single link and matching QR code to `/pay/{invoice_id
 Keep bank details and payment instructions on live checkout, not in PDFs, email or WhatsApp.
 Only pending invoices invite payment. Receipt QR codes still open `/verify/{invoice_id}`.
 
+For an unpaid, active invoice created without a customer phone or email, the dashboard
+can copy a SuoOps `/pdf/{token}` link once the PDF is ready. Anyone with the link
+can open that one PDF while the invoice is eligible, for up to seven days.
+The link requires Redis and is separate from the public payment page.
+
 ## Stack
 FastAPI, SQLAlchemy, PostgreSQL, Redis (tasks), Celery, ReportLab (PDF), Paystack (payment abstraction), S3-compatible storage.
 
