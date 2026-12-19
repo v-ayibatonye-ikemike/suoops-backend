@@ -1282,7 +1282,7 @@ class WhatsAppHandler:
         msg = (
             "👛 *Your invoice wallet*\n\n"
             f"Balance: *₦{wallet_naira:,}*\n\n"
-            "Manual invoices cost 0.3% (min ₦50, max ₦200) from your wallet at "
+            "Manual invoices cost 0.2% (min ₦50, max ₦200) from your wallet at "
             "creation. Quick Sale uses the same fee. Full pricing: https://suoops.com/terms\n\n"
         )
         if wallet_naira < 500:

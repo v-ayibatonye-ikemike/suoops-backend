@@ -5,7 +5,7 @@ Celery tasks for lifecycle email notifications:
 - Activation: Push new users to create their first invoice (Day 0, 1, 3)
 - Monetization: Nudge to keep the prepaid wallet topped up once value is felt
   (3+ invoices, wallet low, wallet empty). Every feature is free — users only pay
-  commission (manual 0.3%, storefront 3%). No plans/subscriptions.
+  commission (manual 0.2%, storefront 3%). No plans/subscriptions.
 Pilot participants and explicit nudge opt-outs are suppressed here.
 """
 
@@ -445,12 +445,12 @@ def _send_activation(db, user, name: str, days_since_signup: int, stats: dict[st
         ),
         3: (
             EMAIL_DAILY_HABIT,
-            "How SuoOps pricing works — fees as low as 0.3% ⭐",
+            "How SuoOps pricing works — fees as low as 0.2% ⭐",
             "activation_day3_pro.html",
             (
                 f"Hi {name},\n\n"
                 "Quick note on pricing — it's refreshingly simple:\n\n"
-                "Manual invoices and Quick Sale cost 0.3% from your prepaid wallet "
+                "Manual invoices and Quick Sale cost 0.2% from your prepaid wallet "
                 "(minimum ₦50, maximum ₦200).\n\n"
                 "Send an invoice if you are owed money. Already paid? Record a sale for a receipt.\n\n"
                 "Top up your wallet anytime (₦1,250 / ₦5,000 / ₦20,000).\n\n"
@@ -494,7 +494,7 @@ def _send_monetization(db, user, name: str, invoice_count: int, stats: dict[str,
         body = (
             f"You've sent {invoice_count} invoices — that's great progress! "
             "Your invoice wallet is now empty. Top up to keep creating manual "
-            "invoices (0.3%, min ₦50, max ₦200)."
+            "invoices (0.2%, min ₦50, max ₦200)."
         )
         tip = "Top up ₦1,250, ₦5,000 or ₦20,000 in Settings → Billing."
         cta_url = "https://suoops.com/dashboard/billing/purchase"
@@ -508,7 +508,7 @@ def _send_monetization(db, user, name: str, invoice_count: int, stats: dict[str,
         body = (
             f"You've sent {invoice_count} invoices so far — you're clearly getting value from SuoOps. "
             f"Your wallet is down to ₦{wallet_naira}. Top up so invoicing never pauses "
-            "(0.3% per manual invoice, min ₦50, max ₦200)."
+            "(0.2% per manual invoice, min ₦50, max ₦200)."
         )
         tip = "Top up before you run out so there's no interruption."
         cta_url = "https://suoops.com/dashboard/billing/purchase"
@@ -522,7 +522,7 @@ def _send_monetization(db, user, name: str, invoice_count: int, stats: dict[str,
         body = (
             f"You've already sent {invoice_count} invoices through SuoOps. "
             "You're building a real record of your business — and every feature is "
-            "included, so you only pay 0.3% per manual invoice (minimum ₦50, maximum ₦200)."
+            "included, so you only pay 0.2% per manual invoice (minimum ₦50, maximum ₦200)."
         )
         tip = None
         cta_url = "https://suoops.com/dashboard"

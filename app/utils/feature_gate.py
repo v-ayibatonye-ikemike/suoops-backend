@@ -29,7 +29,7 @@ PRO_FEATURES_PRICE = 1500  # ₦1,500/month (legacy recurring plan, not sold)
 # ── Commission billing model ──
 # The platform takes a percentage per invoice, but the rate/caps differ by
 # channel:
-#   • Manual invoices     → 0.3%, floor ₦50, cap ₦200.
+#   • Manual invoices     → 0.2%, floor ₦50, cap ₦200.
 #     Charged from the business's prepaid wallet at creation (the business pays
 #     it), so the rate is kept low.
 #   • Storefront → 3%, floor ₦50, higher caps starting at ₦1 million.
@@ -44,7 +44,7 @@ STOREFRONT_CAP_BASE_KOBO = 200000  # ₦2,000 cap per ₦500,000 band
 STOREFRONT_CAP_TIER_NAIRA = 500000  # storefront cap steps every ₦500,000
 
 HIGH_VALUE_NAIRA = 1_000_000
-MANUAL_FEE_PERCENT = 0.3  # 0.3% of the invoice amount
+MANUAL_FEE_PERCENT = 0.2  # 0.2% of the invoice amount
 MANUAL_MIN_FEE_KOBO = MIN_PLATFORM_FEE_KOBO
 MANUAL_MAX_FEE_KOBO = 20_000
 _LEGACY_MANUAL_FEE_CAP_TIERS = (
@@ -111,7 +111,7 @@ def legacy_manual_fee_kobo(amount) -> int:
 def platform_fee_kobo(amount, channel: str = "storefront") -> int:
     """Platform commission in kobo for ``amount`` Naira.
 
-    Manual: 0.3%, minimum ₦50, maximum ₦200.
+    Manual: 0.2%, minimum ₦50, maximum ₦200.
     Storefront: 3%, minimum ₦50, tiered caps starting at ₦2,000.
 
     Amount is in Naira, so pct% of it in kobo is simply ``amount * pct``.
