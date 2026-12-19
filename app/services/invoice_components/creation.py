@@ -156,7 +156,7 @@ class InvoiceCreationMixin:
                 )
                 return existing
 
-        from app.utils.feature_gate import MIN_SALE_NAIRA
+        from app.utils.feature_gate import MIN_SALE_NAIRA, paid_this_month, platform_fee_kobo
 
         if invoice_type == "revenue" and Decimal(str(data["amount"])) < MIN_SALE_NAIRA:
             raise ValueError(f"Minimum sale amount is ₦{MIN_SALE_NAIRA}.")
@@ -167,8 +167,16 @@ class InvoiceCreationMixin:
             online = owner.online_payments_active
             if online:
                 consume_balance = False
+        paid_count = None
+        if invoice_type == "revenue" and data.get("channel") != "storefront":
+            if settle_paid and not source_message_key:
+                self.db.query(models.User.id).filter_by(id=issuer_id).with_for_update().one()
+            paid_count = paid_this_month(self.db, issuer_id)
+            if settle_paid and data.get("quoted_fee_kobo") is not None:
+                if platform_fee_kobo(data["amount"], "manual", paid_count=paid_count) != data["quoted_fee_kobo"]:
+                    raise ValueError("The wallet fee changed. Cancel this draft and review the sale again.")
         if consume_balance:
-            self.enforce_quota(issuer_id, invoice_type, amount=data.get("amount"))
+            self.enforce_quota(issuer_id, invoice_type, amount=data.get("amount"), paid_count=paid_count or 0)
 
         if invoice_type == "revenue":
             customer = self._get_or_create_customer(
@@ -252,6 +260,7 @@ class InvoiceCreationMixin:
             status=status,
             paid_at=paid_at,
             invoice_type=invoice_type,
+            pricing_paid_count=paid_count,
             category=data.get("category"),
             vendor_name=data.get("vendor_name"),
             merchant=data.get("merchant"),
@@ -271,15 +280,15 @@ class InvoiceCreationMixin:
         # Lock in the SuoOps commission for this invoice at creation so reports
         # read the fee actually charged, not a recompute at the current rate.
         if online:
-            invoice.online_fee_kobo = online_invoice_fee(int(invoice.amount * 100))
+            invoice.online_fee_kobo = online_invoice_fee(int(invoice.amount * 100), paid_count=paid_count or 0)
             invoice.platform_fee_kobo = 0
         elif invoice.currency == "USDT":
             invoice.platform_fee_kobo = 0
         elif invoice_type == "revenue":
-            from app.utils.feature_gate import platform_fee_kobo
-
             fee_channel = "storefront" if data.get("channel") == "storefront" else "manual"
-            invoice.platform_fee_kobo = platform_fee_kobo(invoice.amount, channel=fee_channel)
+            invoice.platform_fee_kobo = platform_fee_kobo(
+                invoice.amount, channel=fee_channel, paid_count=paid_count or 0,
+            )
 
         lines_data = data.get("lines") or [
             {"description": default_description, "quantity": 1, "unit_price": invoice.amount}
@@ -316,7 +325,7 @@ class InvoiceCreationMixin:
             if settle_paid:
                 self._prepare_paid_sale(invoice, created_by_user_id or issuer_id)
             if invoice_type == "revenue" and consume_balance:
-                self.deduct_invoice_balance(issuer_id, amount=invoice.amount, commit=False)
+                self.deduct_invoice_balance(issuer_id, amount=invoice.amount, paid_count=paid_count or 0, commit=False)
             if invoice_type == "revenue" and data.get("queue_whatsapp_delivery") and customer.phone:
                 from app.services.invoice_whatsapp import queue_invoice_delivery
 

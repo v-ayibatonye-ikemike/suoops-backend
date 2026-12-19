@@ -46,7 +46,7 @@ class InvoiceQuotaMixin:
         naira = wallet / 100
 
         if user.online_payments_active:
-            message = "Online invoices: 1% on payment (minimum ₦50). Cap: ₦1,000 below ₦1m, ₦2,000 from ₦1m."
+            message = "Online invoices: standard 1% on payment, min ₦50. Discounts after 15 paid sales each month."
         elif not can_create:
             message = (
                 "Your invoice wallet is empty. Top up to keep creating invoices, "
@@ -68,12 +68,12 @@ class InvoiceQuotaMixin:
             "message": message,
         }
 
-    def enforce_quota(self, issuer_id: int, invoice_type: str, amount=None) -> None:
+    def enforce_quota(self, issuer_id: int, invoice_type: str, amount=None, *, paid_count: int = 0) -> None:
         """Raise if the wallet can't cover this revenue invoice's fee."""
         if invoice_type != "revenue":
             return  # Expense invoices don't consume the wallet
 
-        fee = platform_fee_kobo(amount, channel="manual")
+        fee = platform_fee_kobo(amount, channel="manual", paid_count=paid_count)
         # Lock the user row to serialise concurrent invoice creation against the
         # wallet balance (race condition).
         user = self.db.query(models.User).with_for_update().filter(models.User.id == issuer_id).one_or_none()
@@ -85,9 +85,11 @@ class InvoiceQuotaMixin:
                 pack_price=WALLET_TOPUP_TIERS[0],
             )
 
-    def deduct_invoice_balance(self, issuer_id: int, amount=None, *, commit: bool = True) -> None:
+    def deduct_invoice_balance(
+        self, issuer_id: int, amount=None, *, paid_count: int = 0, commit: bool = True,
+    ) -> None:
         """Charge atomically, optionally inside the invoice transaction."""
-        fee = platform_fee_kobo(amount, channel="manual")
+        fee = platform_fee_kobo(amount, channel="manual", paid_count=paid_count)
         # Lock the user row so concurrent deductions serialise and cannot both
         # read the same balance and overdraw the wallet (race condition).
         user = self.db.query(models.User).with_for_update().filter(models.User.id == issuer_id).one_or_none()

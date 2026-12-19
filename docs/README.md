@@ -12,13 +12,29 @@ counter. Do not use it for lookups, QR codes, payment URLs or reconciliation;
 those continue to use the original `invoice_id`. Only present card payments
 when `cards_available` is true.
 
-Apply `20261216_online_fee` before starting the API and workers together.
+Apply through `20261219_paid_volume` before starting the API and workers together.
+Deploy checkout readers together with the new writers; old readers reject discounted fees.
+The invoice's `pricing_paid_count` freezes the number of prior paid sales at creation.
+Only cleared manual invoices, Quick Sale and online invoices count per business, based
+on `paid_at` since midnight on the first of the month in Africa/Lagos. Exclude storefront,
+refunds and payments under review. Changes affect only newly issued invoices.
+
+| Prior paid sales | Manual / Quick Sale (cap) | Online (caps below / from ₦1m) |
+| --- | --- | --- |
+| 0–14 | 0.2% (₦200) | 1% (₦1,000 / ₦2,000) |
+| 15–29 | 0.1% (₦100) | 0.75% (₦750 / ₦1,500) |
+| 30–44 | ₦50 | 0.6% (₦600 / ₦1,200) |
+| 45–59 | ₦50 | 0.45% (₦450 / ₦900) |
+| 60–74 | ₦50 | 0.3% (₦300 / ₦600) |
+| 75–89 | ₦50 | 0.15% (₦150 / ₦300) |
+| 90+ | ₦50 | ₦50 |
+
+The minimum is ₦50. Only the platform fee changes, not gateway costs.
+For `online_fee_kobo`,
 NULL means the old billing rules (also used for manual invoices, Quick Sale
 and storefront). A non-null `online_fee_kobo` locks the new NGN invoice to
-provider checkout: 1% of principal, rounded half up to kobo, minimum ₦50, maximum ₦1,000
-below ₦1 million and ₦2,000 from ₦1 million. Honor previously locked fees.
-New manual invoices and Quick Sale deduct 0.2% from the wallet at creation,
-with a minimum ₦50 and a flat maximum ₦200. Storefront fees
+provider checkout, rounded half up to kobo. Honor previously locked fees.
+Manual invoices and Quick Sale deduct from the wallet at creation. Storefront fees
 are 3% (minimum ₦50): cap ₦2,000 below ₦1m, ₦4,000 exactly at ₦1m, then
 ₦2,000 more per additional ₦500,000 or part thereof.
 Only a verified payment posts `platform_fee_kobo`; the seller pays through

@@ -324,6 +324,7 @@ class InvoiceQuotaOut(BaseModel):
 
     wallet_balance_kobo: int | None = None
     online_invoice_billing: bool = False
+    paid_this_month: int = Field(default=0, ge=0)
     invoice_balance: int = Field(description="Legacy estimate at the minimum fee")
     total_invoices: int = Field(
         default=0, description="Total revenue invoices the user has created (drives onboarding activation)"

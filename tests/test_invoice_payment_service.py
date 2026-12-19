@@ -58,6 +58,108 @@ def test_online_invoice_rate(amount, fee):
     assert online_invoice_fee(amount) == fee
 
 
+@pytest.mark.parametrize("count,manual,online,high", [
+    (14, 20000, 100000, 200000), (15, 10000, 75000, 150000),
+    (29, 10000, 75000, 150000), (30, 5000, 60000, 120000),
+    (44, 5000, 60000, 120000), (45, 5000, 45000, 90000),
+    (59, 5000, 45000, 90000), (60, 5000, 30000, 60000),
+    (74, 5000, 30000, 60000), (75, 5000, 15000, 30000),
+    (89, 5000, 15000, 30000), (90, 5000, 5000, 5000), (150, 5000, 5000, 5000),
+])
+def test_monthly_fee_bands(count, manual, online, high):
+    from app.utils.feature_gate import platform_fee_kobo
+    from app.utils.invoice_delivery import online_invoice_fee
+
+    assert platform_fee_kobo(200000, "manual", paid_count=count) == manual
+    assert platform_fee_kobo(75000, "manual", paid_count=count) == max(5000, manual * 3 // 4)
+    assert online_invoice_fee(99999999, paid_count=count) == online
+    assert online_invoice_fee(100000000, paid_count=count) == high
+    assert online_invoice_fee(5000000, paid_count=count) == max(5000, online // 2)
+    assert online_invoice_fee(10000, paid_count=count) == 5000
+    assert platform_fee_kobo(100000, "storefront", paid_count=count) == 200000
+
+
+def test_lagos_month_counts_only_cleared_business_sales(db_session):
+    from app.utils.feature_gate import paid_this_month
+
+    issuer, existing = _seed(db_session)
+    other = models.User(name="Another owner")
+    db_session.add(other)
+    db_session.flush()
+    start = dt.datetime(2026, 12, 31, 23, tzinfo=dt.timezone.utc)
+    specs = [
+        {}, {"channel": "quick_sale"}, {"channel": "dashboard", "payment_review_status": "approved"},
+        {"paid_at": start - dt.timedelta(seconds=1)}, {"channel": "storefront"}, {"invoice_type": "expense"},
+        {"issuer_id": other.id}, {"payment_review_status": "pending"}, {"payment_review_status": "rejected"},
+        {"status": "refunded"}, {"status": "awaiting_confirmation"}, {"status": "pending"}, {"status": "draft"},
+        {"paid_at": None}, {}, {},
+    ]
+    for index, overrides in enumerate(specs):
+        fields = dict(invoice_id=f"V-{index}", issuer_id=issuer.id, customer_id=existing.customer_id,
+                      amount=1000, status="paid", paid_at=start, invoice_type="revenue")
+        row = models.Invoice(**(fields | overrides))
+        db_session.add(row)
+        db_session.flush()
+        if index in (14, 15):
+            db_session.add(models.StorefrontOrderEscrow(
+                invoice_id=row.id, seller_id=issuer.id, status="refunded" if index == 14 else "held",
+                held_for_review=index == 15,
+            ))
+    db_session.commit()
+    assert paid_this_month(db_session, issuer.id, now=start) == 3
+    assert paid_this_month(db_session, issuer.id, now=start + dt.timedelta(days=31)) == 0
+
+
+def _paid_sales(db, issuer, customer_id, count):
+    for index in range(count):
+        db.add(models.Invoice(
+            invoice_id=f"PAID-{index}", issuer_id=issuer.id, customer_id=customer_id,
+            amount=1000, status="paid", paid_at=dt.datetime.now(dt.timezone.utc), invoice_type="revenue",
+        ))
+    db.commit()
+
+
+def test_quick_sale_crosses_threshold_before_next_manual_debit(db_session):
+    from app.api.routes_invoice import get_invoice_quota
+    from app.services.invoice_service import build_invoice_service
+
+    issuer, existing = _seed(db_session)
+    issuer.online_terms_v1_at = None
+    issuer.wallet_balance_kobo = 30000
+    _paid_sales(db_session, issuer, existing.customer_id, 14)
+    service = build_invoice_service(db_session)
+    sale = service.create_invoice(issuer.id, {
+        "customer_name": "Walk-in", "channel": "quick_sale", "payment_method": "cash",
+        "amount": 100000, "source_message_key": "quick-sale:threshold",
+    }, settle_paid=True)
+    assert sale.platform_fee_kobo == 20000 and sale.pricing_paid_count == 14
+    assert get_invoice_quota(issuer.id, issuer.id, db_session).paid_this_month == 15
+    invoice = service.create_invoice(issuer.id, {"customer_name": "Buyer", "amount": 100000})
+    assert invoice.platform_fee_kobo == 10000 and invoice.pricing_paid_count == 15
+    assert issuer.wallet_balance_kobo == 0
+
+
+@pytest.mark.asyncio
+async def test_online_checkout_keeps_creation_discount_after_count_changes(db_session):
+    from app.services.invoice_service import build_invoice_service
+
+    issuer, existing = _seed(db_session)
+    _paid_sales(db_session, issuer, existing.customer_id, 15)
+    invoice = build_invoice_service(db_session).create_invoice(
+        issuer.id, {"customer_name": "Buyer", "amount": 100000},
+    )
+    assert invoice.pricing_paid_count == 15 and invoice.online_fee_kobo == 75000
+    db_session.query(models.Invoice).filter_by(invoice_id="PAID-0").one().status = "refunded"
+    db_session.commit()
+    with patch("httpx.AsyncClient") as client:
+        response = Mock()
+        response.json.return_value = {"status": True, "data": {"authorization_url": "https://paystack.test/pay"}}
+        post = AsyncMock(return_value=response)
+        client.return_value.__aenter__.return_value.post = post
+        await start_invoice_payment(db_session, invoice, issuer)
+        assert post.call_args.kwargs["json"]["transaction_charge"] == 75000
+
+
 def test_new_online_sale_minimum(db_session):
     from app.services.invoice_service import build_invoice_service
 
@@ -184,11 +286,13 @@ def test_invoice_quota_returns_exact_wallet_only_to_owner(db_session):
 
 
 @pytest.mark.asyncio
-async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeypatch):
+@pytest.mark.parametrize("paid_count,fee", [(None, 11000), (15, 8250), (90, 5000)])
+async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeypatch, paid_count, fee):
     from app.services import invoice_payment_service as payments
 
     issuer, invoice = _seed(db_session)
-    invoice.online_fee_kobo = 11000
+    invoice.pricing_paid_count = paid_count
+    invoice.online_fee_kobo = fee
     db_session.commit()
     monkeypatch.setattr(payments.settings, "ENV", "prod")
     monkeypatch.setattr(payments.settings, "ESCROW_ENABLED", True)
@@ -198,7 +302,7 @@ async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeyp
         reference = reserve_bitnob_checkout(db_session, invoice, issuer, deposit_rate=Decimal("1500"))
         assert reserve_bitnob_checkout(db_session, invoice, issuer) == reference
     escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
-    assert escrow.payout_kobo == 1089000
+    assert escrow.payout_kobo == 1100000 - fee
     assert escrow.fee_kobo == 0
     from app.services.invoice_service import build_invoice_service
 

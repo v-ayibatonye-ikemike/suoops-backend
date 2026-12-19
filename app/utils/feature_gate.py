@@ -11,6 +11,7 @@ import logging
 from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
+from zoneinfo import ZoneInfo
 
 from app.models import models
 
@@ -108,17 +109,38 @@ def legacy_manual_fee_kobo(amount) -> int:
     return max(min(_percentage_fee_kobo(amt, "0.5"), cap_kobo), 5_000)
 
 
-def platform_fee_kobo(amount, channel: str = "storefront") -> int:
+def paid_this_month(db: Session, issuer_id: int, *, now: dt.datetime | None = None) -> int:
+    """Count prior cleared sales by payment time, not issue time, for the shared business."""
+    current = (now or dt.datetime.now(dt.timezone.utc)).astimezone(ZoneInfo("Africa/Lagos"))
+    start = current.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    invoice = models.Invoice
+    escrow = models.StorefrontOrderEscrow
+    return db.query(invoice.id).outerjoin(escrow, escrow.invoice_id == invoice.id).filter(
+        invoice.issuer_id == issuer_id,
+        invoice.invoice_type == "revenue",
+        invoice.status == "paid",
+        invoice.paid_at >= start.astimezone(dt.timezone.utc),
+        invoice.paid_at <= current.astimezone(dt.timezone.utc),
+        invoice.channel.is_distinct_from("storefront"),
+        invoice.payment_review_status.is_(None) | (invoice.payment_review_status == "approved"),
+        escrow.id.is_(None) | (escrow.status.in_(("held", "released")) & escrow.held_for_review.is_(False)),
+    ).count()
+
+
+def platform_fee_kobo(amount, channel: str = "storefront", *, paid_count: int = 0) -> int:
     """Platform commission in kobo for ``amount`` Naira.
 
-    Manual: 0.2%, minimum ₦50, maximum ₦200.
+    Manual: 0.2% capped at ₦200, half after 15 paid sales, flat ₦50 after 30.
     Storefront: 3%, minimum ₦50, tiered caps starting at ₦2,000.
 
     Amount is in Naira, so pct% of it in kobo is simply ``amount * pct``.
     """
     if channel == "manual":
-        fee_kobo = _percentage_fee_kobo(amount, str(MANUAL_FEE_PERCENT))
-        return max(min(fee_kobo, MANUAL_MAX_FEE_KOBO), MANUAL_MIN_FEE_KOBO)
+        if paid_count >= 30:
+            return MANUAL_MIN_FEE_KOBO
+        divisor = 2 if paid_count >= 15 else 1
+        fee_kobo = _percentage_fee_kobo(amount, str(MANUAL_FEE_PERCENT / divisor))
+        return max(min(fee_kobo, MANUAL_MAX_FEE_KOBO // divisor), MANUAL_MIN_FEE_KOBO)
 
     fee_kobo = _percentage_fee_kobo(amount, str(STOREFRONT_FEE_PERCENT))
     return min(

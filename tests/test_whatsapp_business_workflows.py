@@ -370,11 +370,10 @@ async def test_invalid_financial_commands_do_not_prepare_or_save_actions(busines
 async def test_fee_change_and_low_wallet_cannot_silently_record_a_sale(business, monkeypatch):
     handler, owner, product, db = business
     await say(handler, owner, "paid sale cash 2 Soap")
-    fee = workflows.platform_fee_kobo
-    monkeypatch.setattr(workflows, "platform_fee_kobo", lambda *args, **kwargs: 999_999)
-    await confirm(handler, owner)
+    with monkeypatch.context() as pricing:
+        pricing.setattr("app.utils.feature_gate.platform_fee_kobo", lambda *args, **kwargs: 999_999)
+        await confirm(handler, owner)
     assert "wallet fee changed" in handler.client.send_text.call_args.args[1]
-    monkeypatch.setattr(workflows, "platform_fee_kobo", fee)
     owner.wallet_balance_kobo = 0
     db.commit()
     await confirm(handler, owner)

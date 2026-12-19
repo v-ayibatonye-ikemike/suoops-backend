@@ -36,7 +36,7 @@ from app.services.inventory import InventoryService
 from app.services.invoice_service import build_invoice_service
 from app.services.purchase_expense_service import link_purchase_expense, record_purchase_expense
 from app.services.quick_sale_service import record_quick_sale
-from app.utils.feature_gate import platform_fee_kobo, require_plan_feature
+from app.utils.feature_gate import paid_this_month, platform_fee_kobo, require_plan_feature
 
 logger = logging.getLogger(__name__)
 KIND = "business_action"
@@ -301,7 +301,9 @@ class BusinessWorkflows:
                 "amount": sum((Decimal(item["unit_price"]) * item["quantity"] for item in items), Decimal(0)),
             })
             action, payload = "sale", sale.model_dump(mode="json")
-            payload["quoted_fee_kobo"] = platform_fee_kobo(sale.amount, channel="manual")
+            payload["quoted_fee_kobo"] = platform_fee_kobo(
+                sale.amount, channel="manual", paid_count=paid_this_month(self.db, owner),
+            )
             fee = Decimal(payload["quoted_fee_kobo"]) / 100
             preview = "*Record money already received*\n" + "\n".join(
                 f"{item['quantity']} x {item['description'][:60]} at NGN {item['unit_price']}" for item in items
@@ -424,12 +426,10 @@ class BusinessWorkflows:
             result = f"Expense #{order.expense_invoice_id} linked to purchase #{order.id}. No extra spending or stock."
         else:
             sale = QuickSaleCreate.model_validate({**payload, "operation_id": draft.operation_id})
-            existing = self.db.query(Invoice.id).filter(
-                Invoice.issuer_id == owner, Invoice.source_message_key == f"quick-sale:{draft.operation_id}",
-            ).first()
-            if existing is None and platform_fee_kobo(sale.amount, channel="manual") != payload["quoted_fee_kobo"]:
-                raise ValueError("The wallet fee changed. Cancel this draft and review the sale again.")
-            invoice = record_quick_sale(build_invoice_service(self.db, user_id=owner), owner, actor, sale)
+            invoice = record_quick_sale(
+                build_invoice_service(self.db, user_id=owner), owner, actor, sale,
+                quoted_fee_kobo=payload["quoted_fee_kobo"],
+            )
             result = (
                 f"Paid sale {invoice.invoice_id} saved: NGN {invoice.amount:.2f}. Stock and wallet fee recorded once.\n"
                 f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/invoices/{invoice.invoice_id}"

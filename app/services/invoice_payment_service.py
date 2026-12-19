@@ -98,8 +98,10 @@ def _prepare_invoice_collection(
 
         # Previously issued invoices locked 1% with a single ₦2,000 cap.
         legacy_fee = min(200_000, (gross + 50) // 100)
+        expected_fee = online_invoice_fee(gross, paid_count=locked.pricing_paid_count or 0)
+        legacy_match = locked.pricing_paid_count is None and locked.online_fee_kobo == legacy_fee
         if (
-            locked.online_fee_kobo not in (online_invoice_fee(gross), legacy_fee)
+            (locked.online_fee_kobo != expected_fee and not legacy_match)
             or locked.currency != "NGN" or locked.channel == "storefront"
             or (escrow and (escrow.fee_kobo or escrow.payout_kobo != gross - locked.online_fee_kobo))
         ):

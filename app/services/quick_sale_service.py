@@ -5,7 +5,9 @@ from app.models.schemas.invoice import QuickSaleCreate
 from app.services.invoice_service import InvoiceService
 
 
-def record_quick_sale(service: InvoiceService, owner_id: int, actor_id: int, data: QuickSaleCreate) -> Invoice:
+def record_quick_sale(
+    service: InvoiceService, owner_id: int, actor_id: int, data: QuickSaleCreate, *, quoted_fee_kobo: int | None = None,
+) -> Invoice:
     return service.create_invoice(
         issuer_id=owner_id,
         data={
@@ -13,6 +15,7 @@ def record_quick_sale(service: InvoiceService, owner_id: int, actor_id: int, dat
             "currency": data.currency,
             "invoice_type": "revenue",
             "channel": "quick_sale",
+            "quoted_fee_kobo": quoted_fee_kobo,
             "payment_method": data.payment_method,
             "customer_name": (data.customer_name or "").strip() or "Walk-in Customer",
             "source_message_key": f"quick-sale:{data.operation_id}" if data.operation_id else None,
