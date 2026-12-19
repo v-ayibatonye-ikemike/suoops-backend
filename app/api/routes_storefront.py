@@ -154,6 +154,8 @@ class StorefrontUpdateIn(BaseModel):
 
 class StorefrontOut(BaseModel):
     enabled: bool
+    live_in_search: bool = False
+    link_active: bool = False
     slug: str | None
     link: str | None
     description: str | None = None
@@ -176,8 +178,11 @@ class StorefrontOut(BaseModel):
 
 def _storefront_out(db: Session, user) -> StorefrontOut:
     """Build the owner-facing storefront payload from a user row."""
+    link_active = bool(user.storefront_enabled and user.storefront_slug and user.store_status == "active")
     return StorefrontOut(
         enabled=bool(user.storefront_enabled),
+        link_active=link_active,
+        live_in_search=link_active and live_storefronts_query(db).filter(models.User.id == user.id).count() > 0,
         slug=user.storefront_slug,
         link=_link_for(user.storefront_slug) if user.storefront_enabled else None,
         description=user.storefront_description,
@@ -286,7 +291,7 @@ def _storefront_suggestions(db: Session, user) -> list[str]:
     if not user.logo_url:
         tips.append("Add a shop logo — it's needed to show up in marketplace search.")
     if not user.online_payments_active:
-        tips.append("Buyers can request invoices now. Enable online payments for instant checkout and search.")
+        tips.append("Enable online payments for instant checkout and marketplace search.")
     if listable == 0:
         tips.append("Add at least one product with a photo and a description.")
     elif listable < active:

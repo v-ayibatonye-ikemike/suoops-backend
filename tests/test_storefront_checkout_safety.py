@@ -45,6 +45,19 @@ def manual_store(db_session, monkeypatch):
     return owner, product, payload, notify
 
 
+def test_manual_visibility_is_distinct_from_search(client, manual_store, db_session):
+    owner, product, _, _ = manual_store
+    status = client.get("/inventory/storefront").json()
+    assert status["link_active"] and not status["live_in_search"]
+    product.image_url = None
+    db_session.commit()
+    status = client.get("/inventory/storefront").json()
+    assert status["listable_product_count"] == 0 and not status["live_in_search"]
+    owner.store_status = "suspended"
+    db_session.commit()
+    assert not client.get("/inventory/storefront").json()["link_active"]
+
+
 def _photo(color):
     buffer = io.BytesIO()
     Image.new("RGB", (32, 32), color).save(buffer, "PNG")

@@ -410,6 +410,8 @@ Paystack opt-ins and new Flutterwave opt-ins.
 
 With online payments off, a live direct link or QR accepts unpaid carts via
 `POST /public/store/{slug}/requests`. The buyer provides a name and phone or email.
+`GET /inventory/storefront` distinguishes an active direct link (`link_active`)
+from marketplace discovery (`live_in_search`). An active link can have zero listed items.
 Physical orders can include `delivery_address` (4–200 characters). This carries
 over to the authenticated invoice detail, not the public payment page or alert.
 One optional `reference_photo` (base64 JPEG, PNG or WebP, up to 600,000 encoded
