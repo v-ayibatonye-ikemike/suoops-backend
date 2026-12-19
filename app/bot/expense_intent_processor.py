@@ -303,6 +303,15 @@ class ExpenseIntentProcessor:
         is_photo: bool = False,
     ) -> None:
         """Send expense confirmation to user (expense stored as an Invoice)."""
+        if expense.status == "expense_draft":
+            from app.core.config import settings
+
+            self.client.send_text(
+                sender,
+                "Expense saved as a draft. Add payment evidence before it counts in reports:\n"
+                f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/expenses?expense_id={expense.id}",
+            )
+            return
 
         # Expense date is stored as the invoice due_date; fall back to created_at.
         when = expense.due_date or expense.created_at

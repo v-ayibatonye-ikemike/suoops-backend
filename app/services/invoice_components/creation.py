@@ -228,7 +228,7 @@ class InvoiceCreationMixin:
         # invent one. An auto due-date makes the invoice go "overdue" and fires
         # payment-reminder notifications the seller never asked for. Storefront
         # orders are paid instantly, so they never carry a due date either.
-        due_date = data.get("due_date")
+        due_date = data.get("due_date") or paid_at
 
         # Professional payment instruction default for revenue invoices — only
         # reference a due date when one actually exists.
@@ -295,6 +295,10 @@ class InvoiceCreationMixin:
                 )
             )
 
+        if invoice_type == "expense":
+            from app.services.expense_verification import apply_review_policy
+
+            apply_review_policy(self.db, invoice)
         self.db.add(invoice)
         invoice.source_message_key = source_message_key
         try:
@@ -339,6 +343,11 @@ class InvoiceCreationMixin:
             self.db.rollback()
             raise
         self.db.refresh(invoice)
+
+        if invoice.status == "expense_draft":
+            if self.cache:
+                self.cache.invalidate_user_invoices(issuer_id)
+            return invoice
 
         # Process inventory updates ONLY for expense invoices at creation time
         # Revenue invoices have inventory deducted when marked as PAID (see status.py)

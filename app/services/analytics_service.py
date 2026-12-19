@@ -754,6 +754,7 @@ def calculate_cash_position(db: Session, user_id: int) -> dict:
         .filter(
             models.Invoice.issuer_id == user_id,
             models.Invoice.invoice_type == "expense",
+            models.Invoice.status == "paid",
             models.Invoice.created_at >= start_of_today,
             models.Invoice.created_at < end_of_today,
         )

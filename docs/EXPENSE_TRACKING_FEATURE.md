@@ -3,6 +3,14 @@
 ## Overview
 WhatsApp and Email-based expense tracking to enable **accurate profit calculation** and **2026 Nigerian Tax Law compliance**.
 
+## Expense verification
+
+New expenses of ₦500,000 or more, and entries that bring the same named supplier's daily total to that amount, are saved as `expense_draft`. Earlier entries are not reclassified. Drafts appear in Expenses but do not count toward spending, profit or tax deductions. Use `GET /expenses/?paid_only=true` for recognised records.
+
+To submit a draft, add the supplier, category, description and payment date. Send a JPEG, PNG or WebP receipt (up to 10 MB), payment reference and supplier email as `file`, `reference` and `supplier_email` to `POST /expenses/{id}/evidence`. The receipt must show the supplier, amount, date, reference and supplier email. For `INVPAY-` references the seller account supplies the email match instead. Scans use the existing OCR quota.
+
+The supplier can confirm or decline once within 48 hours. Changing the expense details or resubmitting invalidates the old link. A match and email confirmation mean **supplier confirmed**, not bank verified: neither the document nor access to a mailbox independently establishes who paid. The existing checkout customer email is entered by the seller. Historical paid expenses remain in totals and high-value ones are marked for review.
+
 ## Problem Statement
 Currently, SuoOps only tracks **revenue** (invoices), not expenses. This means:
 - ❌ "Profit" shown is actually just revenue

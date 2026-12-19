@@ -77,6 +77,11 @@ class ExpenseOut(ExpenseBase):
     receipt_url: str | None
     verified: bool
     record_status: Literal["self_reported", "documented", "flagged"]
+    is_draft: bool = False
+    verification_status: Literal[
+        "draft", "flagged", "evidence_submitted", "supplier_confirmed", "payment_verified"
+    ] | None = None
+    verification_reason: str | None = None
     possible_duplicate: bool
     possible_duplicate_of_id: int | None = None
     notes: str | None

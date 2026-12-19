@@ -67,6 +67,29 @@ def _seller_with_invoices(db):
     return seller
 
 
+def test_expense_review_preserves_history_and_excludes_drafts(db_session, monkeypatch):
+    admin = _admin(db_session)
+    seller = _seller_with_invoices(db_session)
+    monkeypatch.setitem(app.dependency_overrides, get_current_admin, lambda: admin)
+    old = db_session.query(models.Invoice).filter_by(invoice_id="INV-BI-EXP").one()
+    old.amount = Decimal("50000000")
+    db_session.add(models.Invoice(
+        issuer_id=seller.id, invoice_id="EXP-NEW", invoice_type="expense", status="expense_draft",
+        amount=Decimal("500000"), merchant="Store", expense_verification_status="draft", customer_id=old.customer_id,
+    ))
+    db_session.commit()
+    client = TestClient(app)
+    result = client.get("/admin/businesses?risk_filter=expense_review").json()
+    business = next(b for b in result["businesses"] if b["id"] == seller.id)
+    assert "expense_review" in business["risk_flags"]
+    assert business["total_expenses"] == 50000000
+    url = f"/admin/businesses/{seller.id}/invoices?invoice_type=expense_review&limit=1"
+    first = client.get(url).json()
+    assert first["total"] == 2 and first["total_amount"] == 50000000
+    assert first["invoices"][0]["customer_name"] == "Store"
+    assert "Historical" in client.get(url + "&offset=1").json()["invoices"][0]["verification_reason"]
+
+
 def test_business_invoices_lists_amounts_and_rollups():
     client = TestClient(app)
     db = next(get_db())

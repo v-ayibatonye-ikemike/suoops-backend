@@ -412,8 +412,11 @@ class BusinessWorkflows:
                 self.db, owner, actor, payload["order_id"],
                 ExpenseCreate.model_validate(payload["expense"]), channel="whatsapp",
             )
+            outcome = "saved"
+            if invoice.status == "expense_draft":
+                outcome = "saved as a draft. Add evidence before it counts in reports"
             result = (
-                f"Purchase expense #{invoice.id} saved. Stock was not added again.\n"
+                f"Purchase expense #{invoice.id} {outcome}. Stock was not added again.\n"
                 f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/expenses?expense_id={invoice.id}"
             )
         elif draft.action == "link":

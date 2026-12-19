@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import log_audit_event
 from app.models import models
+from app.services.expense_verification import review_details
 
 
 def _find_possible_duplicate(
@@ -63,7 +64,7 @@ def record_expense_invoice(
     source_message_key: str | None = None,
     purchase_order_id: int | None = None,
 ) -> models.Invoice:
-    """Record a business expense as a paid expense-invoice and return it.
+    """Record an expense, holding entries that require evidence as drafts.
 
     Raises ``ValueError`` if the amount is not positive.
     """
@@ -175,7 +176,8 @@ def expense_invoice_to_out(inv: models.Invoice) -> dict:
             duplicate_of_id = int(flag_reason.rsplit(":", 1)[1])
         except ValueError:
             duplicate_of_id = None
-    if flag_reason:
+    verification_status, verification_reason = review_details(inv)
+    if flag_reason or verification_status == "flagged":
         record_status = "flagged"
     elif inv.receipt_url:
         record_status = "documented"
@@ -201,6 +203,9 @@ def expense_invoice_to_out(inv: models.Invoice) -> dict:
         "receipt_url": receipt_url,
         "verified": bool(inv.verified),
         "record_status": record_status,
+        "is_draft": inv.status == "expense_draft",
+        "verification_status": verification_status,
+        "verification_reason": verification_reason,
         "possible_duplicate": duplicate_of_id is not None,
         "possible_duplicate_of_id": duplicate_of_id,
         "notes": inv.notes,
