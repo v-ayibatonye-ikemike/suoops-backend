@@ -11,7 +11,7 @@ from app.core.audit import hash_entry
 from app.db.session import SessionLocal
 from app.models import admin_models  # noqa: F401 - register the invoice reviewer foreign key
 from app.models.models import AuditLog, Invoice, User
-from app.utils.feature_gate import platform_fee_kobo
+from app.utils.feature_gate import legacy_manual_fee_kobo
 
 ACTION = "admin.invoices.manual_fee_refund"
 
@@ -60,7 +60,7 @@ def refund_manual_fee(
             "wallet_balance_kobo": user.wallet_balance_kobo,
         }
 
-    net_fee_kobo = platform_fee_kobo(invoice.amount, channel="manual")
+    net_fee_kobo = legacy_manual_fee_kobo(invoice.amount)
     if invoice.platform_fee_kobo != expected_fee_kobo:
         raise ValueError("The stored invoice fee changed; stop and reconcile it before refunding.")
     if expected_fee_kobo - net_fee_kobo != expected_refund_kobo:

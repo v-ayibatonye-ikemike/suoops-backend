@@ -25,6 +25,7 @@ class BaseAppSettings(BaseSettings):
     EMAIL_PROVIDER: str = "brevo"  # We use Brevo for email
     EMAIL_TRANSPORT: Literal["smtp", "brevo_api"] = "smtp"
     FROM_EMAIL: str | None = None
+    SUPPORT_EMAIL: str = "support@suoops.com"
 
     # SMTP Configuration (Generic - works with Brevo, SES, etc.)
     SMTP_HOST: str | None = None

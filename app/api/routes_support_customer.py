@@ -10,6 +10,7 @@ from app.api.rate_limit import limiter
 from app.models.models import User
 from app.models.support_models import SupportTicket, TicketCategory, TicketStatus
 from app.services.support_incidents import lock_support_owner, record_incident
+from app.services.support_tickets import NO_CONTACT_EMAIL, persist_new_ticket
 
 router = APIRouter()
 
@@ -66,11 +67,10 @@ def create_ticket(request: Request, payload: CustomerTicketIn, current_user_id: 
     if not ticket:
         ticket = SupportTicket(
             owner_user_id=current_user_id, name=user.name or "SuoOps customer",
-            email=user.email or "noreply@suoops.com", subject=payload.subject.strip(),
+            email=user.email or NO_CONTACT_EMAIL, subject=payload.subject.strip(),
             message=payload.message.strip(), category=payload.category,
         )
-        db.add(ticket)
-        db.commit()
+        persist_new_ticket(db, ticket, reference_prefix="WEB-")
         db.refresh(ticket)
     return customer_ticket(ticket)
 

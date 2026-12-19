@@ -17,8 +17,8 @@ NULL means the old billing rules (also used for manual invoices, Quick Sale
 and storefront). A non-null `online_fee_kobo` locks the new NGN invoice to
 provider checkout: 1% of principal, rounded half up to kobo, minimum ₦50, maximum ₦1,000
 below ₦1 million and ₦2,000 from ₦1 million. Honor previously locked fees.
-Manual invoices and Quick Sale cost 0.5%, minimum ₦50, capped at ₦400 below
-₦1m, ₦500 from ₦1m, ₦1,000 from ₦5m and ₦2,000 from ₦10m. Storefront fees
+New manual invoices and Quick Sale deduct 0.3% from the wallet at creation,
+with a minimum ₦50 and a flat maximum ₦200. Storefront fees
 are 3% (minimum ₦50): cap ₦2,000 below ₦1m, ₦4,000 exactly at ₦1m, then
 ₦2,000 more per additional ₦500,000 or part thereof.
 Only a verified payment posts `platform_fee_kobo`; the seller pays through

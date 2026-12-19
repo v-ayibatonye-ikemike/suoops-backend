@@ -162,7 +162,7 @@ main() {
         wait_healthy "$name"
     done
     docker compose -p suoops-vps exec -T api python -c \
-        'from app.utils.feature_gate import platform_fee_kobo; from deploy.operations.refund_manual_fee import refund_manual_fee; assert platform_fee_kobo(1140000, channel="manual")==50000; assert callable(refund_manual_fee)'
+        'from app.utils.feature_gate import platform_fee_kobo; from deploy.operations.refund_manual_fee import refund_manual_fee; assert platform_fee_kobo(1140000, channel="manual")==20000; assert callable(refund_manual_fee)'
     for name in https://api.suoops.com/ready https://suoops.com https://support.suoops.com; do
         curl --fail --silent --show-error --retry 3 --retry-delay 2 --max-time 20 --output /dev/null "$name"
     done

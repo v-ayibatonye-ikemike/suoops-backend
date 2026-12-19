@@ -91,6 +91,7 @@ jobs:
           tests/test_pending_price_flow.py
           tests/test_smart_support.py
           tests/test_support_postgres.py
+          tests/test_support_ticket_notifications.py
           tests/test_web_assistant.py
       - name: Validate deployment scripts
         run: |

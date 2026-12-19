@@ -20,6 +20,7 @@ from app.models import models
 from app.models.admin_models import AdminUser
 from app.models.support_models import SupportTicket, TicketCategory, TicketPriority, TicketStatus
 from app.services.support_incidents import lock_support_identity
+from app.services.support_tickets import persist_new_ticket
 
 router = APIRouter(prefix="/support", tags=["support"])
 router.include_router(customer_router)
@@ -132,105 +133,6 @@ def _get_smtp_config() -> dict | None:
     return None
 
 
-def _send_contact_email(contact: ContactRequest, ticket_id: int) -> bool:
-    """Send contact form email to support."""
-    try:
-        smtp_config = _get_smtp_config()
-        if not smtp_config:
-            logger.warning("No email provider configured for support contact")
-            return False
-
-        smtp_user = smtp_config["user"]
-        from_email = getattr(settings, "FROM_EMAIL", smtp_user)
-        support_email = getattr(settings, "SUPPORT_EMAIL", "support@suoops.com")
-
-        msg = MIMEMultipart()
-        msg["From"] = from_email
-        msg["To"] = support_email
-        msg["Reply-To"] = contact.email
-        msg["Subject"] = f"[Ticket #{ticket_id}] [{contact.category.upper()}] {contact.subject}"
-
-        body = f"""
-New Support Request - Ticket #{ticket_id}
-==========================================
-
-From: {contact.name}
-Email: {contact.email}
-Category: {contact.category}
-Subject: {contact.subject}
-Time: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}
-
-Message:
-{'-' * 40}
-{contact.message}
-{'-' * 40}
-
-View in Admin Dashboard:
-https://support.suoops.com/admin/tickets/{ticket_id}
-
----
-This email was sent from the SuoOps Help Center contact form.
-"""
-        msg.attach(MIMEText(body, "plain"))
-
-        from app.utils.smtp import send_email_message
-
-        if not send_email_message(msg, smtp_config=smtp_config):
-            return False
-
-        logger.info("Support contact email sent for ticket #%d", ticket_id)
-        return True
-    except Exception as e:
-        logger.error("Failed to send support contact email: %s", e)
-        return False
-
-
-def _send_confirmation_email(contact: ContactRequest, ticket_id: int, smtp_config: dict, from_email: str) -> None:
-    """Send confirmation email to the user."""
-    try:
-        msg = MIMEMultipart()
-        msg["From"] = from_email
-        msg["To"] = contact.email
-        msg["Subject"] = f"[Ticket #{ticket_id}] We received your message"
-
-        body = f"""
-Hello {contact.name},
-
-Thank you for contacting SuoOps Support. We have received your message and will respond within 24 hours.
-
-Your Ticket ID: #{ticket_id}
-
-Request Summary:
-- Category: {contact.category}
-- Subject: {contact.subject}
-
-Your Message:
-{contact.message}
-
-In the meantime, you may find answers to common questions in our Help Center:
-https://support.suoops.com/faq
-
-Thank you for using SuoOps!
-
-Best regards,
-The SuoOps Support Team
-
----
-This is an automated confirmation. Please do not reply to this email.
-For additional help, visit: https://support.suoops.com
-"""
-        msg.attach(MIMEText(body, "plain"))
-
-        from app.utils.smtp import send_email_message
-
-        if not send_email_message(msg, smtp_config=smtp_config):
-            return
-
-        logger.info("Confirmation email sent to %s for ticket #%d", contact.email, ticket_id)
-    except Exception as e:
-        logger.warning("Failed to send confirmation email to %s: %s", contact.email, e)
-
-
 def _send_ticket_response_email(ticket: SupportTicket, response: str, responder_name: str) -> bool:
     """Send response email to the customer."""
     try:
@@ -334,24 +236,10 @@ def submit_contact_form(
         status=TicketStatus.OPEN,
         priority=TicketPriority.MEDIUM,
     )
-    db.add(ticket)
-    db.commit()
-    db.refresh(ticket)
-
-    # Send emails (don't fail if email fails)
-    try:
-        _send_contact_email(contact, ticket.id)
-
-        smtp_config = _get_smtp_config()
-        if smtp_config:
-            from_email = getattr(settings, "FROM_EMAIL", smtp_config["user"])
-            _send_confirmation_email(contact, ticket.id, smtp_config, from_email)
-    except Exception as e:
-        logger.error("Failed to send contact/confirmation emails: %s", e)
-        # Continue anyway - ticket is already created
+    ticket_id = persist_new_ticket(db, ticket, reference_prefix="#")
 
     return ContactResponse(
-        success=True, message="Your message has been sent. We'll respond within 24 hours.", ticket_id=ticket.id
+        success=True, message="Your message has been sent. We'll respond within 24 hours.", ticket_id=ticket_id
     )
 
 
@@ -655,11 +543,11 @@ def get_dashboard_stats(
         or 0
     )
 
-    # Commission = Suoops' actual earnings (manual invoices 1%, storefront 3%),
+    # Commission = SuoOps' actual earnings,
     # read from each invoice's stored fee ledger:
     #  - Wallet: charged at CREATION on every non-storefront revenue invoice.
     #  - Online: storefront orders charged by Paystack when PAID (count by paid_at).
-    from app.utils.feature_gate import platform_fee_kobo
+    from app.utils.feature_gate import legacy_manual_fee_kobo, platform_fee_kobo
 
     # Sum the per-invoice fee ledger; recompute only for legacy (NULL) rows.
     wallet_rows = _guard(
@@ -678,7 +566,7 @@ def get_dashboard_stats(
         )
     ).all()
     commission_kobo = sum(
-        f if f is not None else platform_fee_kobo(a, channel="manual") for (f, a) in wallet_rows
+        f if f is not None else legacy_manual_fee_kobo(a) for (f, a) in wallet_rows
     ) + sum(f if f is not None else platform_fee_kobo(a) for (f, a) in online_rows)
 
     return AdminDashboardStats(

@@ -47,5 +47,11 @@ verifies the operator checksum and official runner archive checksum, receives
 the short-lived registration token without terminal echo, and stores runner
 credentials outside application source directories. Do not commit or log
 registration tokens, production environment files or runner credentials.
+
+Before deploying the manual fee reduction, update the installed operator via
+the Recovery Console in coordination with the release. The old smoke check
+expects ₦500 on a ₦1.14m manual invoice and will roll back the new application;
+the updated check expects ₦200 and requires the new application build.
+
 The runner home is `/opt/suoops-runner` with mode 700, outside the restricted
 production source tree; installing it must not loosen application permissions.
