@@ -3,6 +3,9 @@ from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 
 from app.api.main import app
+from app.core.security import create_access_token
+from app.models.models import Invoice
+from app.services import invoice_pdf_share
 
 client = TestClient(app)
 
@@ -138,3 +141,58 @@ def test_invoice_quota_endpoint():
     assert "invoice_balance" in body
     assert isinstance(body["invoice_balance"], int)
     assert "can_create" in body
+
+
+def test_contactless_invoice_pdf_share(monkeypatch, db_session, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    tokens = {}
+    store = MagicMock()
+    store.set.side_effect = lambda key, value, **options: tokens.setdefault(key, value) == value
+    store.get.side_effect = tokens.get
+    monkeypatch.setattr(invoice_pdf_share, "get_redis_client", lambda: store)
+
+    headers = _auth_headers(_signup_and_get_token())
+    created = client.post(
+        "/invoices/?async_pdf=false",
+        json={"customer_name": "Walk-in customer", "amount": 15000},
+        headers=headers,
+    )
+    assert created.status_code == 200, created.text
+    invoice_id = created.json()["invoice_id"]
+    assert created.json()["pdf_url"]
+    assert created.json()["status"] == "awaiting_confirmation"
+    assert client.get(f"/invoices/{invoice_id}", headers=headers).json()["pdf_share_available"]
+    assert client.get(f"/public/invoices/{invoice_id}").json()["pdf_url"] is None
+
+    mint = f"/invoices/{invoice_id}/pdf-share"
+    assert client.post(mint).status_code == 401
+    assert client.post(mint, headers=_auth_headers(create_access_token("99999"))).status_code == 404
+    response = client.post(mint, headers=headers)
+    assert response.status_code == 201, response.text
+    token = response.json()["token"]
+    store.set.assert_called_once()
+    assert store.set.call_args.kwargs == {"ex": 604800, "nx": True}
+    assert token not in store.set.call_args.args[0]
+    path = f"/public/invoices/pdf-share/{token}"
+    pdf = client.get(path)
+    assert pdf.status_code == 200, pdf.text[:200]
+    assert pdf.headers["content-type"] == "application/pdf"
+    assert pdf.headers["cache-control"] == "private, no-store"
+    assert pdf.content.startswith(b"%PDF")
+    assert client.get(f"/public/invoices/pdf-share/{invoice_id}").status_code == 404
+
+    invoice = db_session.query(Invoice).filter_by(invoice_id=invoice_id).one()
+    invoice.customer.email = "present@example.com"
+    db_session.commit()
+    assert client.post(mint, headers=headers).status_code == 409
+    assert client.get(path).status_code == 404
+
+    invoice.customer.email = None
+    invoice.status = "cancelled"
+    db_session.commit()
+    assert client.get(path).status_code == 404
+
+    invoice.status = "awaiting_confirmation"
+    db_session.commit()
+    tokens.clear()
+    assert client.get(path).status_code == 404

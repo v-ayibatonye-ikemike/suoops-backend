@@ -13,6 +13,7 @@ from app.api.rate_limit import limiter
 from app.api.routes_auth import get_current_user_id
 from app.db.session import get_db
 from app.models import models, schemas
+from app.services import invoice_pdf_share
 from app.services.invoice_service import InvoiceService, build_invoice_service
 from app.services.invoice_whatsapp import DeliveryState, invoice_delivery_evidence
 from app.storage.s3_client import S3Client
@@ -537,6 +538,7 @@ def _invoice_detail(db, invoice):
     from app.services.usd_checkout import checkout_reserved
 
     detail = schemas.InvoiceOutDetailed.model_validate(invoice)
+    detail.pdf_share_available = invoice_pdf_share.can_share(invoice)
     if invoice.status == "cancelled":
         detail.checkout_closed = bool(
             invoice.online_fee_kobo is not None or invoice.bitnob_checkout_reference
@@ -586,6 +588,19 @@ def update_invoice_status(
         detail = str(exc)
         status_code = 404 if detail == "Invoice not found" else 400
         raise HTTPException(status_code=status_code, detail=detail) from exc
+
+
+@router.post("/{invoice_id}/pdf-share", status_code=201)
+@limiter.limit("10/minute")
+def create_invoice_pdf_share(
+    request: Request, invoice_id: str, data_owner_id: DataOwnerDep, db: DbDep
+) -> dict[str, str]:
+    invoice = db.query(models.Invoice).filter_by(invoice_id=invoice_id, issuer_id=data_owner_id).one_or_none()
+    if invoice is None:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if not invoice_pdf_share.can_share(invoice):
+        raise HTTPException(status_code=409, detail="This invoice is not eligible for PDF sharing.")
+    return {"token": invoice_pdf_share.create_token(invoice.invoice_id)}
 
 
 @router.get("/{invoice_id}/pdf")
