@@ -3,21 +3,23 @@ Public storefront: a shareable catalog of a business's inventory.
 
 A business opts in (``storefront_enabled``) and gets a vanity slug. Customers
 open ``suoops.com/store/<slug>`` to browse the business's active products.
-Read-only for now (browse + contact); online ordering reuses the invoice
-"Pay Now" + subaccount flow added elsewhere.
+Buyers request an invoice when online checkout is off.
 """
 
 from __future__ import annotations
 
+import base64
+import io
 import logging
 import re
 from collections import OrderedDict
+from datetime import timedelta
 from decimal import Decimal
 from typing import Annotated
 from urllib.parse import quote_plus
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 from sqlalchemy import func
 from sqlalchemy.orm import Session, selectinload
 
@@ -201,12 +203,22 @@ class StoreOrderItem(BaseModel):
     quantity: int = Field(ge=1, le=50)
 
 
-class StoreOrderIn(BaseModel):
+class StoreCart(BaseModel):
+    items: list[StoreOrderItem] = Field(min_length=1, max_length=20)
+
+    @field_validator("items")
+    @classmethod
+    def unique_products(cls, items: list[StoreOrderItem]) -> list[StoreOrderItem]:
+        if len({item.product_id for item in items}) != len(items):
+            raise ValueError("Each product must appear only once. Update its quantity instead.")
+        return items
+
+
+class StoreOrderIn(StoreCart):
     usdt_checkout: bool = False
     crypto_asset: str | None = None
     customer_name: str = Field(min_length=1, max_length=100)
     customer_phone: str = Field(min_length=6, max_length=20)
-    items: list[StoreOrderItem] = Field(min_length=1, max_length=20)
     # Customer's GPS location (drives the buyer-protection window). Optional at
     # the API layer for backward-compat; the storefront UI captures it via GPS.
     customer_lat: float | None = Field(default=None, ge=-90, le=90)
@@ -220,12 +232,28 @@ class StoreOrderIn(BaseModel):
     delivery_service_code: str | None = Field(default=None, max_length=60)
     expected_total_kobo: int | None = Field(default=None, gt=0)
 
-    @field_validator("items")
-    @classmethod
-    def unique_products(cls, items: list[StoreOrderItem]) -> list[StoreOrderItem]:
-        if len({item.product_id for item in items}) != len(items):
-            raise ValueError("Each product must appear only once. Update its quantity instead.")
-        return items
+
+class StoreRequestIn(StoreCart):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    customer_name: str = Field(min_length=1, max_length=100, pattern=r"^[^\r\n]+$")
+    customer_email: EmailStr | None = Field(default=None, max_length=255)
+    delivery_address: str | None = Field(default=None, min_length=4, max_length=200)
+    reference_photo: str | None = Field(default=None, max_length=600_000)
+    customer_phone: str | None = Field(default=None, max_length=24)
+    expected_total_kobo: int = Field(gt=0)
+
+    @model_validator(mode="after")
+    def validate_contact(self) -> StoreRequestIn:
+        from app.bot.whatsapp_client import WhatsAppClient
+
+        if self.customer_phone:
+            digits = WhatsAppClient._clean_recipient(self.customer_phone)
+            if not digits or not re.fullmatch(r"\+?[\d ()-]+", self.customer_phone):
+                raise ValueError("Enter a valid WhatsApp number.")
+            self.customer_phone = f"+{digits}"
+        elif not self.customer_email:
+            raise ValueError("Enter your phone number or email for the invoice.")
+        return self
 
 
 def _link_for(slug: str | None) -> str | None:
@@ -258,7 +286,7 @@ def _storefront_suggestions(db: Session, user) -> list[str]:
     if not user.logo_url:
         tips.append("Add a shop logo — it's needed to show up in marketplace search.")
     if not user.online_payments_active:
-        tips.append("Turn on online payments so customers can pay on your store.")
+        tips.append("Buyers can request invoices now. Enable online payments for instant checkout and search.")
     if listable == 0:
         tips.append("Add at least one product with a photo and a description.")
     elif listable < active:
@@ -1423,40 +1451,9 @@ def _quote_is_same_state(owner: models.User, payload: StoreOrderIn) -> bool:
     return same_state(seller_state, buyer_state)
 
 
-@public_router.post("/store/{slug}/order")
-@limiter.limit("20/hour")
-async def create_store_order(
-    request: Request,
-    slug: str,
-    payload: StoreOrderIn,
-    db: Annotated[Session, Depends(get_db)],
-) -> dict:
-    """Public: place an online order from a storefront.
-
-    Creates a pending, online-only invoice for the business (no invoice balance
-    consumed) and returns a Paystack pay link. Storefront orders can only be
-    paid online — that is how the platform earns its commission.
-    """
-    owner = (
-        db.query(models.User)
-        .filter(
-            models.User.storefront_slug == slug.lower(),
-            models.User.storefront_enabled.is_(True),
-            models.User.store_status == "active",
-        )
-        .first()
-    )
-    if not owner:
-        raise HTTPException(status_code=404, detail="Storefront not found")
-
-    if not owner.online_payments_active:
-        raise HTTPException(status_code=409, detail="This store isn't accepting online orders yet.")
-    if payload.usdt_checkout and payload.crypto_asset is not None:
-        raise HTTPException(409, "Choose only one coin.")
-    coin = "USDT" if payload.usdt_checkout else payload.crypto_asset
-    if coin is not None and (not bitnob_available(owner) or coin not in checkout_assets()):
-        raise HTTPException(409, "This coin is unavailable for this store.")
-
+def _price_cart(
+    db: Session, owner: models.User, payload: StoreCart,
+) -> tuple[list[dict], Decimal, dict[int, Product]]:
     ids = [i.product_id for i in payload.items]
     from sqlalchemy.orm import joinedload as _joinedload
 
@@ -1468,12 +1465,7 @@ async def create_store_order(
         .filter(
             Product.user_id == owner.id,
             Product.id.in_(ids),
-            Product.is_active.is_(True),
-            # Only complete (described + photographed) items are orderable.
-            Product.description.isnot(None),
-            Product.description != "",
-            Product.image_url.isnot(None),
-            Product.image_url != "",
+            *_listable_product_conditions(),
         )
         .all()
     )
@@ -1526,6 +1518,160 @@ async def create_store_order(
             }
         )
         total += pack_price
+    return lines, total, pmap
+
+
+def _notify_order_request(email: str | None, phone: str | None, request_id: int, amount: Decimal) -> None:
+    from app.bot.whatsapp_client import WhatsAppClient
+    from app.utils.smtp import EmailOutcomeUnknown, send_smtp_email
+
+    message = (
+        f"New storefront request #{request_id} for ₦{amount:,.2f}. No payment has been made.\n"
+        "Review the items and buyer details, then create and send a manual invoice:\n"
+        f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/storefront/orders"
+    )
+    if email:
+        try:
+            if send_smtp_email(email, "New storefront invoice request", None, message):
+                return
+        except EmailOutcomeUnknown:
+            logger.warning("Email delivery uncertain for storefront request %s", request_id)
+    if phone and settings.WHATSAPP_API_KEY and WhatsAppClient(settings.WHATSAPP_API_KEY).send_text(phone, message):
+        return
+    logger.warning("Storefront request %s available in dashboard only", request_id)
+
+
+def _reference_photo(encoded: str) -> str:
+    from PIL import Image, ImageOps
+
+    try:
+        content = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(content), formats=["JPEG", "PNG", "WEBP"]) as image:
+            if image.width * image.height > 2_000_000 or getattr(image, "is_animated", False):
+                raise ValueError("Unsupported image dimensions or animation")
+            photo = ImageOps.exif_transpose(image).convert("RGB")
+            photo.thumbnail((800, 800))
+            photo.info.clear()
+            output = io.BytesIO()
+            photo.save(output, format="WEBP", quality=75)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, "Choose a valid, smaller JPEG, PNG or WebP photo.") from exc
+    if output.tell() > 200_000:
+        raise HTTPException(422, "Choose a smaller reference photo.")
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+@public_router.post("/store/{slug}/requests", status_code=201)
+@limiter.limit("10/hour")
+def request_store_invoice(
+    request: Request, slug: str, payload: StoreRequestIn, background_tasks: BackgroundTasks,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    from app.utils.feature_gate import MIN_SALE_NAIRA
+
+    owner = _lookup_store(db, slug, lock=True)
+    if owner.online_payments_active:
+        raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
+    lines, total, products = _price_cart(db, owner, payload)
+    if payload.delivery_address and all(p.fulfilment_type in ("service", "digital") for p in products.values()):
+        raise HTTPException(422, "A delivery address is not needed for this order.")
+    if total < MIN_SALE_NAIRA:
+        raise HTTPException(422, f"Minimum order is ₦{MIN_SALE_NAIRA}.")
+    if total * 100 != payload.expected_total_kobo:
+        raise HTTPException(409, "Prices changed. Refresh the store and review your items.")
+
+    photo = _reference_photo(payload.reference_photo) if payload.reference_photo is not None else None
+    snapshot = [{**line, "unit_price": str(line["unit_price"])} for line in lines]
+    pending = models.StorefrontRequest
+    contact = dict(
+        user_id=owner.id, customer_phone=payload.customer_phone or None, customer_email=payload.customer_email,
+        delivery_address=payload.delivery_address,
+    )
+    recent = db.query(pending).filter_by(**contact).filter(
+        pending.created_at >= models.utcnow() - timedelta(minutes=5),
+    )
+    if any(row.lines == snapshot and row.reference_photo == photo for row in recent):
+        return {"received": True}
+    entry = pending(**contact, customer_name=payload.customer_name, amount=total, lines=snapshot, reference_photo=photo)
+    db.add(entry)
+    db.flush()
+    background_tasks.add_task(
+        _notify_order_request, owner.email, owner.phone if owner.phone_verified else None, entry.id, total,
+    )
+    db.commit()
+    return {"received": True}
+
+
+@router.get("/storefront/requests")
+def list_store_requests(
+    response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)], offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50),
+) -> dict:
+    response.headers["Cache-Control"] = "private, no-store"
+    pending = models.StorefrontRequest
+    query = db.query(pending).filter_by(user_id=data_owner_id)
+    rows = (
+        query.add_columns(pending.reference_photo.is_not(None))
+        .order_by(pending.id.desc()).offset(offset).limit(limit).all()
+    )
+    return {
+        "total": query.count(),
+        "items": [
+            {
+                "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
+                "customer_name": row.customer_name, "customer_phone": row.customer_phone,
+                "customer_email": row.customer_email,
+                "delivery_address": row.delivery_address,
+                "has_photo": has_photo,
+                "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
+            }
+            for row, has_photo in rows
+        ],
+    }
+
+
+@router.get("/storefront/requests/{request_id}/photo")
+def request_photo(
+    request_id: int, response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    pending = models.StorefrontRequest
+    photo = db.query(pending.reference_photo).filter_by(id=request_id, user_id=data_owner_id).scalar()
+    if not photo:
+        raise HTTPException(404, "Reference photo not found.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"reference_photo": photo}
+
+
+@router.delete("/storefront/requests/{request_id}", status_code=204)
+def dismiss_store_request(
+    request_id: int, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    removed = db.query(models.StorefrontRequest).filter_by(id=request_id, user_id=data_owner_id).delete()
+    if not removed:
+        raise HTTPException(404, "Order request not found.")
+    db.commit()
+
+
+@public_router.post("/store/{slug}/order")
+@limiter.limit("20/hour")
+async def create_store_order(
+    request: Request,
+    slug: str,
+    payload: StoreOrderIn,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Public: place an online order from a storefront."""
+    owner = _lookup_store(db, slug)
+    if not owner.online_payments_active:
+        raise HTTPException(status_code=409, detail="This store isn't accepting online orders yet.")
+    if payload.usdt_checkout and payload.crypto_asset is not None:
+        raise HTTPException(409, "Choose only one coin.")
+    coin = "USDT" if payload.usdt_checkout else payload.crypto_asset
+    if coin is not None and (not bitnob_available(owner) or coin not in checkout_assets()):
+        raise HTTPException(409, "This coin is unavailable for this store.")
+    lines, total, pmap = _price_cart(db, owner, payload)
 
     # Service/digital products aren't shipped. An order made up ENTIRELY of them
     # is a "no-delivery" order: no delivery address, no courier, and a faster
@@ -1774,14 +1920,14 @@ async def create_store_order(
     return resp
 
 
-def _lookup_store(db: Session, slug: str, *, require_live: bool = True):
+def _lookup_store(db: Session, slug: str, *, require_live: bool = True, lock: bool = False) -> models.User:
     query = db.query(models.User).filter(models.User.storefront_slug == slug.lower())
     if require_live:
         query = query.filter(
             models.User.storefront_enabled.is_(True),
             models.User.store_status == "active",
         )
-    owner = query.first()
+    owner = (query.with_for_update() if lock else query).first()
     if not owner:
         raise HTTPException(status_code=404, detail="Storefront not found")
     return owner

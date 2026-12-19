@@ -256,6 +256,8 @@ class Invoice(Base):
     # NULL preserves legacy billing. Even a rounded zero locks an invoice to online checkout.
     online_fee_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     pricing_paid_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    storefront_delivery_address: Mapped[str | None] = mapped_column(String(200))
+    storefront_photo: Mapped[str | None] = mapped_column(Text, deferred=True)
     legacy_bank_hidden: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
     verified: Mapped[bool | None] = mapped_column(default=False, nullable=True)  # For expense verification
     expense_flag_reason: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
@@ -749,6 +751,24 @@ class Testimonial(Base):
     )
 
     user: Mapped[User] = relationship("User")
+
+
+class StorefrontRequest(Base):
+    """An unpaid cart, removed when dismissed or converted to a manual invoice."""
+
+    __tablename__ = "storefront_request"
+    __table_args__ = (Index("ix_storefront_request_owner_id", "user_id", "id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
+    customer_name: Mapped[str] = mapped_column(String(100))
+    customer_phone: Mapped[str | None] = mapped_column(String(20))
+    customer_email: Mapped[str | None] = mapped_column(String(255))
+    delivery_address: Mapped[str | None] = mapped_column(String(200))
+    reference_photo: Mapped[str | None] = mapped_column(Text, deferred=True)
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    lines: Mapped[list[dict]] = mapped_column(JSON)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class StorefrontStockNotification(Base):

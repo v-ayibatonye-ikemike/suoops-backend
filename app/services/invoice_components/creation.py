@@ -146,7 +146,10 @@ class InvoiceCreationMixin:
         # twice and create duplicate invoices that BOTH go out to the customer. If
         # an identical revenue invoice for this issuer was created seconds ago,
         # return it instead of creating a second one.
-        if invoice_type == "revenue" and not source_message_key:
+        request_id = data.get("storefront_request_id")
+        delivery_address = None
+        reference_photo = None
+        if invoice_type == "revenue" and not source_message_key and request_id is None:
             existing = self._find_recent_duplicate(issuer_id, data)
             if existing is not None:
                 logger.info(
@@ -165,6 +168,18 @@ class InvoiceCreationMixin:
         if invoice_type == "revenue" and not settle_paid and data.get("channel") != "storefront":
             owner = self.db.query(models.User).filter_by(id=issuer_id).populate_existing().with_for_update().one()
             online = owner.online_payments_active
+            if request_id is not None:
+                if online:
+                    raise ValueError("Online payments are enabled. Ask the buyer to check out online.")
+                pending = self.db.query(models.StorefrontRequest).filter_by(
+                    id=request_id, user_id=issuer_id,
+                ).with_for_update().one_or_none()
+                if not pending:
+                    raise ValueError("This order request is no longer available. Refresh your orders.")
+                # Consume the request in the same transaction as the wallet debit.
+                delivery_address = pending.delivery_address
+                reference_photo = pending.reference_photo
+                self.db.delete(pending)
             if online:
                 consume_balance = False
         paid_count = None
@@ -261,6 +276,8 @@ class InvoiceCreationMixin:
             paid_at=paid_at,
             invoice_type=invoice_type,
             pricing_paid_count=paid_count,
+            storefront_delivery_address=delivery_address,
+            storefront_photo=reference_photo,
             category=data.get("category"),
             vendor_name=data.get("vendor_name"),
             merchant=data.get("merchant"),
