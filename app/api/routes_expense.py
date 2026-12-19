@@ -27,6 +27,7 @@ from app.models.expense_schemas import (
 from app.models.inventory_models import PurchaseOrder
 from app.models.models import Invoice, User
 from app.services.expense_service import expense_invoice_to_out, record_expense_invoice
+from app.services.expense_verification import CONFIRMED, apply_review_policy
 from app.services.tax_reporting.period_utils import calculate_period_range
 
 router = APIRouter(prefix="/expenses", tags=["expenses"])
@@ -103,6 +104,7 @@ def list_expenses(
     category: str | None = Query(None, description="Filter by category"),
     limit: int = Query(100, ge=1, le=500, description="Max results to return"),
     offset: int = Query(0, ge=0, description="Number of results to skip"),
+    paid_only: bool = False,
 ):
     """
     List expenses with optional filters.
@@ -120,6 +122,8 @@ def list_expenses(
         )
     )
 
+    if paid_only:
+        q = q.filter(Invoice.status == "paid")
     if start_date:
         q = q.filter(func.date(date_col) >= start_date)
     if end_date:
@@ -167,9 +171,11 @@ def update_expense(
     db: DbDep,
 ):
     """Update an existing expense"""
+    db.query(User.id).filter(User.id == data_owner_id).with_for_update().one()
     invoice = (
         db.query(Invoice)
         .options(joinedload(Invoice.lines))
+        .with_for_update(of=Invoice)
         .filter(
             Invoice.id == expense_id,
             Invoice.issuer_id == data_owner_id,
@@ -182,6 +188,10 @@ def update_expense(
         raise HTTPException(status_code=404, detail="Expense not found")
 
     update_data = data.model_dump(exclude_unset=True)
+    if invoice.expense_verification_status in CONFIRMED:
+        raise HTTPException(status_code=409, detail="Confirmed expenses cannot be edited. Record a correction instead.")
+    if any(key in update_data and update_data[key] is None for key in ("amount", "category", "expense_date")):
+        raise HTTPException(status_code=422, detail="Amount, category and expense date cannot be empty.")
     old_values = {
         "amount": str(invoice.amount),
         "expense_date": (invoice.due_date or invoice.created_at).date().isoformat(),
@@ -208,13 +218,15 @@ def update_expense(
     if "category" in update_data:
         invoice.category = update_data["category"]
     if "description" in update_data and first_line is not None:
-        first_line.description = update_data["description"]
+        first_line.description = update_data["description"] or invoice.category or "other"
     if "merchant" in update_data:
         invoice.merchant = update_data["merchant"]
         invoice.vendor_name = update_data["merchant"]
     if "notes" in update_data:
         invoice.notes = update_data["notes"]
 
+    if update_data.keys() - {"notes"}:
+        apply_review_policy(db, invoice)
     invoice.status_updated_at = datetime.now(timezone.utc)
 
     db.commit()

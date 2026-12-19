@@ -18,6 +18,7 @@ from app.api.routes_ai import router as ai_router
 from app.api.routes_analytics import router as analytics_router
 from app.api.routes_auth import router as auth_router
 from app.api.routes_expense import router as expense_router
+from app.api.routes_expense_verification import router as expense_verification_router
 from app.api.routes_health import router as health_router
 from app.api.routes_inventory import router as inventory_router
 from app.api.routes_invoice import router as invoice_router
@@ -240,6 +241,7 @@ def create_app() -> FastAPI:
     app.include_router(invoice_interpretation_router, prefix="/invoices", tags=["invoices"])
     app.include_router(invoice_router, prefix="/invoices", tags=["invoices"])
     app.include_router(expense_router, tags=["expenses"])
+    app.include_router(expense_verification_router)
     app.include_router(ocr_router, tags=["ocr"])
     app.include_router(referral_router, tags=["referrals"])
     app.include_router(subscription_router, prefix="/subscriptions", tags=["subscriptions"])

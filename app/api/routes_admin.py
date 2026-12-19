@@ -2934,7 +2934,7 @@ def get_business_intelligence(
         pattern="^(health_score|total_revenue|invoices_total|created_at|last_login|name|collection_rate)$",
     ),
     sort_order: str = Query("asc", pattern="^(asc|desc)$"),
-    risk_filter: str | None = Query(None, pattern="^(at_risk|healthy|inactive|churned)$"),
+    risk_filter: str | None = Query(None, pattern="^(at_risk|healthy|inactive|churned|expense_review)$"),
     search: str | None = Query(None, max_length=100),
     _admin: Any = Depends(get_current_admin),
     db: Session = Depends(get_db),
@@ -2942,6 +2942,7 @@ def get_business_intelligence(
     """Business-level intelligence — per-business health metrics."""
     from app.core.config import settings as _settings
     from app.models.models import Invoice
+    from app.services.expense_verification import needs_expense_review
 
     now = dt.datetime.now(dt.timezone.utc)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -2986,15 +2987,17 @@ def get_business_intelligence(
     inv_stats = (
         db.query(
             Invoice.issuer_id,
-            func.count(Invoice.id).label("total"),
+            func.count(case((Invoice.status != "expense_draft", 1))).label("total"),
             func.count(case((Invoice.status == "paid", 1))).label("paid"),
             func.count(case((Invoice.status == "pending", 1))).label("pending"),
             # Invoiced revenue volume — exclude abandoned/unpaid storefront carts
             # (channel=storefront + status=pending), which are not real sales.
             # Capped per-invoice (ceiling) so a junk mega-invoice can't inflate it.
             func.sum(case((_rev_billed_capped, Invoice.amount), else_=0)).label("revenue"),
-            func.sum(case((Invoice.invoice_type == "expense", Invoice.amount), else_=0)).label("expenses"),
-            func.max(Invoice.created_at).label("last_invoice"),
+            func.sum(case((and_(Invoice.invoice_type == "expense", Invoice.status == "paid"),
+                           Invoice.amount), else_=0)).label("expenses"),
+            func.count(case((needs_expense_review(), 1))).label("expense_review"),
+            func.max(case((Invoice.status != "expense_draft", Invoice.created_at))).label("last_invoice"),
             # "This month" activity = REVENUE invoices only (expenses shouldn't
             # count toward selling activity or the power-user threshold).
             func.count(
@@ -3050,7 +3053,7 @@ def get_business_intelligence(
             Invoice.issuer_id,
             func.count(func.distinct(Invoice.customer_id)).label("cust_count"),
         )
-        .filter(Invoice.customer_id.isnot(None))
+        .filter(Invoice.customer_id.isnot(None), Invoice.status != "expense_draft")
         .group_by(Invoice.issuer_id)
         .all()
     )
@@ -3115,6 +3118,8 @@ def get_business_intelligence(
 
         # Risk flags
         flags: list[str] = []
+        if inv and inv.expense_review:
+            flags.append("expense_review")
         if inv_total == 0:
             flags.append("never_invoiced")
         if days_since is not None and days_since > 30:
@@ -3175,7 +3180,9 @@ def get_business_intelligence(
     )
 
     # ── Risk filter ──
-    if risk_filter == "at_risk":
+    if risk_filter == "expense_review":
+        items = [i for i in items if "expense_review" in i.risk_flags]
+    elif risk_filter == "at_risk":
         items = [i for i in items if i.health_score < 40]
     elif risk_filter == "healthy":
         items = [i for i in items if i.health_score >= 60]
@@ -3211,6 +3218,7 @@ def get_business_intelligence(
 
 
 class AdminInvoiceItem(BaseModel):
+    verification_reason: str | None = None
     id: int
     invoice_id: str
     amount: float
@@ -3238,7 +3246,8 @@ class AdminInvoiceListResponse(BaseModel):
 @router.get("/businesses/{user_id}/invoices", response_model=AdminInvoiceListResponse)
 def get_business_invoices(
     user_id: int,
-    invoice_type: str = Query("revenue", pattern="^(revenue|expense|all)$"),
+    invoice_type: str = Query("revenue", pattern="^(revenue|expense|all|expense_review)$"),
+    offset: int = Query(0, ge=0),
     limit: int = Query(50, ge=1, le=200),
     _admin: Any = Depends(get_current_admin),
     db: Session = Depends(get_db),
@@ -3246,6 +3255,7 @@ def get_business_invoices(
     """Recent invoices (with amounts) for one business — admin drill-down so an
     admin can see exactly what a user has billed and how much is outstanding."""
     from app.models.models import Customer, Invoice
+    from app.services.expense_verification import needs_expense_review, review_details
 
     user = db.query(models.User).filter(models.User.id == user_id).first()
     if not user:
@@ -3253,10 +3263,11 @@ def get_business_invoices(
 
     q = db.query(Invoice).filter(Invoice.issuer_id == user_id)
     if invoice_type != "all":
-        q = q.filter(Invoice.invoice_type == invoice_type)
+        selected = needs_expense_review() if invoice_type == "expense_review" else Invoice.invoice_type == invoice_type
+        q = q.filter(selected)
 
     total = q.count()
-    rows = q.order_by(Invoice.created_at.desc()).limit(limit).all()
+    rows = q.order_by(Invoice.created_at.desc(), Invoice.id.desc()).offset(offset).limit(limit).all()
 
     cust_ids = [r.customer_id for r in rows if r.customer_id]
     cust_names: dict[int, str] = {}
@@ -3265,13 +3276,11 @@ def get_business_invoices(
             cust_names[c.id] = c.name
 
     # Amount rollups across the whole (type-filtered) set, not just this page.
-    agg = db.query(
+    agg = q.with_entities(
         func.coalesce(func.sum(Invoice.reporting_amount()), 0),
         func.coalesce(func.sum(case((Invoice.status == "paid", Invoice.amount), else_=0)), 0),
         func.coalesce(func.sum(case((Invoice.status == "pending", Invoice.amount), else_=0)), 0),
-    ).filter(Invoice.issuer_id == user_id)
-    if invoice_type != "all":
-        agg = agg.filter(Invoice.invoice_type == invoice_type)
+    )
     total_amount, paid_amount, pending_amount = agg.one()
 
     def _pay_method(r) -> str:
@@ -3292,7 +3301,10 @@ def get_business_invoices(
             status=r.status,
             invoice_type=r.invoice_type,
             channel=r.channel,
-            customer_name=cust_names.get(r.customer_id),
+            customer_name=(
+                (r.merchant or r.vendor_name) if r.invoice_type == "expense" else cust_names.get(r.customer_id)
+            ),
+            verification_reason=review_details(r)[1] if r.invoice_type == "expense" else None,
             created_at=r.created_at.isoformat() if r.created_at else "",
             due_date=r.due_date.isoformat() if r.due_date else None,
             paid_at=r.paid_at.isoformat() if r.paid_at else None,

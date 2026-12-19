@@ -169,6 +169,7 @@ class Invoice(Base):
             .scalar_subquery()
         )
         return case(
+            (cls.status == "expense_draft", 0),
             ((cls.currency == "USDT") & (cls.status == "paid"), proceeds / 100),
             (cls.currency == "USDT", 0),
             else_=cls.amount,
@@ -257,6 +258,12 @@ class Invoice(Base):
     legacy_bank_hidden: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
     verified: Mapped[bool | None] = mapped_column(default=False, nullable=True)  # For expense verification
     expense_flag_reason: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
+    expense_verification_status: Mapped[str | None] = mapped_column(String(24))
+    expense_evidence_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
+    expense_reference_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
+    expense_supplier_email: Mapped[str | None] = mapped_column(String(255))
+    expense_confirmation_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
+    expense_confirmation_expires: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)  # Additional notes
 
     # Track which user actually created the invoice (for team scenarios - allows confirmation only by creator)

@@ -152,6 +152,8 @@ class InvoiceStatusMixin:
             raise InvoiceNotFoundError(invoice_id)
 
         previous_status = invoice.status
+        if invoice.invoice_type == "expense" and previous_status != status:
+            raise ValueError("Manage expenses from Expenses. Invoice status cannot verify an expense.")
         if previous_status == status:
             return invoice
 
@@ -463,7 +465,7 @@ class InvoiceStatusMixin:
             .filter(models.Invoice.invoice_id == normalized_id)
             .one_or_none()
         )
-        if not invoice:
+        if not invoice or invoice.invoice_type == "expense":
             raise ValueError("Invoice not found")
 
         issuer = self.db.query(models.User).filter(models.User.id == invoice.issuer_id).one_or_none()
