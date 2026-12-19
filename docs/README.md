@@ -412,6 +412,11 @@ With online payments off, a live direct link or QR accepts unpaid carts via
 `POST /public/store/{slug}/requests`. The buyer provides a name and phone or email.
 Physical orders can include `delivery_address` (4–200 characters). This carries
 over to the authenticated invoice detail, not the public payment page or alert.
+One optional `reference_photo` (base64 JPEG, PNG or WebP, up to 600,000 encoded
+characters and 2 MP) illustrates the selected listings without changing prices.
+The inbox returns `has_photo`; fetch the sanitized WebP from
+`GET /inventory/storefront/requests/{id}/photo` or `storefront_photo` on the
+authenticated invoice after conversion.
 The seller receives an email (verified WhatsApp fallback) and can review requests
 in Customer orders. `GET /inventory/storefront/requests` lists pending requests;
 `DELETE /inventory/storefront/requests/{id}` dismisses one. No payment, inventory

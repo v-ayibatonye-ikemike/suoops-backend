@@ -8,6 +8,8 @@ Buyers request an invoice when online checkout is off.
 
 from __future__ import annotations
 
+import base64
+import io
 import logging
 import re
 from collections import OrderedDict
@@ -236,6 +238,7 @@ class StoreRequestIn(StoreCart):
     customer_name: str = Field(min_length=1, max_length=100, pattern=r"^[^\r\n]+$")
     customer_email: EmailStr | None = Field(default=None, max_length=255)
     delivery_address: str | None = Field(default=None, min_length=4, max_length=200)
+    reference_photo: str | None = Field(default=None, max_length=600_000)
     customer_phone: str | None = Field(default=None, max_length=24)
     expected_total_kobo: int = Field(gt=0)
 
@@ -1538,6 +1541,26 @@ def _notify_order_request(email: str | None, phone: str | None, request_id: int,
     logger.warning("Storefront request %s available in dashboard only", request_id)
 
 
+def _reference_photo(encoded: str) -> str:
+    from PIL import Image, ImageOps
+
+    try:
+        content = base64.b64decode(encoded, validate=True)
+        with Image.open(io.BytesIO(content), formats=["JPEG", "PNG", "WEBP"]) as image:
+            if image.width * image.height > 2_000_000 or getattr(image, "is_animated", False):
+                raise ValueError("Unsupported image dimensions or animation")
+            photo = ImageOps.exif_transpose(image).convert("RGB")
+            photo.thumbnail((800, 800))
+            photo.info.clear()
+            output = io.BytesIO()
+            photo.save(output, format="WEBP", quality=75)
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise HTTPException(422, "Choose a valid, smaller JPEG, PNG or WebP photo.") from exc
+    if output.tell() > 200_000:
+        raise HTTPException(422, "Choose a smaller reference photo.")
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
 @public_router.post("/store/{slug}/requests", status_code=201)
 @limiter.limit("10/hour")
 def request_store_invoice(
@@ -1557,6 +1580,7 @@ def request_store_invoice(
     if total * 100 != payload.expected_total_kobo:
         raise HTTPException(409, "Prices changed. Refresh the store and review your items.")
 
+    photo = _reference_photo(payload.reference_photo) if payload.reference_photo is not None else None
     snapshot = [{**line, "unit_price": str(line["unit_price"])} for line in lines]
     pending = models.StorefrontRequest
     contact = dict(
@@ -1566,9 +1590,9 @@ def request_store_invoice(
     recent = db.query(pending).filter_by(**contact).filter(
         pending.created_at >= models.utcnow() - timedelta(minutes=5),
     )
-    if any(row.lines == snapshot for row in recent):
+    if any(row.lines == snapshot and row.reference_photo == photo for row in recent):
         return {"received": True}
-    entry = pending(**contact, customer_name=payload.customer_name, amount=total, lines=snapshot)
+    entry = pending(**contact, customer_name=payload.customer_name, amount=total, lines=snapshot, reference_photo=photo)
     db.add(entry)
     db.flush()
     background_tasks.add_task(
@@ -1586,7 +1610,10 @@ def list_store_requests(
     response.headers["Cache-Control"] = "private, no-store"
     pending = models.StorefrontRequest
     query = db.query(pending).filter_by(user_id=data_owner_id)
-    rows = query.order_by(pending.id.desc()).offset(offset).limit(limit).all()
+    rows = (
+        query.add_columns(pending.reference_photo.is_not(None))
+        .order_by(pending.id.desc()).offset(offset).limit(limit).all()
+    )
     return {
         "total": query.count(),
         "items": [
@@ -1595,11 +1622,25 @@ def list_store_requests(
                 "customer_name": row.customer_name, "customer_phone": row.customer_phone,
                 "customer_email": row.customer_email,
                 "delivery_address": row.delivery_address,
+                "has_photo": has_photo,
                 "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
             }
-            for row in rows
+            for row, has_photo in rows
         ],
     }
+
+
+@router.get("/storefront/requests/{request_id}/photo")
+def request_photo(
+    request_id: int, response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    pending = models.StorefrontRequest
+    photo = db.query(pending.reference_photo).filter_by(id=request_id, user_id=data_owner_id).scalar()
+    if not photo:
+        raise HTTPException(404, "Reference photo not found.")
+    response.headers["Cache-Control"] = "private, no-store"
+    return {"reference_photo": photo}
 
 
 @router.delete("/storefront/requests/{request_id}", status_code=204)

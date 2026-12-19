@@ -1,7 +1,10 @@
+import base64
+import io
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
+from PIL import Image
 from pydantic import ValidationError
 
 from app.api import routes_storefront as storefront
@@ -42,9 +45,28 @@ def manual_store(db_session, monkeypatch):
     return owner, product, payload, notify
 
 
+def _photo(color):
+    buffer = io.BytesIO()
+    Image.new("RGB", (32, 32), color).save(buffer, "PNG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def test_reference_photos_are_private_and_distinct(client, manual_store, monkeypatch):
+    owner, _, payload, _ = manual_store
+    for invalid in ("bad", "YWJj", "x" * 600001):
+        assert client.post(REQUESTS, json={**payload, "reference_photo": invalid}).status_code == 422
+    for color in ("red", "blue"):
+        assert client.post(REQUESTS, json={**payload, "reference_photo": _photo(color)}).status_code == 201
+    inbox = client.get(INBOX).json()
+    assert inbox["total"] == 2
+    monkeypatch.setitem(app.dependency_overrides, get_data_owner_id, lambda: owner.id + 1)
+    assert client.get(f"{INBOX}/{inbox['items'][0]['id']}/photo").status_code == 404
+
+
 def test_request_to_manual_invoice_once(client, db_session, manual_store, monkeypatch):
     owner, product, payload, notify = manual_store
     payload["delivery_address"] = "12 Test Street, Ikeja"
+    payload["reference_photo"] = _photo("red")
     for _ in range(2):
         response = client.post(REQUESTS, json=payload)
         assert response.status_code == 201, response.text
@@ -63,6 +85,10 @@ def test_request_to_manual_invoice_once(client, db_session, manual_store, monkey
     row = inbox["items"][0]
     assert row["customer_email"] == payload["customer_email"]
     assert row["delivery_address"] == payload["delivery_address"]
+    assert row["has_photo"] and "reference_photo" not in row
+    photo_url = f"{INBOX}/{row['id']}/photo"
+    photo = client.get(photo_url).json()["reference_photo"]
+    assert Image.open(io.BytesIO(base64.b64decode(photo))).format == "WEBP"
     assert row["lines"] == [{"product_id": product.id, "description": "Cake", "quantity": 2, "unit_price": 9000}]
     send = AsyncMock(return_value={"email": True, "whatsapp": False})
     monkeypatch.setattr("app.services.notification_service.NotificationService.send_invoice_notification", send)
@@ -81,8 +107,11 @@ def test_request_to_manual_invoice_once(client, db_session, manual_store, monkey
     assert saved.status == "pending" and saved.online_fee_kobo is None
     detail = client.get(f"/invoices/{saved.invoice_id}").json()
     assert detail["storefront_delivery_address"] == payload["delivery_address"]
+    assert detail["storefront_photo"] == photo
+    assert client.get(photo_url).status_code == 404
     public = client.get(f"/public/invoices/{saved.invoice_id}")
     assert public.status_code == 200 and payload["delivery_address"] not in public.text
+    assert photo not in public.text
     db_session.refresh(owner)
     db_session.refresh(product)
     assert owner.wallet_balance_kobo == 15000
