@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from app.api.routes_storefront import count_live_storefronts
+from app.api.routes_storefront import _storefront_out, count_live_storefronts
 from app.core.config import settings
 from app.models import models
 from app.models.admin_models import AdminUser
@@ -209,6 +209,7 @@ def test_admin_search_visibility_matches_directory(client, db_session, buyer_sto
         return response.json()
 
     assert listing("live")["storefronts"][0]["not_live_reasons"] == []
+    assert _storefront_out(db_session, owner).live_in_search
     assert listing("hidden")["total"] == 0
     owner.tax_profile.cac_verified = False
     approved_store.business_rc = ""
@@ -231,6 +232,8 @@ def test_admin_search_visibility_matches_directory(client, db_session, buyer_sto
     owner.flagged_for_review = True
     db_session.commit()
     assert count_live_storefronts(db_session) == 0
+    status = _storefront_out(db_session, owner)
+    assert status.link_active and not status.live_in_search
     assert listing("hidden")["storefronts"][0]["not_live_reasons"] == ["Owner flagged for review"]
     owner.flagged_for_review = False
     owner.logo_url = None
