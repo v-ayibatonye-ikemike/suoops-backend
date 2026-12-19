@@ -255,6 +255,7 @@ class Invoice(Base):
     platform_fee_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     # NULL preserves legacy billing. Even a rounded zero locks an invoice to online checkout.
     online_fee_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    pricing_paid_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     legacy_bank_hidden: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
     verified: Mapped[bool | None] = mapped_column(default=False, nullable=True)  # For expense verification
     expense_flag_reason: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)

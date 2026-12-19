@@ -17,7 +17,7 @@ from app.services import invoice_pdf_share
 from app.services.invoice_service import InvoiceService, build_invoice_service
 from app.services.invoice_whatsapp import DeliveryState, invoice_delivery_evidence
 from app.storage.s3_client import S3Client
-from app.utils.feature_gate import FeatureGate, check_invoice_limit
+from app.utils.feature_gate import FeatureGate, check_invoice_limit, paid_this_month
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -47,12 +47,14 @@ class InvoiceWhatsAppDeliveryOut(BaseModel):
 @router.get("/international-quote")
 def international_quote(
     current_user_id: CurrentUserDep,
+    data_owner_id: DataOwnerDep,
+    db: DbDep,
     target_kobo: Annotated[int, Query(gt=0, le=100_000_000_000)],
     amex: bool = False,
 ) -> dict[str, int]:
     from app.services.international_pricing import quote
 
-    return quote(target_kobo, amex)
+    return quote(target_kobo, amex, paid_count=paid_this_month(db, data_owner_id))
 
 
 @router.get("/online-payments-status", response_model=OnlinePaymentsStatusOut)
@@ -447,6 +449,7 @@ def get_invoice_quota(current_user_id: CurrentUserDep, data_owner_id: DataOwnerD
     purchase_url = "/invoices/purchase-pack" if not can_create else None
 
     return schemas.InvoiceQuotaOut(
+        paid_this_month=paid_this_month(db, data_owner_id),
         online_invoice_billing=gate.user.online_payments_active,
         wallet_balance_kobo=int(gate.user.wallet_balance_kobo or 0) if current_user_id == data_owner_id else None,
         invoice_balance=invoice_balance,

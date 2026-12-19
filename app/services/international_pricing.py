@@ -6,13 +6,13 @@ from app.utils.feature_gate import platform_fee_kobo
 from app.utils.invoice_delivery import online_invoice_fee
 
 
-def quote(target: int, amex: bool) -> dict[str, int]:
+def quote(target: int, amex: bool, *, paid_count: int = 0) -> dict[str, int]:
     # New online invoice quotes exclude the customer's provider surcharge.
     gross = target
     for _ in range(32):
         # Card type is chosen at Paystack. Keep the legacy quote schema.
         processor = 0
-        platform = online_invoice_fee(gross)
+        platform = online_invoice_fee(gross, paid_count=paid_count)
         net = gross - processor - platform
         if net == target:
             return dict(gross_kobo=gross, processor_kobo=processor, platform_kobo=platform, net_kobo=net)

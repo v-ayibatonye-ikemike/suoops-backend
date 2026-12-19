@@ -8,14 +8,17 @@ agree — no duplicated logic.
 from __future__ import annotations
 
 
-def online_invoice_fee(gross_kobo: int) -> int:
-    """One percent rounded half up, with a higher cap from ₦1m."""
+def online_invoice_fee(gross_kobo: int, *, paid_count: int = 0) -> int:
+    """Scale the platform rate and both caps together, rounding half up to kobo."""
     from app.utils.feature_gate import HIGH_VALUE_NAIRA, MIN_PLATFORM_FEE_KOBO
 
     if gross_kobo <= 0:
         raise ValueError("Invoice amount must be positive")
-    cap = 100_000 if gross_kobo < HIGH_VALUE_NAIRA * 100 else 200_000
-    return min(cap, max(MIN_PLATFORM_FEE_KOBO, (gross_kobo + 50) // 100))
+    if paid_count < 0:
+        raise ValueError("Paid count cannot be negative")
+    bps = (100, 75, 60, 45, 30, 15, 0)[min(paid_count // 15, 6)]
+    cap = bps * (1000 if gross_kobo < HIGH_VALUE_NAIRA * 100 else 2000)
+    return max(MIN_PLATFORM_FEE_KOBO, min(cap, (gross_kobo * bps + 5000) // 10000))
 
 
 def invoice_has_contact(invoice) -> bool:
