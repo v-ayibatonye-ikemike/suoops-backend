@@ -26,7 +26,7 @@ ARTICLES = {
     "wallet": SupportArticle(
         "Prepaid wallet and invoice fees",
         "SuoOps uses a prepaid wallet, not monthly subscriptions or paid feature tiers. "
-        "Minimum sale ₦100, minimum platform fee ₦50. Manual invoices and Quick Sale cost 0.3% "
+        "Minimum sale ₦100, minimum platform fee ₦50. Manual invoices and Quick Sale cost 0.2% "
         "(minimum ₦50, maximum ₦200) from the wallet at creation. "
         "Online invoices deduct 1% from merchant proceeds only on payment. "
         "See Billing for caps. Storefront online payments use a separate 3% fee taken from "

@@ -12,12 +12,12 @@ from app.utils.feature_gate import legacy_manual_fee_kobo, platform_fee_kobo
     [
         ("1", 5000),
         ("5000", 5000),
-        ("16668.33", 5000),
-        ("16668.34", 5001),
-        ("20005", 6002),
-        ("58500", 17550),
-        ("66664.99", 19999),
-        ("66665.00", 20000),
+        ("25002.49", 5000),
+        ("25002.50", 5001),
+        ("30002.50", 6001),
+        ("58500", 11700),
+        ("99997.49", 19999),
+        ("99997.50", 20000),
         ("100000", 20000),
         ("500000", 20000),
         ("5000000", 20000),
@@ -48,7 +48,7 @@ def test_storefront_fee_thresholds(amount, fee_kobo):
 
 @pytest.mark.parametrize(
     ("amount", "fee_kobo"),
-    [(5000, 5000), (58500, 17550), (100000, 20000), (1140000, 20000)],
+    [(5000, 5000), (58500, 11700), (100000, 20000), (1140000, 20000)],
 )
 def test_creation_records_fee_and_accepts_exact_wallet_balance(db_session, amount, fee_kobo):
     user = models.User(name="Fee Caps", email="fee-caps@example.test", wallet_balance_kobo=fee_kobo)
