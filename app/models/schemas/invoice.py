@@ -31,6 +31,7 @@ class InvoiceCreate(BaseModel):
 
     # Invoice type
     invoice_type: Literal["revenue", "expense"] = "revenue"
+    storefront_request_id: int | None = Field(default=None, gt=0)
 
     # Revenue invoice fields (when invoice_type="revenue")
     customer_name: str | None = None
@@ -58,6 +59,9 @@ class InvoiceCreate(BaseModel):
 
     @model_validator(mode="after")
     def _validate_amounts(self) -> InvoiceCreate:
+        if self.storefront_request_id is not None:
+            if self.invoice_type != "revenue" or not (self.customer_phone or (self.customer_email or "").strip()):
+                raise ValueError("An invoice request requires a sales invoice with a phone number or email.")
         if self.invoice_type == "revenue" and self.currency != "NGN":
             raise ValueError("Enter invoice prices in naira. Customers choose how to pay at checkout.")
         # A discount can never exceed the amount (that would make the payable

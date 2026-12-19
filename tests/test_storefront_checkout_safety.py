@@ -6,12 +6,138 @@ from pydantic import ValidationError
 
 from app.api import routes_storefront as storefront
 from app.api import routes_webhooks as webhooks
+from app.api.dependencies import get_data_owner_id
+from app.api.main import app
+from app.api.routes_auth import get_current_user_id
 from app.core.config import settings
 from app.models import models
 from app.models.payment_models import PaymentProvider, PaymentStatus, PaymentTransaction
 from app.services import escrow_service
 from app.services.collections.base import ChargeStatus
 from tests.test_store_delivery_fee import _seed_store
+
+REQUESTS = "/public/store/teststore/requests"
+INBOX = "/inventory/storefront/requests"
+
+
+@pytest.fixture
+def manual_store(db_session, monkeypatch):
+    owner, product = _seed_store(db_session)
+    owner.online_terms_v1_at = None
+    owner.wallet_balance_kobo = 20000
+    owner.email = "store@example.com"
+    product.track_stock = True
+    product.quantity_in_stock = 2
+    product.storefront_discount_percent = 10
+    db_session.commit()
+    owner_id = owner.id
+    for dep in (get_current_user_id, get_data_owner_id):
+        monkeypatch.setitem(app.dependency_overrides, dep, lambda: owner_id)
+    notify = Mock(return_value=True)
+    monkeypatch.setattr("app.utils.smtp.send_smtp_email", notify)
+    payload = {
+        "customer_name": "Buyer", "customer_email": "buyer@example.com",
+        "items": [{"product_id": product.id, "quantity": 2}], "expected_total_kobo": 1800000,
+    }
+    return owner, product, payload, notify
+
+
+def test_request_to_manual_invoice_once(client, db_session, manual_store, monkeypatch):
+    owner, product, payload, notify = manual_store
+    for _ in range(2):
+        response = client.post(REQUESTS, json=payload)
+        assert response.status_code == 201, response.text
+        assert response.json() == {"received": True}
+    notify.assert_called_once()
+    assert notify.call_args.args[0] == owner.email
+    assert "/dashboard/storefront/orders" in notify.call_args.args[-1]
+    assert not db_session.query(models.Invoice).count()
+    assert not db_session.query(models.StorefrontOrderEscrow).count()
+    assert not db_session.query(models.Customer).count()
+    db_session.refresh(owner)
+    assert owner.wallet_balance_kobo == 20000
+    inbox = client.get(INBOX).json()
+    assert inbox["total"] == 1
+    row = inbox["items"][0]
+    assert row["customer_email"] == payload["customer_email"]
+    assert row["lines"] == [{"product_id": product.id, "description": "Cake", "quantity": 2, "unit_price": 9000}]
+    send = AsyncMock(return_value={"email": True, "whatsapp": False})
+    monkeypatch.setattr("app.services.notification_service.NotificationService.send_invoice_notification", send)
+    invoice = {
+        "customer_name": row["customer_name"], "customer_email": row["customer_email"],
+        "amount": row["amount"], "lines": row["lines"], "storefront_request_id": row["id"],
+    }
+    response = client.post("/invoices/", json=invoice)
+    assert response.status_code == 200, response.text
+    assert response.json()["delivery_status"]["email"] == "accepted"
+    assert send.await_args.kwargs["customer_email"] == payload["customer_email"]
+    assert client.get(INBOX).json()["total"] == 0
+    assert client.post("/invoices/", json=invoice).status_code == 400
+    send.assert_awaited_once()
+    saved = db_session.query(models.Invoice).one()
+    assert saved.status == "pending" and saved.online_fee_kobo is None
+    db_session.refresh(owner)
+    db_session.refresh(product)
+    assert owner.wallet_balance_kobo == 15000
+    assert product.quantity_in_stock == 2
+
+
+def test_phone_request_is_private_and_dismissible(client, manual_store, monkeypatch):
+    owner, _, payload, _ = manual_store
+    payload.update(customer_email=None, customer_phone="08012345678")
+    assert client.post(REQUESTS, json=payload).status_code == 201
+    row = client.get(INBOX).json()["items"][0]
+    assert row["customer_phone"] == "+2348012345678"
+    path = f"{INBOX}/{row['id']}"
+    with monkeypatch.context() as other:
+        other.setitem(app.dependency_overrides, get_data_owner_id, lambda: owner.id + 1)
+        assert client.get(INBOX).json()["items"] == []
+        assert client.delete(path).status_code == 404
+    assert client.delete(path).status_code == 204
+    assert client.get(INBOX).json()["total"] == 0
+
+
+def test_request_alert_falls_back_to_verified_seller_phone(client, db_session, manual_store, monkeypatch):
+    owner, _, payload, notify = manual_store
+    owner.phone_verified = True
+    db_session.commit()
+    notify.return_value = False
+    send = Mock(return_value=True)
+    monkeypatch.setattr(settings, "WHATSAPP_API_KEY", "test")
+    monkeypatch.setattr("app.bot.whatsapp_client.WhatsAppClient.send_text", send)
+    assert client.post(REQUESTS, json=payload).status_code == 201
+    send.assert_called_once()
+    assert send.call_args.args[0] == owner.phone
+    assert "No payment has been made" in send.call_args.args[1]
+
+
+def test_request_checks_contact_stock_price_and_payment_mode(client, db_session, manual_store):
+    owner, _, payload, notify = manual_store
+    assert client.post(REQUESTS, json={**payload, "customer_email": None}).status_code == 422
+    assert client.post(REQUESTS, json={**payload, "expected_total_kobo": 1}).status_code == 409
+    payload["items"][0]["quantity"] = 3
+    assert client.post(REQUESTS, json=payload).status_code == 400
+    owner.online_terms_v1_at = models.utcnow()
+    db_session.commit()
+    assert client.post(REQUESTS, json=payload).status_code == 409
+    notify.assert_not_called()
+    assert client.get(INBOX).json()["total"] == 0
+
+
+def test_failed_manual_conversion_preserves_request(client, db_session, manual_store):
+    owner, _, payload, _ = manual_store
+    assert client.post(REQUESTS, json=payload).status_code == 201
+    row = client.get(INBOX).json()["items"][0]
+    owner.wallet_balance_kobo = 0
+    db_session.commit()
+    data = {"storefront_request_id": row["id"], "amount": row["amount"], "customer_email": row["customer_email"]}
+    assert client.post("/invoices/", json=data).status_code == 403
+    owner.wallet_balance_kobo = 20000
+    owner.online_terms_v1_at = models.utcnow()
+    db_session.commit()
+    assert client.post("/invoices/", json=data).status_code == 400
+    assert client.get(INBOX).json()["total"] == 1
+    assert not db_session.query(models.Invoice).count()
 
 
 @pytest.fixture

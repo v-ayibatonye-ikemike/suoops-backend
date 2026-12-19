@@ -751,6 +751,22 @@ class Testimonial(Base):
     user: Mapped[User] = relationship("User")
 
 
+class StorefrontRequest(Base):
+    """An unpaid cart, removed when dismissed or converted to a manual invoice."""
+
+    __tablename__ = "storefront_request"
+    __table_args__ = (Index("ix_storefront_request_owner_id", "user_id", "id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
+    customer_name: Mapped[str] = mapped_column(String(100))
+    customer_phone: Mapped[str | None] = mapped_column(String(20))
+    customer_email: Mapped[str | None] = mapped_column(String(255))
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    lines: Mapped[list[dict]] = mapped_column(JSON)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class StorefrontStockNotification(Base):
     """A "notify me when back in stock" request from a storefront visitor."""
 
