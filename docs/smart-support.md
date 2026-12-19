@@ -53,8 +53,9 @@ ticket for 24 hours, with at most five new automatic tickets per actor per
 rolling day. Resolved tickets are not silently reused. PostgreSQL transaction
 advisory locks serialize deduplication across workers; SQLite tests validate the
 functional contract, not production lock contention. Every new incident is
-visible in the existing admin support queue; automatic capture sends no email
-or customer messages.
+visible in the existing admin support queue. New tickets trigger a support alert
+and a confirmation when the requester has a valid email; repeat occurrences
+do not send new messages. Email alerts omit private diagnostic details.
 
 The shared WhatsApp outbox also reports committed invoice failures, exhausted
 retries, ambiguous provider outcomes, failed delivery receipts and interrupted

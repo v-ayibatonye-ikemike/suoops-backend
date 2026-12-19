@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models.models import User
 from app.models.support_models import SupportTicket, TicketCategory, TicketPriority, TicketStatus
+from app.services.support_tickets import NO_CONTACT_EMAIL, persist_new_ticket
 
 logger = logging.getLogger(__name__)
 ACTIVE = (TicketStatus.OPEN, TicketStatus.IN_PROGRESS, TicketStatus.WAITING)
@@ -105,13 +106,12 @@ def record_incident(
         notes += f"; channel={channel}; code={delivery_code}"
     ticket = SupportTicket(
         owner_user_id=user_id, name=user.name or "SuoOps customer",
-        email=user.email or "noreply@suoops.com",
+        email=user.email or NO_CONTACT_EMAIL,
         subject=subject, message=message, internal_notes=notes,
         fingerprint=fingerprint, correlation_id=cid,
         category=TicketCategory.TECHNICAL, priority=TicketPriority.HIGH,
     )
-    db.add(ticket)
-    db.commit()
+    persist_new_ticket(db, ticket, reference_prefix="WEB-", automated=True)
     db.refresh(ticket)
     return ticket
 

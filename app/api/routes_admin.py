@@ -1691,7 +1691,7 @@ def get_platform_metrics(db: Session = Depends(get_db), admin_user=Depends(get_c
     #    3% when the customer PAYS. Count storefront orders by paid_at (paid only).
     from sqlalchemy import or_
 
-    from app.utils.feature_gate import platform_fee_kobo
+    from app.utils.feature_gate import legacy_manual_fee_kobo, platform_fee_kobo
 
     # Sum the fee LOCKED IN per invoice (fee ledger). Fall back to a recompute
     # only for legacy rows created before the fee column existed.
@@ -1708,7 +1708,7 @@ def get_platform_metrics(db: Session = Depends(get_db), admin_user=Depends(get_c
         Invoice.amount,
     ).all()
     commission_wallet_kobo = sum(
-        f if f is not None else platform_fee_kobo(a, channel="manual") for (f, a) in wallet_rows
+        f if f is not None else legacy_manual_fee_kobo(a) for (f, a) in wallet_rows
     )
 
     online_rows = _cap_amount(
@@ -1846,7 +1846,7 @@ def get_metrics_summary(
     Applies the same test-account exclusion + invoice ceiling as the rest of the
     metrics."""
     from app.models.models import Invoice, User
-    from app.utils.feature_gate import platform_fee_kobo
+    from app.utils.feature_gate import legacy_manual_fee_kobo, platform_fee_kobo
 
     log_audit_event("admin.metrics.summary", user_id=admin_user.id, period=period)
 
@@ -1898,7 +1898,7 @@ def get_metrics_summary(
         Invoice.amount,
     )
     commission_manual = (
-        sum(f if f is not None else platform_fee_kobo(a, channel="manual") for (f, a) in wallet_q.all()) / 100
+        sum(f if f is not None else legacy_manual_fee_kobo(a) for (f, a) in wallet_q.all()) / 100
     )
     commission_storefront = sum(f if f is not None else platform_fee_kobo(a) for (f, a) in online_q.all()) / 100
     commission = commission_manual + commission_storefront
@@ -2075,7 +2075,7 @@ def get_growth_metrics(db: Session = Depends(get_db), admin_user=Depends(get_cur
     from sqlalchemy import or_
 
     from app.models.models import Invoice
-    from app.utils.feature_gate import platform_fee_kobo
+    from app.utils.feature_gate import legacy_manual_fee_kobo, platform_fee_kobo
 
     log_audit_event("admin.metrics.growth", user_id=admin_user.id)
 
@@ -2127,7 +2127,7 @@ def get_growth_metrics(db: Session = Depends(get_db), admin_user=Depends(get_cur
             Invoice.amount,
         ).all()
         return (
-            sum(f if f is not None else platform_fee_kobo(a, channel="manual") for (f, a) in manual)
+            sum(f if f is not None else legacy_manual_fee_kobo(a) for (f, a) in manual)
             + sum(f if f is not None else platform_fee_kobo(a) for (f, a) in online)
         ) / 100
 

@@ -29,13 +29,13 @@ PRO_FEATURES_PRICE = 1500  # ₦1,500/month (legacy recurring plan, not sold)
 # ── Commission billing model ──
 # The platform takes a percentage per invoice, but the rate/caps differ by
 # channel:
-#   • Manual invoices     → 0.5%, floor ₦50, with amount-based caps.
+#   • Manual invoices     → 0.3%, floor ₦50, cap ₦200.
 #     Charged from the business's prepaid wallet at creation (the business pays
 #     it), so the rate is kept low.
 #   • Storefront → 3%, floor ₦50, higher caps starting at ₦1 million.
 #     Passed to Paystack as a commission the customer pays at checkout.
 
-# Storefront / online commission.
+# Storefront commission.
 STOREFRONT_FEE_PERCENT = 3
 MIN_SALE_NAIRA = 100
 MIN_PLATFORM_FEE_KOBO = 5_000
@@ -44,11 +44,11 @@ STOREFRONT_CAP_BASE_KOBO = 200000  # ₦2,000 cap per ₦500,000 band
 STOREFRONT_CAP_TIER_NAIRA = 500000  # storefront cap steps every ₦500,000
 
 HIGH_VALUE_NAIRA = 1_000_000
-MANUAL_FEE_PERCENT = 0.5  # 0.5% of the invoice amount
+MANUAL_FEE_PERCENT = 0.3  # 0.3% of the invoice amount
 MANUAL_MIN_FEE_KOBO = MIN_PLATFORM_FEE_KOBO
-MANUAL_MAX_FEE_KOBO = 40000  # ₦400 cap below the first threshold
-MANUAL_FEE_CAP_TIERS = (
-    (HIGH_VALUE_NAIRA, 50_000),
+MANUAL_MAX_FEE_KOBO = 20_000
+_LEGACY_MANUAL_FEE_CAP_TIERS = (
+    (1_000_000, 50_000),
     (5_000_000, 100_000),
     (10_000_000, 200_000),
 )
@@ -88,29 +88,41 @@ def fee_cap_kobo(
     return base_kobo * tiers
 
 
+def _percentage_fee_kobo(amount, rate_percent: str) -> int:
+    from decimal import ROUND_HALF_UP, Decimal
+
+    return int(
+        (Decimal(str(amount or 0)) * Decimal(rate_percent)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+
+
+def legacy_manual_fee_kobo(amount) -> int:
+    """Keep the previous schedule for historical estimates and the November cap correction."""
+    from decimal import Decimal
+
+    amt = Decimal(str(amount or 0))
+    cap_kobo = 40000
+    for threshold_naira, tier_cap_kobo in _LEGACY_MANUAL_FEE_CAP_TIERS:
+        if amt >= threshold_naira:
+            cap_kobo = tier_cap_kobo
+    return max(min(_percentage_fee_kobo(amt, "0.5"), cap_kobo), 5_000)
+
+
 def platform_fee_kobo(amount, channel: str = "storefront") -> int:
     """Platform commission in kobo for ``amount`` Naira.
 
-    Manual: 0.5%, minimum ₦50, tiered caps starting at ₦400.
+    Manual: 0.3%, minimum ₦50, maximum ₦200.
     Storefront: 3%, minimum ₦50, tiered caps starting at ₦2,000.
 
     Amount is in Naira, so pct% of it in kobo is simply ``amount * pct``.
     """
-    from decimal import ROUND_HALF_UP, Decimal
-
-    amt = Decimal(str(amount or 0))
-
     if channel == "manual":
-        fee_kobo = int((amt * Decimal(str(MANUAL_FEE_PERCENT))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-        cap_kobo = MANUAL_MAX_FEE_KOBO
-        for threshold_naira, tier_cap_kobo in MANUAL_FEE_CAP_TIERS:
-            if amt >= threshold_naira:
-                cap_kobo = tier_cap_kobo
-        return max(min(fee_kobo, cap_kobo), MANUAL_MIN_FEE_KOBO)
+        fee_kobo = _percentage_fee_kobo(amount, str(MANUAL_FEE_PERCENT))
+        return max(min(fee_kobo, MANUAL_MAX_FEE_KOBO), MANUAL_MIN_FEE_KOBO)
 
-    fee_kobo = (amt * Decimal(str(STOREFRONT_FEE_PERCENT))).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    fee_kobo = _percentage_fee_kobo(amount, str(STOREFRONT_FEE_PERCENT))
     return min(
-        max(int(fee_kobo), STOREFRONT_MIN_FEE_KOBO),
+        max(fee_kobo, STOREFRONT_MIN_FEE_KOBO),
         fee_cap_kobo(amount, STOREFRONT_CAP_BASE_KOBO, STOREFRONT_CAP_TIER_NAIRA),
     )
 

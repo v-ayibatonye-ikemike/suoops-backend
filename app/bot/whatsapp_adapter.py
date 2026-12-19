@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import logging
 import re
 from typing import Any
@@ -53,6 +54,8 @@ from app.services.analytics_service import (
 )
 from app.services.invoice_service import build_invoice_service
 from app.services.merchant_retention import record_delivery, record_response, set_consent, whatsapp_event_time
+from app.services.support_incidents import lock_support_identity
+from app.services.support_tickets import NO_CONTACT_EMAIL, persist_new_ticket
 from app.utils.currency_fmt import fmt_money, get_user_currency
 from app.utils.phone import get_phone_variants
 
@@ -366,7 +369,7 @@ class WhatsAppHandler:
             logger.exception("Error handling WhatsApp message: %s", exc)
             # Try to notify user of error - but don't fail if this also errors
             try:
-                ticket_ref = self._auto_create_support_ticket(sender, exc)
+                ticket_ref = self._auto_create_support_ticket(sender)
                 if sender:
                     source_key = current_message_key()
                     existing = (
@@ -407,7 +410,6 @@ class WhatsAppHandler:
     def _auto_create_support_ticket(
         self,
         sender: str | None,
-        exc: BaseException,
     ) -> str | None:
         """Open a support ticket for a bot-side failure so the team can
         triage. Returns a short reference like 'BOT-123', or None on
@@ -423,6 +425,19 @@ class WhatsAppHandler:
                 TicketPriority,
             )
 
+            source_key = current_message_key()
+            fingerprint = None
+            if source_key:
+                identity = f"support-whatsapp-error:{source_key}"
+                fingerprint = hashlib.sha256(identity.encode()).hexdigest()
+                lock_support_identity(self.db, identity)
+                existing = self.db.query(SupportTicket.id).filter(
+                    SupportTicket.fingerprint == fingerprint,
+                ).first()
+                if existing:
+                    self.db.commit()
+                    return f"BOT-{existing.id}"
+
             user = None
             try:
                 issuer_id = self.invoice_processor._resolve_issuer_id(sender)
@@ -431,19 +446,19 @@ class WhatsAppHandler:
             except Exception:
                 user = None
 
-            email = (getattr(user, "email", None) or "").strip() or "noreply@suoops.com"
-            name = getattr(user, "business_name", None) or getattr(user, "name", None) or sender
+            email = (getattr(user, "email", None) or "").strip() or NO_CONTACT_EMAIL
+            name = getattr(user, "business_name", None) or getattr(user, "name", None) or "WhatsApp customer"
             ticket = SupportTicket(
                 name=name,
                 email=email,
                 subject="WhatsApp bot error (auto-logged)",
-                message=(f"WhatsApp sender: {sender}\n" f"Exception: {type(exc).__name__}: {exc}\n"),
+                message="An unexpected WhatsApp bot error occurred. Check invoice status before retrying.",
+                fingerprint=fingerprint,
                 category=TicketCategory.TECHNICAL,
                 priority=TicketPriority.HIGH,
             )
-            self.db.add(ticket)
-            self.db.commit()
-            return f"BOT-{ticket.id}"
+            ticket_id = persist_new_ticket(self.db, ticket, reference_prefix="BOT-", automated=True)
+            return f"BOT-{ticket_id}"
         except Exception:
             logger.exception("auto-ticket creation failed")
             try:
@@ -1267,7 +1282,7 @@ class WhatsAppHandler:
         msg = (
             "👛 *Your invoice wallet*\n\n"
             f"Balance: *₦{wallet_naira:,}*\n\n"
-            "Manual invoices cost 0.5% (min ₦50, cap ₦400 below ₦1m, higher caps from ₦1m) at "
+            "Manual invoices cost 0.3% (min ₦50, max ₦200) from your wallet at "
             "creation. Quick Sale uses the same fee. Full pricing: https://suoops.com/terms\n\n"
         )
         if wallet_naira < 500:

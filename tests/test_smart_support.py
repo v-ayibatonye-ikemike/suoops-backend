@@ -187,8 +187,8 @@ def test_reporter_failure_never_recurses_or_claims_success(client, monkeypatch, 
 
 def test_public_retry_dedup_without_claiming_private_ownership(client, db_session, customer, monkeypatch):
     send = MagicMock()
-    monkeypatch.setattr("app.api.routes_support._send_contact_email", send)
-    monkeypatch.setattr("app.api.routes_support._get_smtp_config", lambda: None)
+    monkeypatch.setattr("app.services.support_tickets.send_email_message", send)
+    monkeypatch.setattr("app.services.support_tickets.email_is_configured", lambda: True)
     payload = {
         "name": "Public Customer", "email": customer.email,
         "category": "technical", "subject": "Login issue", "message": "Safe reproduction",
@@ -197,7 +197,7 @@ def test_public_retry_dedup_without_claiming_private_ownership(client, db_sessio
     two = client.post("/support/contact", json=payload)
     assert one.status_code == two.status_code == 200
     assert one.json()["ticket_id"] == two.json()["ticket_id"]
-    send.assert_called_once()
+    assert send.call_count == 2
     assert client.get("/support/tickets", headers=headers(customer)).json() == []
 
 

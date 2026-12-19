@@ -167,11 +167,9 @@ _FAQ_ENTRIES: list[dict[str, Any]] = [
             "my plan",
         ],
         "answer": (
-            "💰 *SuoOps Pricing — fees as low as 0.5%*\n\n"
+            "💰 *SuoOps Pricing — fees as low as 0.3%*\n\n"
             "Every feature is free. You only pay when you invoice:\n"
-            "🧾 *Manual invoices* — 0.5% (min ₦50) from your prepaid wallet\n"
-            "Caps: ₦400 below ₦1m; ₦500 from ₦1m; ₦1,000 from ₦5m; ₦2,000 from ₦10m."
-            " Each cap includes its exact threshold.\n"
+            "🧾 *Manual invoices & Quick Sale* — 0.3% (min ₦50, max ₦200) from your prepaid wallet\n"
             "Minimum sale: ₦100.\n"
             "*Online invoices* — 1% on payment (minimum ₦50), cap ₦1,000 below ₦1m "
             "or ₦2,000 from ₦1m. Processor fees separate.\n"

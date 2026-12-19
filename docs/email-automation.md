@@ -3,6 +3,15 @@
 ## Overview
 Automatic email delivery for invoices created via Dashboard or WhatsApp with Brevo SMTP.
 
+## Support ticket notifications
+
+New Help Center, dashboard and automated incident tickets are saved before
+transactional email delivery is attempted. The support alert goes to `SUPPORT_EMAIL`
+(defaults to `support@suoops.com`) and links to the admin ticket. A requester with
+a valid email receives a confirmation using the same ticket reference. Automatic
+emails omit private exception details, and an existing ticket matched by
+deduplication does not send creation emails again. Email delivery is best effort.
+
 ## 📧 Email Configuration
 
 **Email Provider:** Brevo (Sendinblue)

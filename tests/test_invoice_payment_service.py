@@ -112,7 +112,7 @@ def test_paused_links_stay_private_and_new_manual_sales_exceed_online_limits(db_
             "lines": [{"description": "Order", "unit_price": amount, "quantity": 1}],
         })
     assert manual.online_fee_kobo is None and not manual.legacy_bank_hidden
-    assert issuer.wallet_balance_kobo == 50_000
+    assert issuer.wallet_balance_kobo == 80_000
 
 
 def test_online_only_survives_settings_and_cancellation(db_session):

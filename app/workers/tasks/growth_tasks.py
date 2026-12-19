@@ -400,7 +400,7 @@ def send_weekly_free_summary() -> dict[str, Any]:
                     message += (
                         "\n🔗 suoops.com/dashboard\n\n"
                         "_Every feature is free — tax reports, inventory, daily "
-                        "summaries & more. Fees as low as 0.5%; on your storefront "
+                        "summaries & more. Fees as low as 0.3%; on your storefront "
                         "customers pay the 3%._"
                     )
 
@@ -538,7 +538,7 @@ def send_payment_upsells() -> dict[str, Any]:
                         f"You've received {count} payment{'s' if count != 1 else ''} "
                         f"totalling ₦{total:,.0f} through SuoOps.\n\n"
                         f"Every feature is free — tax reports, daily summaries, "
-                        f"customer insights & more. Fees as low as 0.5% — and on your "
+                        f"customer insights & more. Fees as low as 0.3% — and on your "
                         f"storefront, customers pay the 3%, so you keep your full price.\n\n"
                         f"Keep it flowing: share your storefront or top up your wallet at "
                         f"https://suoops.com/dashboard/billing/purchase\n\n"
