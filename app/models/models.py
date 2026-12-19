@@ -256,6 +256,7 @@ class Invoice(Base):
     # NULL preserves legacy billing. Even a rounded zero locks an invoice to online checkout.
     online_fee_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     pricing_paid_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    storefront_delivery_address: Mapped[str | None] = mapped_column(String(200))
     legacy_bank_hidden: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
     verified: Mapped[bool | None] = mapped_column(default=False, nullable=True)  # For expense verification
     expense_flag_reason: Mapped[str | None] = mapped_column(String(100), nullable=True, index=True)
@@ -762,6 +763,7 @@ class StorefrontRequest(Base):
     customer_name: Mapped[str] = mapped_column(String(100))
     customer_phone: Mapped[str | None] = mapped_column(String(20))
     customer_email: Mapped[str | None] = mapped_column(String(255))
+    delivery_address: Mapped[str | None] = mapped_column(String(200))
     amount: Mapped[Decimal] = mapped_column(Numeric(18, 2))
     lines: Mapped[list[dict]] = mapped_column(JSON)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

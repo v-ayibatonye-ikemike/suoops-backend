@@ -217,6 +217,7 @@ class InvoiceLineOut(BaseModel):
 
 
 class InvoiceOutDetailed(InvoiceOut):
+    storefront_delivery_address: str | None = None
     model_config = ConfigDict(from_attributes=True)
     checkout_closed: bool = False
     pdf_share_available: bool = False

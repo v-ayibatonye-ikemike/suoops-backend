@@ -147,6 +147,7 @@ class InvoiceCreationMixin:
         # an identical revenue invoice for this issuer was created seconds ago,
         # return it instead of creating a second one.
         request_id = data.get("storefront_request_id")
+        delivery_address = None
         if invoice_type == "revenue" and not source_message_key and request_id is None:
             existing = self._find_recent_duplicate(issuer_id, data)
             if existing is not None:
@@ -175,6 +176,7 @@ class InvoiceCreationMixin:
                 if not pending:
                     raise ValueError("This order request is no longer available. Refresh your orders.")
                 # Consume the request in the same transaction as the wallet debit.
+                delivery_address = pending.delivery_address
                 self.db.delete(pending)
             if online:
                 consume_balance = False
@@ -272,6 +274,7 @@ class InvoiceCreationMixin:
             paid_at=paid_at,
             invoice_type=invoice_type,
             pricing_paid_count=paid_count,
+            storefront_delivery_address=delivery_address,
             category=data.get("category"),
             vendor_name=data.get("vendor_name"),
             merchant=data.get("merchant"),

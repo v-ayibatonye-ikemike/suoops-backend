@@ -44,6 +44,7 @@ def manual_store(db_session, monkeypatch):
 
 def test_request_to_manual_invoice_once(client, db_session, manual_store, monkeypatch):
     owner, product, payload, notify = manual_store
+    payload["delivery_address"] = "12 Test Street, Ikeja"
     for _ in range(2):
         response = client.post(REQUESTS, json=payload)
         assert response.status_code == 201, response.text
@@ -51,6 +52,7 @@ def test_request_to_manual_invoice_once(client, db_session, manual_store, monkey
     notify.assert_called_once()
     assert notify.call_args.args[0] == owner.email
     assert "/dashboard/storefront/orders" in notify.call_args.args[-1]
+    assert payload["delivery_address"] not in notify.call_args.args[-1]
     assert not db_session.query(models.Invoice).count()
     assert not db_session.query(models.StorefrontOrderEscrow).count()
     assert not db_session.query(models.Customer).count()
@@ -60,6 +62,7 @@ def test_request_to_manual_invoice_once(client, db_session, manual_store, monkey
     assert inbox["total"] == 1
     row = inbox["items"][0]
     assert row["customer_email"] == payload["customer_email"]
+    assert row["delivery_address"] == payload["delivery_address"]
     assert row["lines"] == [{"product_id": product.id, "description": "Cake", "quantity": 2, "unit_price": 9000}]
     send = AsyncMock(return_value={"email": True, "whatsapp": False})
     monkeypatch.setattr("app.services.notification_service.NotificationService.send_invoice_notification", send)
@@ -76,6 +79,10 @@ def test_request_to_manual_invoice_once(client, db_session, manual_store, monkey
     send.assert_awaited_once()
     saved = db_session.query(models.Invoice).one()
     assert saved.status == "pending" and saved.online_fee_kobo is None
+    detail = client.get(f"/invoices/{saved.invoice_id}").json()
+    assert detail["storefront_delivery_address"] == payload["delivery_address"]
+    public = client.get(f"/public/invoices/{saved.invoice_id}")
+    assert public.status_code == 200 and payload["delivery_address"] not in public.text
     db_session.refresh(owner)
     db_session.refresh(product)
     assert owner.wallet_balance_kobo == 15000
@@ -88,6 +95,7 @@ def test_phone_request_is_private_and_dismissible(client, manual_store, monkeypa
     assert client.post(REQUESTS, json=payload).status_code == 201
     row = client.get(INBOX).json()["items"][0]
     assert row["customer_phone"] == "+2348012345678"
+    assert row["delivery_address"] is None
     path = f"{INBOX}/{row['id']}"
     with monkeypatch.context() as other:
         other.setitem(app.dependency_overrides, get_data_owner_id, lambda: owner.id + 1)
@@ -114,6 +122,7 @@ def test_request_alert_falls_back_to_verified_seller_phone(client, db_session, m
 def test_request_checks_contact_stock_price_and_payment_mode(client, db_session, manual_store):
     owner, _, payload, notify = manual_store
     assert client.post(REQUESTS, json={**payload, "customer_email": None}).status_code == 422
+    assert client.post(REQUESTS, json={**payload, "delivery_address": "x" * 201}).status_code == 422
     assert client.post(REQUESTS, json={**payload, "expected_total_kobo": 1}).status_code == 409
     payload["items"][0]["quantity"] = 3
     assert client.post(REQUESTS, json=payload).status_code == 400

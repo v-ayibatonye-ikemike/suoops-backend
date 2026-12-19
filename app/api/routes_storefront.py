@@ -235,6 +235,7 @@ class StoreRequestIn(StoreCart):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     customer_name: str = Field(min_length=1, max_length=100, pattern=r"^[^\r\n]+$")
     customer_email: EmailStr | None = Field(default=None, max_length=255)
+    delivery_address: str | None = Field(default=None, min_length=4, max_length=200)
     customer_phone: str | None = Field(default=None, max_length=24)
     expected_total_kobo: int = Field(gt=0)
 
@@ -1548,7 +1549,9 @@ def request_store_invoice(
     owner = _lookup_store(db, slug, lock=True)
     if owner.online_payments_active:
         raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
-    lines, total, _ = _price_cart(db, owner, payload)
+    lines, total, products = _price_cart(db, owner, payload)
+    if payload.delivery_address and all(p.fulfilment_type in ("service", "digital") for p in products.values()):
+        raise HTTPException(422, "A delivery address is not needed for this order.")
     if total < MIN_SALE_NAIRA:
         raise HTTPException(422, f"Minimum order is ₦{MIN_SALE_NAIRA}.")
     if total * 100 != payload.expected_total_kobo:
@@ -1558,6 +1561,7 @@ def request_store_invoice(
     pending = models.StorefrontRequest
     contact = dict(
         user_id=owner.id, customer_phone=payload.customer_phone or None, customer_email=payload.customer_email,
+        delivery_address=payload.delivery_address,
     )
     recent = db.query(pending).filter_by(**contact).filter(
         pending.created_at >= models.utcnow() - timedelta(minutes=5),
@@ -1590,6 +1594,7 @@ def list_store_requests(
                 "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
                 "customer_name": row.customer_name, "customer_phone": row.customer_phone,
                 "customer_email": row.customer_email,
+                "delivery_address": row.delivery_address,
                 "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
             }
             for row in rows
