@@ -255,7 +255,7 @@ def send_overdue_reminders() -> dict[str, Any]:
                     overdue_tpl = settings.WHATSAPP_TEMPLATE_OVERDUE_REPORT
                     if overdue_tpl and has_phone and can_send_whatsapp(priority=True):
                         total_inv = sum(len(v) for v in tiers.values())
-                        total_amt = sum(inv.amount for vs in tiers.values() for inv in vs)
+                        total_amt = sum(inv.balance_due for vs in tiers.values() for inv in vs)
                         critical_cnt = len(tiers["owner_critical"])
                         urgent_cnt = len(tiers["owner_urgent"])
                         tpl_lang = settings.WHATSAPP_TEMPLATE_LANGUAGE or "en"
@@ -355,7 +355,7 @@ def _build_owner_escalation_message(tiers: dict[str, list[Any]], today: date) ->
     if total == 0:
         return None
 
-    total_owed = sum(inv.amount for invs in tiers.values() for inv in invs)
+    total_owed = sum(inv.balance_due for invs in tiers.values() for inv in invs)
     parts: list[str] = []
 
     critical = tiers["owner_critical"]
@@ -406,7 +406,7 @@ def _send_owner_overdue_email(to_email: str, name: str | None, tiers: dict[str, 
     from jinja2 import Template
 
     total = sum(len(v) for v in tiers.values())
-    total_owed = sum(inv.amount for invs in tiers.values() for inv in invs)
+    total_owed = sum(inv.balance_due for invs in tiers.values() for inv in invs)
     display_name = (name or "").split()[0] if name else "there"
 
     # Build HTML body text
@@ -500,7 +500,7 @@ def _send_mark_paid_email(
             age_str = f"{age}d overdue"
         else:
             age_str = f"{(today - inv.created_at.date()).days}d old"
-        inv_lines.append(f"• {cust_name} — ₦{inv.amount:,.0f} ({age_str})")
+        inv_lines.append(f"• {cust_name} — ₦{inv.balance_due:,.0f} ({age_str})")
 
     body_html = (
         f"You have <b>{pending_count}</b> pending invoices totalling "
@@ -799,7 +799,8 @@ def _send_customer_whatsapp_reminder(
         template_name = settings.WHATSAPP_TEMPLATE_PAYMENT_REMINDER
         if template_name and inv.due_date and inv.due_date.date() < today:
             customer_name = customer.name or "Customer"
-            amount_str = fmt_money(inv.amount, getattr(inv, "currency", None) or "NGN", decimals=True, convert=False)
+            currency = getattr(inv, "currency", None) or "NGN"
+            amount_str = fmt_money(inv.balance_due, currency, decimals=True, convert=False)
             payment_link = f"{settings.FRONTEND_URL}/pay/{inv.invoice_id}"
 
             # Template text: "⏰ Overdue: {{4}} days" — send just the number
@@ -891,7 +892,7 @@ def _notify_owner_escalation(inv: Any, issuer: Any, customer: Any, business_name
         msg = (
             f"🔴 *Escalation Alert*\n\n"
             f"Invoice {inv.invoice_id} for {customer_name} "
-            f"(₦{inv.amount:,.0f}) is now 14+ days overdue.\n\n"
+            f"(₦{inv.balance_due:,.0f}) is now 14+ days overdue.\n\n"
             "We've sent a final reminder to the customer. "
             "Consider calling them directly or reviewing your collection options.\n\n"
             "🔗 suoops.com/dashboard"
@@ -913,7 +914,7 @@ def _notify_owner_escalation(inv: Any, issuer: Any, customer: Any, business_name
             headline = f"Escalation: Invoice {inv.invoice_id} is 14+ days overdue"
             body_html = (
                 f"Invoice <b>{inv.invoice_id}</b> for <b>{customer_name}</b> "
-                f"(₦{inv.amount:,.0f}) is now 14+ days overdue.<br><br>"
+                f"(₦{inv.balance_due:,.0f}) is now 14+ days overdue.<br><br>"
                 "We've sent a final reminder to the customer. "
                 "Consider calling them directly or reviewing your collection options."
             )
@@ -936,7 +937,7 @@ def _notify_owner_escalation(inv: Any, issuer: Any, customer: Any, business_name
 
             plain_body = (
                 f"Hi {display_name},\n\n{headline}.\n\n"
-                f"Invoice {inv.invoice_id} for {customer_name} (₦{inv.amount:,.0f}) "
+                f"Invoice {inv.invoice_id} for {customer_name} (₦{inv.balance_due:,.0f}) "
                 "is severely overdue. Consider calling the customer directly.\n\n"
                 "Review at https://suoops.com/dashboard"
             )
@@ -1088,7 +1089,7 @@ def send_mark_paid_nudges() -> dict[str, Any]:
                     for inv in oldest_invoices:
                         cust_name = inv.customer.name if inv.customer else "Unknown"
                         age = (today - inv.created_at.date()).days
-                        msg += f"• {inv.invoice_id} — {cust_name} — ₦{inv.amount:,.0f} ({age}d ago)\n"
+                        msg += f"• {inv.invoice_id} — {cust_name} — ₦{inv.balance_due:,.0f} ({age}d ago)\n"
                     msg += "\n"
 
                 msg += (
@@ -1182,7 +1183,7 @@ def _format_customer_reminder(inv: Any, tier: str, business_name: str) -> str:
     from app.utils.currency_fmt import fmt_money
 
     payment_link = f"{settings.FRONTEND_URL}/pay/{inv.invoice_id}"
-    amount_str = fmt_money(inv.amount, getattr(inv, "currency", None) or "NGN", decimals=True, convert=False)
+    amount_str = fmt_money(inv.balance_due, getattr(inv, "currency", None) or "NGN", decimals=True, convert=False)
     due_str = inv.due_date.strftime("%d %b %Y") if inv.due_date else "N/A"
 
     if tier == "customer_manual":

@@ -80,13 +80,15 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
         channel=getattr(invoice, "channel", None),
     )
     currency = getattr(invoice, "currency", "NGN") or "NGN"
-    usd_available = usd_checkout.eligible(invoice, issuer)
+    # Online checkout charges the full amount, so a part-paid invoice is settled by transfer only.
+    part_paid = (getattr(invoice, "amount_paid", None) or 0) > 0
+    usd_available = usd_checkout.eligible(invoice, issuer) and not part_paid
     from app.services.bitnob_checkout import available as bitnob_available
 
     bitnob_reserved = bool(invoice.bitnob_checkout_reference)
     selected = reserved_asset(invoice.bitnob_checkout_reference) if invoice.status == "pending" else None
     coins = []
-    if currency in ("NGN", "USDT") and invoice.status == "pending" and bitnob_available(issuer):
+    if currency in ("NGN", "USDT") and invoice.status == "pending" and not part_paid and bitnob_available(issuer):
         coins = checkout_assets() if currency == "NGN" else ["USDT"]
         if bitnob_reserved:
             coins = [coin for coin in coins if coin == selected]
@@ -114,7 +116,7 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
     flutterwave = merchant_collection_provider(issuer) == "flutterwave"
     platform_balance = merchant_uses_platform_balance(issuer)
     online_enabled = bool(
-        invoice.status != "cancelled" and not bitnob_reserved and issuer.online_payments_active
+        invoice.status != "cancelled" and not bitnob_reserved and not part_paid and issuer.online_payments_active
         and (settings.FLUTTERWAVE_SECRET if flutterwave else settings.PAYSTACK_SECRET)
         and (platform_balance or only_online or (issuer.paystack_subaccount_active and issuer.paystack_subaccount_code))
         and currency.upper() == "NGN"
@@ -139,6 +141,8 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
         "cards_available": international,
         "usd_estimate": _usd_estimate(invoice.amount) if international and invoice.status == "pending" else None,
         "amount": invoice.amount,
+        "amount_paid": getattr(invoice, "amount_paid", None) if part_paid else None,
+        "balance_due": getattr(invoice, "balance_due", None) if part_paid else None,
         "currency": getattr(invoice, "currency", "NGN") or "NGN",
         "status": invoice.status,
         "due_date": invoice.due_date,
