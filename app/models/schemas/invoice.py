@@ -62,9 +62,9 @@ class InvoiceCreate(BaseModel):
 
     @model_validator(mode="after")
     def _validate_amounts(self) -> InvoiceCreate:
-        if self.storefront_request_id is not None:
-            if self.invoice_type != "revenue" or not (self.customer_phone or (self.customer_email or "").strip()):
-                raise ValueError("An invoice request requires a sales invoice with a phone number or email.")
+        # Storefront request invoices are sent to the contact on the request, filled in by the server.
+        if self.storefront_request_id is not None and self.invoice_type != "revenue":
+            raise ValueError("An invoice request requires a sales invoice.")
         if (self.deposit_amount is not None or self.request_balance) and self.storefront_request_id is None:
             raise ValueError("Deposits and balance invoices apply to storefront order requests.")
         if self.deposit_amount is not None and self.request_balance:

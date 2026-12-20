@@ -107,10 +107,10 @@ def test_top_customers_rank_paid_sales(client, request):
     _, _, payload, _ = request.getfixturevalue("manual_store")
     for email in ("small@example.com", "big@example.com"):
         client.post(REQUESTS, json={**payload, "customer_email": email})
-    for row in client.get(INBOX).json()["items"]:
-        invoice = _convert(client, row).json()
-        if row["customer_email"] == "big@example.com":
-            client.patch(f"/invoices/{invoice['invoice_id']}", json={"status": "paid"})
+    big, small = client.get(INBOX).json()["items"]
+    _convert(client, small)
+    invoice = _convert(client, big).json()
+    client.patch(f"/invoices/{invoice['invoice_id']}", json={"status": "paid"})
     top = client.get("/inventory/storefront/top-customers").json()
     assert [c["email"] for c in top["customers"]] == ["big@example.com"]
     assert top["customers"][0]["orders"] == 1 and top["store_link"].endswith("/store/teststore")
@@ -139,9 +139,9 @@ def test_reminders_nudge_buyers_and_sellers_once(client, db_session, request):
     for email in ("due@example.com", "unpaid@example.com", "waiting@example.com"):
         body = {**payload, "customer_email": email, **({"needed_by": soon} if email == "due@example.com" else {})}
         client.post(REQUESTS, json=body)
-    rows = {row["customer_email"]: row for row in client.get(INBOX).json()["items"]}
-    for email in ("due@example.com", "unpaid@example.com"):
-        _convert(client, rows[email])
+    _waiting, unpaid, due = client.get(INBOX).json()["items"]
+    _convert(client, due)
+    _convert(client, unpaid)
     stale = now - dt.timedelta(hours=72)
     for request in db_session.query(models.StorefrontRequest):
         if request.customer_email == "unpaid@example.com":

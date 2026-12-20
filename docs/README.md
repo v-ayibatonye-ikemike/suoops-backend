@@ -420,7 +420,11 @@ The inbox returns `has_photo`; fetch the sanitized WebP from
 `GET /inventory/storefront/requests/{id}/photo` or `storefront_photo` on the
 authenticated invoice after conversion.
 The seller receives an email (verified WhatsApp fallback) and can review requests
-in Customer orders. `GET /inventory/storefront/requests` lists pending requests;
+in Customer orders. `GET /inventory/storefront/requests` lists pending requests
+without buyer contact details or the full address: it returns `has_phone`,
+`has_email` and a `delivery_area` (the address's last parts without numbers).
+Converting a request ignores any client-supplied contact and sends the invoice to
+the request's phone or email; contacts then appear in active orders.
 `DELETE /inventory/storefront/requests/{id}` declines one, clears the buyer's
 contact details, address and photo, and emails the buyer when possible. No payment,
 inventory reservation, courier booking, escrow or platform fee is triggered by the

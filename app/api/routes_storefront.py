@@ -1680,9 +1680,10 @@ def list_store_requests(
         "items": [
             {
                 "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
-                "customer_name": row.customer_name, "customer_phone": row.customer_phone,
-                "customer_email": row.customer_email,
-                "delivery_address": row.delivery_address,
+                # Contact details and the full address appear once the seller invoices.
+                "customer_name": row.customer_name, "customer_phone": None, "customer_email": None,
+                "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
+                "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
                 "fulfilment_method": row.fulfilment_method,
                 "needed_by": _iso(row.needed_by),
                 "has_photo": has_photo,
@@ -1691,6 +1692,16 @@ def list_store_requests(
             for row, has_photo in rows
         ],
     }
+
+
+def _delivery_area(address: str | None) -> str | None:
+    """The last part of an address, without house numbers or phone numbers, for pricing delivery."""
+    parts = [part.strip() for part in (address or "").split(",") if part.strip()]
+    if len(parts) < 2:
+        return None
+    area = re.sub(r"\d{2,}\w*", "", ", ".join(parts[-2:] if len(parts) > 2 else parts[-1:]))
+    area = re.sub(r"\s{2,}", " ", area).strip(" ,")
+    return area or None
 
 
 @router.get("/storefront/requests/{request_id}/photo")

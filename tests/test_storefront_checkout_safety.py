@@ -212,8 +212,9 @@ def test_request_to_manual_invoice_once(client, db_session, manual_store, monkey
     inbox = client.get(INBOX).json()
     assert inbox["total"] == 1
     row = inbox["items"][0]
-    assert row["customer_email"] == payload["customer_email"]
-    assert row["delivery_address"] == payload["delivery_address"]
+    assert row["customer_email"] is None and row["customer_phone"] is None and row["delivery_address"] is None
+    assert row["has_email"] and not row["has_phone"] and row["delivery_area"] == "Ikeja"
+    assert payload["customer_email"] not in str(row) and "12 Test" not in str(row)
     assert row["has_photo"] and "reference_photo" not in row
     photo_url = f"{INBOX}/{row['id']}/photo"
     photo = client.get(photo_url).json()["reference_photo"]
@@ -222,13 +223,16 @@ def test_request_to_manual_invoice_once(client, db_session, manual_store, monkey
     send = AsyncMock(return_value={"email": True, "whatsapp": False})
     monkeypatch.setattr("app.services.notification_service.NotificationService.send_invoice_notification", send)
     invoice = {
-        "customer_name": row["customer_name"], "customer_email": row["customer_email"],
+        "customer_name": row["customer_name"], "customer_email": "someone-else@example.com",
         "amount": row["amount"], "lines": row["lines"], "storefront_request_id": row["id"],
     }
     response = client.post("/invoices/", json=invoice)
     assert response.status_code == 200, response.text
     assert response.json()["delivery_status"]["email"] == "accepted"
     assert send.await_args.kwargs["customer_email"] == payload["customer_email"]
+    active = client.get(f"{INBOX}/active").json()["items"][0]
+    assert active["customer_email"] == payload["customer_email"]
+    assert active["delivery_address"] == payload["delivery_address"]
     assert client.get(INBOX).json()["total"] == 0
     assert client.post("/invoices/", json=invoice).status_code == 400
     send.assert_awaited_once()
@@ -252,8 +256,8 @@ def test_phone_request_is_private_and_dismissible(client, manual_store, monkeypa
     payload.update(customer_email=None, customer_phone="08012345678")
     assert client.post(REQUESTS, json=payload).status_code == 201
     row = client.get(INBOX).json()["items"][0]
-    assert row["customer_phone"] == "+2348012345678"
-    assert row["delivery_address"] is None
+    assert row["customer_phone"] is None and row["has_phone"] and not row["has_email"]
+    assert row["delivery_area"] is None
     path = f"{INBOX}/{row['id']}"
     with monkeypatch.context() as other:
         other.setitem(app.dependency_overrides, get_data_owner_id, lambda: owner.id + 1)
