@@ -191,6 +191,13 @@ class Invoice(Base):
         return f"INV-{self.id:06d}" if self.id is not None else self.invoice_id
 
     @property
+    def balance_due(self) -> Decimal:
+        """What the buyer still owes; zero once the invoice is paid or cancelled."""
+        if self.status in ("paid", "cancelled"):
+            return Decimal("0")
+        return max(Decimal(self.amount or 0) - Decimal(self.amount_paid or 0), Decimal("0"))
+
+    @property
     def payment_reference(self) -> str | None:
         """Short code buyers add to a bank transfer description so the seller can match it."""
         from app.utils.payment_reference import encode
@@ -205,6 +212,8 @@ class Invoice(Base):
     # WhatsApp delivery pending: True if waiting for customer to opt-in before sending
     whatsapp_delivery_pending: Mapped[bool] = mapped_column(default=False, index=True)
     discount_amount: Mapped[Decimal | None] = mapped_column(Numeric(scale=2), nullable=True)
+    # Sum of recorded part payments; the invoice stays unpaid until the balance is cleared.
+    amount_paid: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=Decimal("0"), server_default="0")
     status: Mapped[str] = mapped_column(String(30), default="pending", index=True)
     bitnob_checkout_reference: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True)
     payment_review_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
@@ -804,6 +813,29 @@ class StorefrontRequest(Base):
 
     invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[invoice_id])
     balance_invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[balance_invoice_id])
+
+
+class InvoicePayment(Base):
+    """A payment the business recorded against a manual invoice, e.g. part of a transfer.
+
+    ``source_hash`` fingerprints a matched bank line so the same transfer cannot be
+    recorded twice by one business.
+    """
+
+    __tablename__ = "invoice_payment"
+    __table_args__ = (
+        UniqueConstraint("issuer_id", "source_hash", name="uq_invoice_payment_source"),
+        Index("ix_invoice_payment_invoice", "invoice_id", "id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    invoice_id: Mapped[int] = mapped_column(ForeignKey("invoice.id", ondelete="CASCADE"))
+    issuer_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
+    amount: Mapped[Decimal] = mapped_column(Numeric(18, 2))
+    note: Mapped[str | None] = mapped_column(String(200))
+    source_hash: Mapped[str | None] = mapped_column(String(64))
+    recorded_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id", ondelete="SET NULL"))
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class CustomerMeasurement(Base):

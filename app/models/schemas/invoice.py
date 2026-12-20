@@ -126,6 +126,8 @@ class InvoiceOut(BaseModel):
     online_fee_kobo: int | None = None
     display_number: str | None = None
     payment_reference: str | None = None
+    amount_paid: Decimal | None = None
+    balance_due: Decimal | None = None
 
     invoice_id: str
     amount: Decimal
@@ -258,6 +260,8 @@ class InvoicePublicOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     display_number: str | None = None
     payment_reference: str | None = None
+    amount_paid: Decimal | None = None
+    balance_due: Decimal | None = None
     cards_available: bool = False
 
     invoice_id: str
@@ -303,6 +307,10 @@ class InvoicePublicOut(BaseModel):
     @field_serializer("amount")
     def _serialize_amount(self, value: Decimal) -> str:
         return format_amount(value) or "0"
+
+    @field_serializer("amount_paid", "balance_due")
+    def _serialize_paid(self, value: Decimal | None) -> str | None:
+        return None if value is None else format_amount(value) or "0"
 
 
 class InvoiceVerificationItem(BaseModel):

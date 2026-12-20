@@ -1,11 +1,12 @@
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_data_owner_id
@@ -605,6 +606,77 @@ def update_invoice_status(
         detail = str(exc)
         status_code = 404 if detail == "Invoice not found" else 400
         raise HTTPException(status_code=status_code, detail=detail) from exc
+
+
+class InvoicePaymentIn(BaseModel):
+    amount: Decimal = Field(gt=0, le=Decimal("1000000000000"), max_digits=15, decimal_places=2)
+    note: str | None = Field(default=None, max_length=200)
+    # A pasted bank line; its fingerprint stops the same transfer being recorded twice.
+    source_text: str | None = Field(default=None, max_length=1000)
+
+
+def _payment_actor(db: Session, invoice_id: str, current_user_id: int, data_owner_id: int) -> models.Invoice:
+    """Payments follow the status rules: the invoice's creator or the business owner."""
+    invoice = db.query(models.Invoice).filter(
+        models.Invoice.invoice_id == invoice_id, models.Invoice.issuer_id == data_owner_id,
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if current_user_id not in (invoice.created_by_user_id, invoice.issuer_id):
+        raise HTTPException(status_code=403, detail="Only the invoice creator or business admin can record payments")
+    return invoice
+
+
+@router.get("/{invoice_id}/payments")
+def list_invoice_payments(invoice_id: str, data_owner_id: DataOwnerDep, db: DbDep) -> list[dict]:
+    from app.services.invoice_payments import list_payments
+
+    invoice = db.query(models.Invoice).filter(
+        models.Invoice.invoice_id == invoice_id, models.Invoice.issuer_id == data_owner_id,
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    return list_payments(db, invoice)
+
+
+@router.post("/{invoice_id}/payments", response_model=schemas.InvoiceOutDetailed)
+@limiter.limit("30/minute")
+def record_invoice_payment(
+    request: Request, invoice_id: str, payload: InvoicePaymentIn,
+    current_user_id: CurrentUserDep, data_owner_id: DataOwnerDep, db: DbDep,
+):
+    """Record money received. The final payment marks the invoice paid."""
+    from app.services.invoice_payments import record_payment
+
+    _payment_actor(db, invoice_id, current_user_id, data_owner_id)
+    try:
+        invoice = record_payment(
+            db, get_invoice_service_for_user(data_owner_id, db), issuer_id=data_owner_id, invoice_id=invoice_id,
+            amount=payload.amount, recorded_by=current_user_id, note=payload.note, source_text=payload.source_text,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _invoice_detail(db, invoice)
+
+
+@router.delete("/{invoice_id}/payments/{payment_id}", response_model=schemas.InvoiceOutDetailed)
+def remove_invoice_payment(
+    invoice_id: str, payment_id: int, current_user_id: CurrentUserDep, data_owner_id: DataOwnerDep, db: DbDep,
+):
+    from app.services.invoice_payments import remove_payment
+
+    _payment_actor(db, invoice_id, current_user_id, data_owner_id)
+    try:
+        invoice = remove_payment(
+            db, issuer_id=data_owner_id, invoice_id=invoice_id, payment_id=payment_id, removed_by=current_user_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _invoice_detail(db, invoice)
 
 
 @router.post("/{invoice_id}/pdf-share", status_code=201)
