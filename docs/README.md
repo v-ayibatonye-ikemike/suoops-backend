@@ -468,6 +468,12 @@ name/value entries per business and buyer phone (or email); they are never
 shared across businesses.
 Tracking lines include `product_id`; `/store/{slug}?reorder={token}` refills the
 cart, and the completion email carries that link.
+Buyer and seller order messages use WhatsApp only inside the free 24-hour
+customer-service window (no templates), and email otherwise. A buyer opens the
+window by sending SuoOps their tracking code (`TRK-{token}`, prefilled by the
+"Get updates on WhatsApp" link), which links that chat to the order
+(`whatsapp_updates_to`); a phone buyer already chatting with SuoOps is reached
+without linking. Replying `TRACK` lists their open orders and reopens the window.
 `storefront.order_reminders` runs hourly: one email to the buyer when an order is
 due within 24 hours, one email when an order invoice is unpaid after 48 hours,
 and one digest to the seller (email, then verified WhatsApp) for requests waiting

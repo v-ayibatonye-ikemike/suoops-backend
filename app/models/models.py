@@ -792,6 +792,8 @@ class StorefrontRequest(Base):
     reminder_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     followup_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     merchant_reminded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # WhatsApp chat the buyer linked by messaging their tracking code; updates use the free 24-hour window.
+    whatsapp_updates_to: Mapped[str | None] = mapped_column(String(20))
 
     invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[invoice_id])
     balance_invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[balance_invoice_id])

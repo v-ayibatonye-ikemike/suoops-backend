@@ -15,6 +15,7 @@ _COLUMNS = (
     ("reminder_sent_at", sa.DateTime(timezone=True)),
     ("followup_sent_at", sa.DateTime(timezone=True)),
     ("merchant_reminded_at", sa.DateTime(timezone=True)),
+    ("whatsapp_updates_to", sa.String(20)),
 )
 
 

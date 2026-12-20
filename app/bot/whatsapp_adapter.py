@@ -476,6 +476,12 @@ class WhatsAppHandler:
 
         text_lower = command_text(text)
         command = match_command(text)
+        from app.services.storefront_orders import handle_buyer_message
+
+        # Storefront buyers link their order by sending its tracking code, or ask with TRACK.
+        if (order_reply := handle_buyer_message(self.db, sender, text)) is not None:
+            self.client.send_text(sender, order_reply)
+            return
         if text_lower in {"delivery", "delivery status", "did it send", "was it sent", "invoice delivery"}:
             issuer_id = self.invoice_processor._resolve_issuer_id(sender)
             if issuer_id is None:

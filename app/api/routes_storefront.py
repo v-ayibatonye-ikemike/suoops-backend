@@ -1541,23 +1541,13 @@ def _price_cart(
 
 
 def _notify_order_request(email: str | None, phone: str | None, request_id: int, amount: Decimal) -> None:
-    from app.bot.whatsapp_client import WhatsAppClient
-    from app.utils.smtp import EmailOutcomeUnknown, send_smtp_email
-
     message = (
         f"New storefront request #{request_id} for ₦{amount:,.2f}. No payment has been made.\n"
-        "Review the items and buyer details, then create and send a manual invoice:\n"
+        "Review the items, then create and send a manual invoice:\n"
         f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/storefront/orders"
     )
-    if email:
-        try:
-            if send_smtp_email(email, "New storefront invoice request", None, message):
-                return
-        except EmailOutcomeUnknown:
-            logger.warning("Email delivery uncertain for storefront request %s", request_id)
-    if phone and settings.WHATSAPP_API_KEY and WhatsAppClient(settings.WHATSAPP_API_KEY).send_text(phone, message):
-        return
-    logger.warning("Storefront request %s available in dashboard only", request_id)
+    if not orders.notify_seller(email, phone, "New storefront invoice request", message):
+        logger.warning("Storefront request %s available in dashboard only", request_id)
 
 
 def _reference_photo(encoded: str) -> str:
@@ -1635,6 +1625,7 @@ def request_store_invoice(
     background_tasks.add_task(
         orders.notify_buyer, payload.customer_email, store_name,
         f"{store_name} received your order request. They will review it and send your invoice.", url,
+        orders.buyer_phones(entry),
     )
     db.commit()
     return {"received": True, "tracking_url": url}
@@ -1727,7 +1718,7 @@ def dismiss_store_request(
     ).with_for_update().one_or_none()
     if row is None:
         raise HTTPException(404, "Order request not found.")
-    email = row.customer_email
+    email, phones = row.customer_email, orders.buyer_phones(row)
     # Declined requests keep only what the buyer's tracking page shows.
     row.status = "declined"
     row.customer_phone = row.customer_email = row.delivery_address = row.reference_photo = None
@@ -1735,7 +1726,7 @@ def dismiss_store_request(
     store_name = owner.business_name or owner.name or "The seller"
     background_tasks.add_task(
         orders.notify_buyer, email, store_name, f"{store_name} could not take this order request.",
-        orders.tracking_url(row.tracking_token),
+        orders.tracking_url(row.tracking_token), phones,
     )
     db.commit()
 
@@ -1855,6 +1846,7 @@ def update_order_progress(
         )
     background_tasks.add_task(
         orders.notify_buyer, row.customer_email, store_name, message, orders.tracking_url(row.tracking_token),
+        orders.buyer_phones(row),
     )
     db.commit()
     return _order_out(row, invoice)

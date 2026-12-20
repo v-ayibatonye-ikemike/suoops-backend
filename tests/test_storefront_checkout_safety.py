@@ -267,18 +267,25 @@ def test_phone_request_is_private_and_dismissible(client, manual_store, monkeypa
     assert client.get(INBOX).json()["total"] == 0
 
 
-def test_request_alert_falls_back_to_verified_seller_phone(client, db_session, manual_store, monkeypatch):
+def test_request_alert_uses_whatsapp_only_inside_the_free_window(client, db_session, manual_store, monkeypatch):
     owner, _, payload, notify = manual_store
     owner.phone_verified = True
     db_session.commit()
-    notify.return_value = False
     send = Mock(return_value=True)
+    open_chats: set[str] = set()
     monkeypatch.setattr(settings, "WHATSAPP_API_KEY", "test")
     monkeypatch.setattr("app.bot.whatsapp_client.WhatsAppClient.send_text", send)
+    monkeypatch.setattr("app.bot.conversation_window.is_window_open", lambda phone: phone in open_chats)
     assert client.post(REQUESTS, json=payload).status_code == 201
+    send.assert_not_called()
+    assert notify.call_args_list[0].args[0] == owner.email
+    notify.reset_mock()
+    open_chats.add(owner.phone.lstrip("+"))
+    assert client.post(REQUESTS, json={**payload, "customer_email": "second@example.com"}).status_code == 201
     send.assert_called_once()
-    assert send.call_args.args[0] == owner.phone
+    assert send.call_args.args[0] == owner.phone.lstrip("+")
     assert "No payment has been made" in send.call_args.args[1]
+    assert owner.email not in [call.args[0] for call in notify.call_args_list]
 
 
 def test_request_checks_contact_stock_price_and_payment_mode(client, db_session, manual_store):

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 import secrets
 from collections import defaultdict
 
@@ -117,8 +118,38 @@ def steps(request: StorefrontRequest, invoice: Invoice | None) -> list[dict]:
     ]
 
 
-def notify_buyer(email: str | None, store_name: str, message: str, url: str | None) -> None:
-    """Best-effort email; the tracking link stays the source of truth."""
+TRACK_CODE = re.compile(r"\bTRK-([A-Za-z0-9_-]{20,64})")
+TRACK_WORDS = {"track", "track order", "my order", "order status"}
+
+
+def whatsapp_if_open(phone: str | None, text: str) -> bool:
+    """Send a free-form WhatsApp message only inside the free 24-hour window."""
+    from app.bot.conversation_window import is_window_open
+    from app.bot.whatsapp_client import WhatsAppClient
+
+    digits = WhatsAppClient._clean_recipient(phone) if phone else None
+    if not digits or not settings.WHATSAPP_API_KEY:
+        return False
+    if not (is_window_open(digits) or is_window_open(f"+{digits}")):
+        return False
+    try:
+        return bool(WhatsAppClient(settings.WHATSAPP_API_KEY).send_text(digits, text))
+    except Exception:  # noqa: BLE001 - a failed chat message falls back to email
+        logger.exception("Order WhatsApp update failed")
+        return False
+
+
+def buyer_phones(request: StorefrontRequest) -> tuple[str | None, ...]:
+    return (request.whatsapp_updates_to, request.customer_phone)
+
+
+def notify_buyer(
+    email: str | None, store_name: str, message: str, url: str | None, phones: tuple[str | None, ...] = (),
+) -> None:
+    """WhatsApp when the buyer's free window is open, otherwise best-effort email."""
+    chat = f"{message}\n\nTrack your order: {url}\nReply TRACK anytime for an update." if url else message
+    if any(whatsapp_if_open(phone, chat) for phone in dict.fromkeys(p for p in phones if p)):
+        return
     if not email:
         return
     from app.utils.smtp import EmailOutcomeUnknown, send_smtp_email
@@ -132,11 +163,60 @@ def notify_buyer(email: str | None, store_name: str, message: str, url: str | No
         logger.exception("Order update email failed")
 
 
-def notify_seller(email: str | None, phone: str | None, subject: str, message: str) -> bool:
-    """Email the business, falling back to its verified WhatsApp number."""
+def _status_line(db, request: StorefrontRequest) -> str:
+    from app.models.models import User
+
+    owner = db.get(User, request.user_id)
+    name = (owner.business_name or owner.name) if owner else "the seller"
+    current = stage(request, request.invoice)
+    due = payable(request, request.invoice)
+    line = f"*{name}*: {label(current, request.fulfilment_method)}"
+    if due is not None:
+        line += f"\nPay: {settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}"
+    return f"{line}\nTrack: {tracking_url(request.tracking_token)}"
+
+
+def handle_buyer_message(db, sender: str, text: str) -> str | None:
+    """Reply to a buyer's tracking code or TRACK request; ``None`` lets the normal bot handle it."""
+    from sqlalchemy import func, or_
+
     from app.bot.whatsapp_client import WhatsAppClient
+
+    digits = WhatsAppClient._clean_recipient(sender)
+    if not digits:
+        return None
+    match = TRACK_CODE.search(text)
+    if match:
+        request = db.query(StorefrontRequest).filter_by(tracking_token=match.group(1)).one_or_none()
+        if request is None:
+            return "We couldn't find that order. Open the tracking link from the store and try again."
+        request.whatsapp_updates_to = digits
+        db.commit()
+        return (
+            "You'll get updates for this order here while we're chatting.\n\n"
+            f"{_status_line(db, request)}\n\nReply TRACK anytime for an update."
+        )
+    if " ".join(text.lower().split()) not in TRACK_WORDS:
+        return None
+    req = StorefrontRequest
+    rows = (
+        db.query(req).filter(
+            or_(req.whatsapp_updates_to == digits, req.customer_phone == f"+{digits}"),
+            req.status != "declined", func.coalesce(req.fulfilment_status, "") != "completed",
+        ).order_by(req.id.desc()).limit(3).all()
+    )
+    if not rows:
+        return None
+    return "\n\n".join(_status_line(db, row) for row in rows) + "\n\nReply TRACK anytime for an update."
+
+
+
+def notify_seller(email: str | None, phone: str | None, subject: str, message: str) -> bool:
+    """WhatsApp the business inside its free 24-hour window, otherwise email it."""
     from app.utils.smtp import EmailOutcomeUnknown, send_smtp_email
 
+    if whatsapp_if_open(phone, message):
+        return True
     if email:
         try:
             if send_smtp_email(email, subject, None, message):
@@ -145,8 +225,6 @@ def notify_seller(email: str | None, phone: str | None, subject: str, message: s
             return True
         except Exception:  # noqa: BLE001
             logger.exception("Seller email failed")
-    if phone and settings.WHATSAPP_API_KEY:
-        return bool(WhatsAppClient(settings.WHATSAPP_API_KEY).send_text(phone, message))
     return False
 
 
@@ -184,12 +262,12 @@ def send_reminders(db, now: dt.datetime) -> dict[str, int]:
     ).limit(200).all()
     for row in due_soon:
         row.reminder_sent_at = now
-        if row.invoice is None or row.invoice.status == "cancelled" or not row.customer_email:
+        if row.invoice is None or row.invoice.status == "cancelled":
             continue
         when = _aware(row.needed_by).astimezone(_lagos()).strftime("%a %d %b, %I:%M %p")
         notify_buyer(row.customer_email, store_name(row.user_id),
                      f"Reminder: your order with {store_name(row.user_id)} is due {when} (Lagos time).",
-                     tracking_url(row.tracking_token))
+                     tracking_url(row.tracking_token), buyer_phones(row))
         stats["due_soon"] += 1
 
     for row in open_orders.filter(req.followup_sent_at.is_(None)).limit(500).all():
@@ -197,12 +275,10 @@ def send_reminders(db, now: dt.datetime) -> dict[str, int]:
         if due is None or _aware(due.created_at) > now - dt.timedelta(hours=48):
             continue
         row.followup_sent_at = now
-        if not row.customer_email:
-            continue
         pay = f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}"
         notify_buyer(row.customer_email, store_name(row.user_id),
                      f"Your invoice from {store_name(row.user_id)} for ₦{due.amount:,.2f} is still unpaid. "
-                     f"Pay here: {pay}", tracking_url(row.tracking_token))
+                     f"Pay here: {pay}", tracking_url(row.tracking_token), buyer_phones(row))
         stats["unpaid"] += 1
 
     waiting: dict[int, list[StorefrontRequest]] = defaultdict(list)
