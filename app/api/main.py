@@ -15,6 +15,7 @@ from app.api.rate_limit import increment_rate_limit_exceeded, limiter
 from app.api.routes_admin import router as admin_router
 from app.api.routes_admin_auth import router as admin_auth_router
 from app.api.routes_admin_integrity import router as admin_integrity_router
+from app.api.routes_admin_share import router as admin_share_router
 from app.api.routes_ai import router as ai_router
 from app.api.routes_analytics import router as analytics_router
 from app.api.routes_auth import router as auth_router
@@ -265,6 +266,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_auth_router, tags=["admin-auth"])
     app.include_router(admin_router)
     app.include_router(admin_integrity_router)
+    app.include_router(admin_share_router)
     app.include_router(health_router)
 
     return app

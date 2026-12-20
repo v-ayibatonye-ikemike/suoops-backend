@@ -528,6 +528,18 @@ including part payments by name. It records nothing; the seller records each
 payment with the credit text as `source_text`, and a fingerprint stops the same
 transfer being recorded twice.
 
+#### Social share metrics
+
+`GET /admin/metrics/share?period=week|month|half|year&which=last|current`
+(`app/api/routes_admin_share.py`) returns the numbers for a branded closing image:
+businesses that joined, total and active businesses, invoices created, value of
+invoices paid, storefront orders (requests plus paid online orders), expenses
+tracked (unflagged) and receipts issued. Periods follow Lagos time; `last` is the
+most recent completed week (Monday start), month, half-year (H1/H2) or year, and
+`current` runs to now. Test and flagged accounts are excluded from every number,
+and SuoOps earnings are never returned. The admin app renders the images at
+`/admin/metrics/share` (square, Story and wide; carousels for half-year and year).
+
 #### Automatic merchant routing
 
 Set `ESCROW_TRUSTED_COLLECTOR_PROVIDER=flutterwave` to opt in to trust-based
