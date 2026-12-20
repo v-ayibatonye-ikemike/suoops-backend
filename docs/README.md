@@ -500,6 +500,17 @@ the submitted first and last names. A middle name already on the profile must
 match the bank. The saved bank name must match a fresh lookup; provider identity
 checks and reviewer approval still apply. Companies require a company account.
 
+#### Transfer references
+
+Every invoice has `payment_reference` (`SUO-` plus its id in Crockford base 32,
+at least four characters; see `app/utils/payment_reference.py`), returned on
+merchant invoices and on the public invoice for revenue invoices. The payment page
+asks buyers to add it to their transfer description. Invoice search
+(`GET /invoices/?search=`) recognises a reference anywhere in the text, so a seller
+can paste a whole bank narration; matching is limited to the seller's invoices and
+tolerates case, spaces, punctuation and O/I/L typed for 0/1. The reference only
+helps sellers find invoices; confirming payment stays a seller decision.
+
 #### Automatic merchant routing
 
 Set `ESCROW_TRUSTED_COLLECTOR_PROVIDER=flutterwave` to opt in to trust-based

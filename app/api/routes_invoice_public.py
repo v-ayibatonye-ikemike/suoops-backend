@@ -144,6 +144,8 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
         "due_date": invoice.due_date,
         "created_at": invoice.created_at,
         "paid_at": invoice.paid_at,
+        "payment_reference": getattr(invoice, "payment_reference", None)
+        if getattr(invoice, "invoice_type", "revenue") == "revenue" else None,
         "payment_confirmation": payment_confirmation(invoice, db),
         "tracking_url": _tracking_url(invoice, db),
         "customer_name": customer_name,

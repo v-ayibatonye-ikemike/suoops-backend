@@ -125,6 +125,7 @@ class InvoiceOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     online_fee_kobo: int | None = None
     display_number: str | None = None
+    payment_reference: str | None = None
 
     invoice_id: str
     amount: Decimal
@@ -256,6 +257,7 @@ class InvoiceLinePublicOut(BaseModel):
 class InvoicePublicOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     display_number: str | None = None
+    payment_reference: str | None = None
     cards_available: bool = False
 
     invoice_id: str

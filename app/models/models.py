@@ -190,6 +190,13 @@ class Invoice(Base):
         """Presentation only. Links and provider references still require invoice_id."""
         return f"INV-{self.id:06d}" if self.id is not None else self.invoice_id
 
+    @property
+    def payment_reference(self) -> str | None:
+        """Short code buyers add to a bank transfer description so the seller can match it."""
+        from app.utils.payment_reference import encode
+
+        return encode(self.id) if self.id is not None else None
+
     source_message_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
     issuer_id: Mapped[int] = mapped_column(ForeignKey("user.id"))  # type: ignore
     customer_id: Mapped[int] = mapped_column(ForeignKey("customer.id"), index=True)  # type: ignore
