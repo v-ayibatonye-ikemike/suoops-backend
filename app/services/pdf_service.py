@@ -14,6 +14,7 @@ from reportlab.pdfgen import canvas
 
 from app.core.config import settings
 from app.models.models import Invoice
+from app.services.payment_provenance import LABELS, payment_confirmation
 from app.services.pdf_document import document_data, render_document
 from app.utils.invoice_money import display_value, invoice_symbol
 
@@ -183,6 +184,7 @@ class PDFService:
 
                 # Determine currency symbol from invoice
                 currency_symbol = invoice_symbol(invoice)
+                confirmation = payment_confirmation(invoice)
 
                 html_str = template.render(
                     invoice=invoice,
@@ -195,6 +197,8 @@ class PDFService:
                     is_receipt=True,
                     created_by_name=created_by_name,
                     confirmed_by_name=confirmed_by_name,
+                    payment_confirmation=confirmation,
+                    payment_confirmation_label=LABELS.get(confirmation or ""),
                     currency_symbol=currency_symbol,
                 )
                 pdf_bytes = _pdf_pool.submit(_weasy_render, html_str).result(timeout=_PDF_TIMEOUT)

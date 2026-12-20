@@ -708,6 +708,9 @@ def verify_invoice(invoice_id: str, db: DbDep):
 
     escrow = db.query(StorefrontOrderEscrow).filter(StorefrontOrderEscrow.invoice_id == invoice.id).first()
     fulfilment_status, fulfilment_label = _fulfilment(escrow)
+    from app.services.payment_provenance import LABELS, payment_confirmation
+
+    confirmation = payment_confirmation(invoice, db)
 
     return schemas.InvoiceVerificationOut(
         invoice_id=invoice_id,
@@ -722,6 +725,8 @@ def verify_invoice(invoice_id: str, db: DbDep):
         created_at=invoice.created_at,
         verified_at=datetime.now(timezone.utc),
         authentic=True,
+        payment_confirmation=confirmation,
+        payment_confirmation_label=LABELS.get(confirmation or ""),
     )
 
 

@@ -342,7 +342,10 @@ class InvoiceCreationMixin:
             if settle_paid:
                 self._prepare_paid_sale(invoice, created_by_user_id or issuer_id)
             if invoice_type == "revenue" and consume_balance:
-                self.deduct_invoice_balance(issuer_id, amount=invoice.amount, paid_count=paid_count or 0, commit=False)
+                self.deduct_invoice_balance(
+                    issuer_id, amount=invoice.amount, paid_count=paid_count or 0, commit=False,
+                    reference=invoice.invoice_id,
+                )
             if invoice_type == "revenue" and data.get("queue_whatsapp_delivery") and customer.phone:
                 from app.services.invoice_whatsapp import queue_invoice_delivery
 

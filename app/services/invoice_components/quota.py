@@ -87,6 +87,7 @@ class InvoiceQuotaMixin:
 
     def deduct_invoice_balance(
         self, issuer_id: int, amount=None, *, paid_count: int = 0, commit: bool = True,
+        reference: str | None = None, kind: str = "invoice_fee",
     ) -> None:
         """Charge atomically, optionally inside the invoice transaction."""
         fee = platform_fee_kobo(amount, channel="manual", paid_count=paid_count)
@@ -113,6 +114,10 @@ class InvoiceQuotaMixin:
                 balance=self._wallet_kobo(user),
                 pack_price=WALLET_TOPUP_TIERS[0],
             )
+        from app.models.integrity_models import WalletEntry
+
+        # The bulk UPDATE bypasses the ORM flush listener, so record the debit here.
+        self.db.add(WalletEntry(user_id=issuer_id, amount_kobo=-fee, kind=kind, reference=reference))
         if commit:
             self.db.commit()
             self._sync_wallet_balance(user)

@@ -478,8 +478,12 @@ def credit_user_wallet(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
-    before_kobo = int(getattr(user, "wallet_balance_kobo", 0) or 0)
-    user.wallet_balance_kobo = before_kobo + int(payload.amount_naira) * 100
+    from app.models.integrity_models import adjust
+
+    adjust(
+        user, int(payload.amount_naira) * 100, "admin_credit",
+        note=(payload.reason or "")[:255] or None, admin_id=admin_user.id,
+    )
     db.commit()
 
     log_audit_event(
@@ -1448,8 +1452,11 @@ def onboard_sme(
     # send invoices right away. Everything else is free under the 3% model.
     CONCIERGE_WALLET_KOBO = 50000  # ₦500
     wallet_credited = False
-    if int(getattr(user, "wallet_balance_kobo", 0) or 0) < CONCIERGE_WALLET_KOBO:
-        user.wallet_balance_kobo = CONCIERGE_WALLET_KOBO
+    current_kobo = int(getattr(user, "wallet_balance_kobo", 0) or 0)
+    if current_kobo < CONCIERGE_WALLET_KOBO:
+        from app.models.integrity_models import adjust
+
+        adjust(user, CONCIERGE_WALLET_KOBO - current_kobo, "concierge_credit", admin_id=admin_user.id)
         wallet_credited = True
 
     db.commit()

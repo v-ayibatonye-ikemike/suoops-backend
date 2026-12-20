@@ -264,6 +264,8 @@ class InvoicePublicOut(BaseModel):
     account_number: str | None = None
     account_name: str | None = None
     paid_at: dt.datetime | None = None
+    # suoops | business | under_review; None until paid. See services/payment_provenance.
+    payment_confirmation: str | None = None
     # True when the issuer has an active Paystack subaccount (can be paid online).
     online_payments_enabled: bool = False
     usdt_checkout_available: bool = False
@@ -315,7 +317,10 @@ class InvoiceVerificationOut(BaseModel):
     fulfilment_label: str | None = None  # human-readable
     created_at: dt.datetime
     verified_at: dt.datetime
+    # The document is genuine; payment_confirmation says who confirmed payment.
     authentic: bool = True
+    payment_confirmation: str | None = None
+    payment_confirmation_label: str | None = None
 
     @field_serializer("amount")
     def _serialize_amount(self, value: Decimal) -> str:

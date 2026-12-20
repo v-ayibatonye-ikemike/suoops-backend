@@ -196,7 +196,9 @@ def verify_business_cac(
         except (BusinessNameMismatch, InvalidCACError, ServiceUnavailableError):
             db.commit()
             raise
-        user.wallet_balance_kobo = balance - fee
+        from app.models.integrity_models import adjust
+
+        adjust(user, -fee, "cac_lookup", note=f"RC {identifier}"[:255])
         if not (
             profile.cac_verified and profile.cac_verified_at and profile.rc_number == identifier
             and business_names_match(profile.cac_registered_name, match.record.name)

@@ -461,6 +461,33 @@ They require courier delivery plus the inspection window, or buyer confirmation.
 Overdue undelivered/unconfirmed bookings enter the existing admin-review flow.
 No schema migration or delivery/outreach flag enablement is part of this change.
 
+### Wallet ledger and financial integrity
+
+Every wallet balance change is recorded in the append-only `wallet_entry` table
+(migration `20261220_wallet_ledger`, which records each existing balance as an
+opening entry). Change balances only with
+`app.models.integrity_models.adjust(user, delta_kobo, kind, reference=...)`.
+A `(kind, reference)` pair is unique, so a payment reference cannot credit a
+wallet twice and an invoice cannot be fee-charged twice under one kind. An ORM
+balance change made without `adjust` is still recorded, as `unattributed`, and
+raises an alert. Bulk SQL updates bypass the ORM and must add their own entry,
+as `deduct_invoice_balance` does.
+
+The `integrity.reconcile` task runs daily at 05:30 UTC. It checks that balances
+equal their ledger, top-up credits match verified Paystack payments (and that
+verified top-ups were credited), and recorded manual invoice fees equal their
+wallet debits. It also flags unattributed changes and negative balances, then
+emails counts only to support@suoops.com. Review alerts under **Admin > Fraud >
+Financial integrity**. Only super-admins can resolve alerts or run the check on
+demand, and every resolution needs a note. Resolving wallet drift accepts the
+current balance with an audited `reconciliation_adjustment` entry; correct a
+wrong balance with an admin credit first. Findings that recur reopen.
+
+Receipts, QR verification and the public invoice API report
+`payment_confirmation`: `suoops` (a provider verified the money: online
+invoices, Bitnob checkouts and charged storefront escrow), `business` (the
+business recorded it; SuoOps did not process it) or `under_review`.
+
 ### Dependency security checks
 
 The dependency scan workflow fails on both known vulnerabilities and scanner

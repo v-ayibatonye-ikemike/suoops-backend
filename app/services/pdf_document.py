@@ -125,7 +125,14 @@ def render_document(invoice, url, qr, logo=None, paid_at=None):
     story.append(KeepTogether([Spacer(1, 10), table(totals, [width - 235, 235]), Spacer(1, 28),
                                table([[picture(qr, 78), action]], [95, width - 95],
                                      [("LINEABOVE", (0, 0), (-1, 0), .6, rule)])]))
-    for field, label in [("created_by", "Prepared by"), ("status_updated_by", "Confirmed by")]:
+    from app.services.payment_provenance import LABELS, payment_confirmation
+
+    confirmation = payment_confirmation(invoice) if receipt else None
+    if confirmation:
+        story.append(text(LABELS[confirmation], 10, ink, True))
+    recorded = confirmation in ("business", "under_review")
+    confirmer = "Recorded by" if recorded else "Confirmed by"
+    for field, label in [("created_by", "Prepared by"), ("status_updated_by", confirmer)]:
         if field == "status_updated_by" and not receipt:
             continue
         name = getattr(getattr(invoice, field, None), "name", None)

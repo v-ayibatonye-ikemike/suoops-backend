@@ -13,6 +13,7 @@ from app.db.session import get_db
 from app.models import models, schemas
 from app.services import exchange_rate, invoice_pdf_share, usd_checkout
 from app.services.invoice_service import build_invoice_service
+from app.services.payment_provenance import payment_confirmation
 from app.storage.s3_client import s3_client
 from app.utils.invoice_assets import checkout_assets, reserved_asset
 from app.utils.invoice_delivery import hide_merchant_bank, invoice_has_contact, is_online_only
@@ -129,6 +130,7 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
         "due_date": invoice.due_date,
         "created_at": invoice.created_at,
         "paid_at": invoice.paid_at,
+        "payment_confirmation": payment_confirmation(invoice, db),
         "customer_name": customer_name,
         "business_name": getattr(issuer, "business_name", None),
         **public_verification(issuer),

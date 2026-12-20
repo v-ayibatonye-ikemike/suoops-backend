@@ -268,7 +268,9 @@ class InvoiceStatusMixin:
             )
         ):
             self.enforce_quota(issuer_id, "revenue", amount=invoice.amount)
-            self.deduct_invoice_balance(issuer_id, amount=invoice.amount)
+            self.deduct_invoice_balance(
+                issuer_id, amount=invoice.amount, reference=invoice.invoice_id, kind="invoice_fee_on_confirm",
+            )
 
         invoice.status = status
 

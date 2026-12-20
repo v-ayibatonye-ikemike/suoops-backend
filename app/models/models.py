@@ -1111,3 +1111,7 @@ class SocialPost(Base):
 
     product: Mapped[Product] = relationship("Product")  # type: ignore
     user: Mapped[User] = relationship("User")  # type: ignore
+
+
+# Registers the wallet ledger, integrity alerts and their flush listener with every model import.
+from app.models import integrity_models  # noqa: E402,F401

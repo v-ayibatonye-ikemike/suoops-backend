@@ -544,7 +544,9 @@ def _handle_paystack_invoice_pack(payload: dict, db: Session, signature: str | N
     # Credit the prepaid wallet with the purchased top-up.
     old_balance = getattr(user, "invoice_balance", 0)
     if wallet_credit_kobo > 0:
-        user.wallet_balance_kobo = int(getattr(user, "wallet_balance_kobo", 0) or 0) + wallet_credit_kobo
+        from app.models.integrity_models import adjust
+
+        adjust(user, wallet_credit_kobo, "topup", reference=reference)
 
     if pro_days > 0:
         from app.utils.feature_gate import grant_pro_features

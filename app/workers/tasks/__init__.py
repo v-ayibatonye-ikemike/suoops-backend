@@ -39,6 +39,7 @@ from .growth_tasks import (
     send_payment_upsells,
     send_weekly_free_summary,
 )
+from .integrity_tasks import reconcile_financial_integrity
 from .maintenance_tasks import (
     cleanup_stale_webhooks,
     delete_inactive_accounts,
@@ -78,6 +79,7 @@ from .welcome_tasks import (
 )
 
 __all__ = [
+    "reconcile_financial_integrity",
     "refresh_merchants",
     # PDF tasks
     "generate_invoice_pdf_async",
