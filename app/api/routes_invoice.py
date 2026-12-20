@@ -627,6 +627,19 @@ def _payment_actor(db: Session, invoice_id: str, current_user_id: int, data_owne
     return invoice
 
 
+class MatchTransfersIn(BaseModel):
+    text: str = Field(min_length=1, max_length=50000)
+
+
+@router.post("/match-transfers")
+@limiter.limit("20/minute")
+def match_transfers(request: Request, payload: MatchTransfersIn, data_owner_id: DataOwnerDep, db: DbDep) -> dict:
+    """Suggest which unpaid invoice each pasted bank credit pays. Nothing is recorded here."""
+    from app.services.transfer_matching import match_credits
+
+    return match_credits(db, data_owner_id, payload.text)
+
+
 @router.get("/{invoice_id}/payments")
 def list_invoice_payments(invoice_id: str, data_owner_id: DataOwnerDep, db: DbDep) -> list[dict]:
     from app.services.invoice_payments import list_payments

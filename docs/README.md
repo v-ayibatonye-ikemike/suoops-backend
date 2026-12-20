@@ -511,6 +511,23 @@ can paste a whole bank narration; matching is limited to the seller's invoices a
 tolerates case, spaces, punctuation and O/I/L typed for 0/1. The reference only
 helps sellers find invoices; confirming payment stays a seller decision.
 
+#### Part payments and matching transfers
+
+Manual NGN invoices (not online, crypto or USD checkout) can be paid in parts.
+`POST /invoices/{id}/payments` records money received (`app/services/invoice_payments.py`);
+it updates `amount_paid`, and the payment that clears `balance_due` marks the invoice
+paid through the normal status flow (receipt, stock, revenue). Part-paid invoices
+stay `pending`, reminders ask only for the balance, and the public pay page shows
+the balance and hides online options. Payments can be removed while the invoice is open.
+
+`POST /invoices/match-transfers` takes pasted bank alerts, a bank app list or a CSV
+statement and suggests the unpaid invoice for each money-in amount
+(`app/services/transfer_matching.py`): a `SUO-` reference first, then a unique
+amount (preferring the payer's name), otherwise a short list to choose from,
+including part payments by name. It records nothing; the seller records each
+payment with the credit text as `source_text`, and a fingerprint stops the same
+transfer being recorded twice.
+
 #### Automatic merchant routing
 
 Set `ESCROW_TRUSTED_COLLECTOR_PROVIDER=flutterwave` to opt in to trust-based

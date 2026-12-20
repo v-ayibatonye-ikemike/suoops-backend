@@ -173,6 +173,7 @@ def test_is_valid_phone():
 def _mk_inv_obj(amount, due_days_overdue):
     inv = MagicMock()
     inv.amount = amount
+    inv.balance_due = amount
     inv.due_date = datetime.now(timezone.utc) - timedelta(days=due_days_overdue)
     return inv
 
@@ -212,6 +213,7 @@ def test_format_customer_reminder_all_tiers(base_url):
     inv = MagicMock()
     inv.invoice_id = "INV-1"
     inv.amount = 5000
+    inv.balance_due = 5000
     inv.due_date = datetime.now(timezone.utc)
     inv.customer = MagicMock()
     inv.customer.name = "Chidi Umeh"
