@@ -33,6 +33,15 @@ def _usd_estimate(amount: Decimal) -> str | None:
     return str((Decimal(str(amount)) / observation.rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
+def _tracking_url(invoice, db: Session | None) -> str | None:
+    from app.services.storefront_orders import tracking_url
+
+    if db is None or getattr(invoice, "id", None) is None:
+        return None
+    token = db.query(models.StorefrontRequest.tracking_token).filter_by(invoice_id=invoice.id).scalar()
+    return tracking_url(token)
+
+
 def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[str, object]:
     customer_name = getattr(invoice.customer, "name", None) if invoice.customer else None
     lines_data = [
@@ -131,6 +140,7 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
         "created_at": invoice.created_at,
         "paid_at": invoice.paid_at,
         "payment_confirmation": payment_confirmation(invoice, db),
+        "tracking_url": _tracking_url(invoice, db),
         "customer_name": customer_name,
         "business_name": getattr(issuer, "business_name", None),
         **public_verification(issuer),

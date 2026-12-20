@@ -266,6 +266,8 @@ class InvoicePublicOut(BaseModel):
     paid_at: dt.datetime | None = None
     # suoops | business | under_review; None until paid. See services/payment_provenance.
     payment_confirmation: str | None = None
+    # Buyer's order status link when the invoice came from a storefront request.
+    tracking_url: str | None = None
     # True when the issuer has an active Paystack subaccount (can be paid online).
     online_payments_enabled: bool = False
     usdt_checkout_available: bool = False

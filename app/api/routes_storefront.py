@@ -13,9 +13,9 @@ import io
 import logging
 import re
 from collections import OrderedDict
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote_plus
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -32,6 +32,7 @@ from app.models import models
 from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
+from app.services import storefront_orders as orders
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
 from app.services.merchant_payment_policy import merchant_verified, public_verification
@@ -246,10 +247,23 @@ class StoreRequestIn(StoreCart):
     reference_photo: str | None = Field(default=None, max_length=600_000)
     customer_phone: str | None = Field(default=None, max_length=24)
     expected_total_kobo: int = Field(gt=0)
+    fulfilment_method: Literal["pickup", "delivery"] | None = None
+    needed_by: datetime | None = None
 
     @model_validator(mode="after")
     def validate_contact(self) -> StoreRequestIn:
         from app.bot.whatsapp_client import WhatsAppClient
+
+        if self.fulfilment_method == "pickup":
+            self.delivery_address = None
+        elif self.fulfilment_method == "delivery" and not self.delivery_address:
+            raise ValueError("Enter your delivery address.")
+        if self.needed_by is not None:
+            if self.needed_by.tzinfo is None:
+                raise ValueError("Send the needed-by time with its timezone.")
+            now = datetime.now(timezone.utc)
+            if not now - timedelta(minutes=5) <= self.needed_by <= now + timedelta(days=180):
+                raise ValueError("Choose a needed-by time within the next 6 months.")
 
         if self.customer_phone:
             digits = WhatsAppClient._clean_recipient(self.customer_phone)
@@ -1578,8 +1592,12 @@ def request_store_invoice(
     if owner.online_payments_active:
         raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
     lines, total, products = _price_cart(db, owner, payload)
-    if payload.delivery_address and all(p.fulfilment_type in ("service", "digital") for p in products.values()):
+    physical = any(p.fulfilment_type not in ("service", "digital") for p in products.values())
+    if payload.delivery_address and not physical:
         raise HTTPException(422, "A delivery address is not needed for this order.")
+    if payload.fulfilment_method and not physical:
+        raise HTTPException(422, "Pickup or delivery is not needed for this order.")
+    method = (payload.fulfilment_method or ("delivery" if payload.delivery_address else "pickup")) if physical else None
     if total < MIN_SALE_NAIRA:
         raise HTTPException(422, f"Minimum order is ₦{MIN_SALE_NAIRA}.")
     if total * 100 != payload.expected_total_kobo:
@@ -1590,21 +1608,38 @@ def request_store_invoice(
     pending = models.StorefrontRequest
     contact = dict(
         user_id=owner.id, customer_phone=payload.customer_phone or None, customer_email=payload.customer_email,
-        delivery_address=payload.delivery_address,
+        delivery_address=payload.delivery_address, fulfilment_method=method, status="pending",
     )
     recent = db.query(pending).filter_by(**contact).filter(
         pending.created_at >= models.utcnow() - timedelta(minutes=5),
     )
-    if any(row.lines == snapshot and row.reference_photo == photo for row in recent):
-        return {"received": True}
-    entry = pending(**contact, customer_name=payload.customer_name, amount=total, lines=snapshot, reference_photo=photo)
+    for row in recent:
+        if row.lines == snapshot and row.reference_photo == photo and _same_time(row.needed_by, payload.needed_by):
+            return {"received": True, "tracking_url": orders.tracking_url(row.tracking_token)}
+    entry = pending(
+        **contact, customer_name=payload.customer_name, amount=total, lines=snapshot, reference_photo=photo,
+        needed_by=payload.needed_by, tracking_token=orders.new_token(),
+    )
     db.add(entry)
     db.flush()
+    url = orders.tracking_url(entry.tracking_token)
+    store_name = owner.business_name or owner.name or "the seller"
     background_tasks.add_task(
         _notify_order_request, owner.email, owner.phone if owner.phone_verified else None, entry.id, total,
     )
+    background_tasks.add_task(
+        orders.notify_buyer, payload.customer_email, store_name,
+        f"{store_name} received your order request. They will review it and send your invoice.", url,
+    )
     db.commit()
-    return {"received": True}
+    return {"received": True, "tracking_url": url}
+
+
+def _same_time(stored: datetime | None, requested: datetime | None) -> bool:
+    if stored is None or requested is None:
+        return stored is requested
+    stored = stored if stored.tzinfo else stored.replace(tzinfo=timezone.utc)
+    return stored == requested
 
 
 @router.get("/storefront/requests")
@@ -1614,7 +1649,7 @@ def list_store_requests(
 ) -> dict:
     response.headers["Cache-Control"] = "private, no-store"
     pending = models.StorefrontRequest
-    query = db.query(pending).filter_by(user_id=data_owner_id)
+    query = db.query(pending).filter_by(user_id=data_owner_id, status="pending")
     rows = (
         query.add_columns(pending.reference_photo.is_not(None))
         .order_by(pending.id.desc()).offset(offset).limit(limit).all()
@@ -1627,6 +1662,8 @@ def list_store_requests(
                 "customer_name": row.customer_name, "customer_phone": row.customer_phone,
                 "customer_email": row.customer_email,
                 "delivery_address": row.delivery_address,
+                "fulfilment_method": row.fulfilment_method,
+                "needed_by": _iso(row.needed_by),
                 "has_photo": has_photo,
                 "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
             }
@@ -1650,13 +1687,168 @@ def request_photo(
 
 @router.delete("/storefront/requests/{request_id}", status_code=204)
 def dismiss_store_request(
-    request_id: int, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
-    db: Annotated[Session, Depends(get_db)],
+    request_id: int, background_tasks: BackgroundTasks,
+    data_owner_id: Annotated[int, Depends(get_data_owner_id)], db: Annotated[Session, Depends(get_db)],
 ):
-    removed = db.query(models.StorefrontRequest).filter_by(id=request_id, user_id=data_owner_id).delete()
-    if not removed:
+    row = db.query(models.StorefrontRequest).filter_by(
+        id=request_id, user_id=data_owner_id, status="pending",
+    ).with_for_update().one_or_none()
+    if row is None:
         raise HTTPException(404, "Order request not found.")
+    email = row.customer_email
+    # Declined requests keep only what the buyer's tracking page shows.
+    row.status = "declined"
+    row.customer_phone = row.customer_email = row.delivery_address = row.reference_photo = None
+    owner = db.get(models.User, data_owner_id)
+    store_name = owner.business_name or owner.name or "The seller"
+    background_tasks.add_task(
+        orders.notify_buyer, email, store_name, f"{store_name} could not take this order request.",
+        orders.tracking_url(row.tracking_token),
+    )
     db.commit()
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+
+
+def _active_orders(db: Session, owner_id: int):
+    req = models.StorefrontRequest
+    return (
+        db.query(req, models.Invoice).join(models.Invoice, models.Invoice.id == req.invoice_id)
+        .filter(
+            req.user_id == owner_id, req.status == "invoiced", models.Invoice.status != "cancelled",
+            func.coalesce(req.fulfilment_status, "") != "completed",
+        )
+    )
+
+
+def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
+    current = orders.stage(row, invoice)
+    return {
+        "id": row.id, "customer_name": row.customer_name, "customer_phone": row.customer_phone,
+        "customer_email": row.customer_email,
+        "delivery_address": invoice.storefront_delivery_address or row.delivery_address,
+        "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
+        "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
+        "invoice_id": invoice.invoice_id, "invoice_status": invoice.status, "amount": str(invoice.amount),
+        "lines": [{"description": line["description"], "quantity": line["quantity"]} for line in row.lines],
+        "tracking_url": orders.tracking_url(row.tracking_token),
+        "next_statuses": [
+            {"status": status, "label": orders.label(status, row.fulfilment_method)}
+            for status in orders.next_statuses(row, invoice)
+        ],
+    }
+
+
+@router.get("/storefront/requests/active")
+def list_active_orders(
+    response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)], offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50),
+) -> dict:
+    """Invoiced requests still being fulfilled, soonest needed first."""
+    response.headers["Cache-Control"] = "private, no-store"
+    req = models.StorefrontRequest
+    query = _active_orders(db, data_owner_id)
+    rows = query.order_by(req.needed_by.is_(None), req.needed_by, req.id).offset(offset).limit(limit).all()
+    return {"total": query.count(), "items": [_order_out(row, invoice) for row, invoice in rows]}
+
+
+@router.get("/storefront/requests/schedule")
+def order_schedule(
+    response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Items to prepare per Lagos day: overdue days plus the next two weeks."""
+    from zoneinfo import ZoneInfo
+
+    response.headers["Cache-Control"] = "private, no-store"
+    lagos = ZoneInfo("Africa/Lagos")
+    today = datetime.now(lagos).date()
+    req = models.StorefrontRequest
+    days: dict = {}
+    for row, _invoice in _active_orders(db, data_owner_id).filter(req.needed_by.isnot(None)).limit(500):
+        due = row.needed_by if row.needed_by.tzinfo else row.needed_by.replace(tzinfo=timezone.utc)
+        day = due.astimezone(lagos).date()
+        if (day - today).days > 14:
+            continue
+        entry = days.setdefault(day, {"orders": 0, "items": {}})
+        entry["orders"] += 1
+        for line in row.lines:
+            if line.get("product_id") is not None:
+                entry["items"][line["description"]] = entry["items"].get(line["description"], 0) + line["quantity"]
+    return {"days": [
+        {
+            "date": day.isoformat(), "overdue": day < today, "orders": entry["orders"],
+            "items": [{"description": name, "quantity": qty} for name, qty in sorted(entry["items"].items())],
+        }
+        for day, entry in sorted(days.items())
+    ]}
+
+
+class OrderProgressIn(BaseModel):
+    status: Literal["preparing", "ready", "out_for_delivery", "completed"]
+
+
+@router.post("/storefront/requests/{request_id}/progress")
+def update_order_progress(
+    request_id: int, payload: OrderProgressIn, background_tasks: BackgroundTasks,
+    data_owner_id: Annotated[int, Depends(get_data_owner_id)], db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    row = db.query(models.StorefrontRequest).filter_by(
+        id=request_id, user_id=data_owner_id, status="invoiced",
+    ).with_for_update().one_or_none()
+    if row is None:
+        raise HTTPException(404, "Order not found.")
+    invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
+    if payload.status not in orders.next_statuses(row, invoice):
+        raise HTTPException(409, "This order can't move to that step. Refresh your orders.")
+    row.fulfilment_status = payload.status
+    row.fulfilment_updated_at = models.utcnow()
+    owner = db.get(models.User, data_owner_id)
+    store_name = owner.business_name or owner.name or "The seller"
+    message = f"Update from {store_name}: {orders.label(payload.status, row.fulfilment_method)}."
+    background_tasks.add_task(
+        orders.notify_buyer, row.customer_email, store_name, message, orders.tracking_url(row.tracking_token),
+    )
+    db.commit()
+    return _order_out(row, invoice)
+
+
+@public_router.get("/orders/{token}")
+@limiter.limit("60/minute")
+def track_order(
+    request: Request, token: str, response: Response, db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Buyer's private status page. Never exposes the buyer's contact details or address."""
+    from app.services.payment_provenance import payment_confirmation
+
+    if not 20 <= len(token) <= 64:
+        raise HTTPException(404, "Order not found.")
+    row = db.query(models.StorefrontRequest).filter_by(tracking_token=token).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Order not found.")
+    response.headers["Cache-Control"] = "private, no-store"
+    owner = db.get(models.User, row.user_id)
+    invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
+    current = orders.stage(row, invoice)
+    payable = invoice is not None and invoice.status in ("pending", "awaiting_confirmation")
+    return {
+        "store": {
+            "name": owner.business_name or owner.name, "slug": owner.storefront_slug,
+            "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL), "whatsapp_url": _wa_url(owner),
+        },
+        "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
+        "steps": [] if current in ("declined", "cancelled") else orders.steps(row, invoice),
+        "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
+        "created_at": _iso(row.created_at), "updated_at": _iso(row.fulfilment_updated_at),
+        "amount": str(invoice.amount if invoice else row.amount),
+        "lines": [{"description": line["description"], "quantity": line["quantity"]} for line in row.lines],
+        "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{invoice.invoice_id}" if payable else None,
+        "payment_confirmation": payment_confirmation(invoice, db) if invoice else None,
+    }
 
 
 @public_router.post("/store/{slug}/order")

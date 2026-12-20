@@ -149,6 +149,7 @@ class InvoiceCreationMixin:
         request_id = data.get("storefront_request_id")
         delivery_address = None
         reference_photo = None
+        pending = None
         if invoice_type == "revenue" and not source_message_key and request_id is None:
             existing = self._find_recent_duplicate(issuer_id, data)
             if existing is not None:
@@ -172,14 +173,13 @@ class InvoiceCreationMixin:
                 if online:
                     raise ValueError("Online payments are enabled. Ask the buyer to check out online.")
                 pending = self.db.query(models.StorefrontRequest).filter_by(
-                    id=request_id, user_id=issuer_id,
+                    id=request_id, user_id=issuer_id, status="pending",
                 ).with_for_update().one_or_none()
                 if not pending:
                     raise ValueError("This order request is no longer available. Refresh your orders.")
                 # Consume the request in the same transaction as the wallet debit.
                 delivery_address = pending.delivery_address
                 reference_photo = pending.reference_photo
-                self.db.delete(pending)
             if online:
                 consume_balance = False
         paid_count = None
@@ -326,6 +326,11 @@ class InvoiceCreationMixin:
 
             apply_review_policy(self.db, invoice)
         self.db.add(invoice)
+        if pending is not None:
+            # Keep the request so the buyer can track it; the photo now lives on the invoice.
+            pending.status = "invoiced"
+            pending.invoice = invoice
+            pending.reference_photo = None
         invoice.source_message_key = source_message_key
         try:
             if invoice_type == "expense" and data.get("purchase_order_id") is not None:

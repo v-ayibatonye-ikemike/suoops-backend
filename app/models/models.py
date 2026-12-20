@@ -754,10 +754,17 @@ class Testimonial(Base):
 
 
 class StorefrontRequest(Base):
-    """An unpaid cart, removed when dismissed or converted to a manual invoice."""
+    """A buyer's order request: pending review, invoiced (then fulfilled) or declined.
+
+    ``tracking_token`` is the buyer's private status link. Fulfilment progress is
+    set by the business; payment state comes from the linked invoice.
+    """
 
     __tablename__ = "storefront_request"
-    __table_args__ = (Index("ix_storefront_request_owner_id", "user_id", "id"),)
+    __table_args__ = (
+        Index("ix_storefront_request_owner_id", "user_id", "id"),
+        Index("ix_storefront_request_owner_status", "user_id", "status"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
@@ -769,6 +776,15 @@ class StorefrontRequest(Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(18, 2))
     lines: Mapped[list[dict]] = mapped_column(JSON)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    status: Mapped[str] = mapped_column(String(20), default="pending", server_default="pending")
+    invoice_id: Mapped[int | None] = mapped_column(ForeignKey("invoice.id", ondelete="SET NULL"))
+    fulfilment_method: Mapped[str | None] = mapped_column(String(10))
+    needed_by: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    fulfilment_status: Mapped[str | None] = mapped_column(String(20))
+    fulfilment_updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    tracking_token: Mapped[str | None] = mapped_column(String(64), unique=True)
+
+    invoice: Mapped[Invoice | None] = relationship("Invoice")
 
 
 class StorefrontStockNotification(Base):

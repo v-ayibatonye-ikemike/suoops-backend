@@ -421,11 +421,31 @@ The inbox returns `has_photo`; fetch the sanitized WebP from
 authenticated invoice after conversion.
 The seller receives an email (verified WhatsApp fallback) and can review requests
 in Customer orders. `GET /inventory/storefront/requests` lists pending requests;
-`DELETE /inventory/storefront/requests/{id}` dismisses one. No payment, inventory
-reservation, courier booking, escrow or platform fee is triggered by the request.
-Only the seller can issue a manual invoice via `POST /invoices/` with
-`storefront_request_id`; the normal wallet fee applies and the request is consumed
-in that transaction. If online payments are now on, direct the buyer to checkout.
+`DELETE /inventory/storefront/requests/{id}` declines one, clears the buyer's
+contact details, address and photo, and emails the buyer when possible. No payment,
+inventory reservation, courier booking, escrow or platform fee is triggered by the
+request. Only the seller can issue a manual invoice via `POST /invoices/` with
+`storefront_request_id`; the normal wallet fee applies and, in that transaction,
+the request becomes `invoiced` and links to the invoice. If online payments are
+now on, direct the buyer to checkout.
+
+#### Order tracking
+
+Physical requests carry `fulfilment_method` (`pickup` or `delivery`; delivery needs
+`delivery_address`; omitted values are inferred from the address). Any request
+can carry a timezone-aware `needed_by` within six months. The request response
+returns a private `tracking_url` (`/track/{token}`), also exposed as `tracking_url`
+on the public invoice. `GET /public/orders/{token}` returns the store's branding,
+stage, checklist, items, amount, needed-by time and a payment link while unpaid;
+it never returns the buyer's contact details or address. Stages are `received`,
+`invoice_sent`, `paid`, `preparing`, `ready` or `out_for_delivery`, `completed`,
+`declined` and `cancelled`. Payment comes from the invoice; the seller advances
+fulfilment forward only with `POST /inventory/storefront/requests/{id}/progress`
+(`preparing`, `ready` for pickup and service orders or `out_for_delivery`, then
+`completed`). Buyers with an email are notified at each step.
+`GET /inventory/storefront/requests/active` lists invoiced, uncancelled and
+incomplete orders, soonest needed first. `GET /inventory/storefront/requests/schedule`
+totals listed items per Lagos day for overdue days and the next 14 days.
 
 `GET /admin/storefronts` uses the public directory's SQL checks. Active, enabled,
 unflagged stores need a link, logo, description, state, online payments and a

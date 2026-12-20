@@ -1,11 +1,13 @@
 import base64
 import io
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import HTTPException
 from PIL import Image
 from pydantic import ValidationError
+from zoneinfo import ZoneInfo
 
 from app.api import routes_storefront as storefront
 from app.api import routes_webhooks as webhooks
@@ -21,6 +23,115 @@ from tests.test_store_delivery_fee import _seed_store
 
 REQUESTS = "/public/store/teststore/requests"
 INBOX = "/inventory/storefront/requests"
+ORDERS = "/inventory/storefront/requests"
+
+
+def _track(client, url):
+    return client.get("/public/orders/" + url.rsplit("/", 1)[1])
+
+
+def _invoice_request(client, monkeypatch, index=0):
+    monkeypatch.setattr(
+        "app.services.notification_service.NotificationService.send_invoice_notification",
+        AsyncMock(return_value={"email": True, "whatsapp": False}),
+    )
+    row = client.get(INBOX).json()["items"][index]
+    response = client.post("/invoices/", json={
+        "customer_name": row["customer_name"], "customer_email": row["customer_email"],
+        "amount": row["amount"], "lines": row["lines"], "storefront_request_id": row["id"],
+    })
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_buyer_tracks_a_pickup_order_through_fulfilment(client, manual_store, monkeypatch):
+    owner, _, payload, notify = manual_store
+    needed = (datetime.now(timezone.utc) + timedelta(days=2)).replace(microsecond=0)
+    payload.update(fulfilment_method="pickup", needed_by=needed.isoformat(), delivery_address="Ignored street")
+    url = client.post(REQUESTS, json=payload).json()["tracking_url"]
+    tracked = _track(client, url).json()
+    assert tracked["stage"] == "received" and tracked["store"]["name"] == owner.business_name
+    assert payload["customer_email"] not in str(tracked) and "Ignored" not in str(tracked)
+    row = client.get(INBOX).json()["items"][0]
+    assert row["fulfilment_method"] == "pickup" and row["delivery_address"] is None
+    assert datetime.fromisoformat(row["needed_by"]) == needed
+
+    invoice = _invoice_request(client, monkeypatch)
+    tracked = _track(client, url).json()
+    assert tracked["stage"] == "invoice_sent" and tracked["pay_url"].endswith(invoice["invoice_id"])
+    assert client.get(f"/public/invoices/{invoice['invoice_id']}").json()["tracking_url"] == url
+    order = client.get(f"{ORDERS}/active").json()["items"][0]
+    assert [step["status"] for step in order["next_statuses"]] == ["preparing", "ready", "completed"]
+    progress = f"{ORDERS}/{order['id']}/progress"
+    assert client.post(progress, json={"status": "out_for_delivery"}).status_code == 409
+    assert client.post(progress, json={"status": "preparing"}).json()["stage"] == "preparing"
+    assert client.post(progress, json={"status": "preparing"}).status_code == 409
+    notify.reset_mock()
+    assert client.post(progress, json={"status": "ready"}).json()["stage_label"] == "Ready for pickup"
+    assert notify.call_args.args[0] == payload["customer_email"] and url in notify.call_args.args[-1]
+    steps = {step["key"]: step["done"] for step in _track(client, url).json()["steps"]}
+    assert steps == {
+        "received": True, "invoice_sent": True, "paid": False, "preparing": True, "ready": True, "completed": False,
+    }
+    with monkeypatch.context() as other:
+        other.setitem(app.dependency_overrides, get_data_owner_id, lambda: owner.id + 1)
+        assert client.post(progress, json={"status": "completed"}).status_code == 404
+        assert client.get(f"{ORDERS}/active").json()["total"] == 0
+    assert client.post(progress, json={"status": "completed"}).status_code == 200
+    assert client.get(f"{ORDERS}/active").json()["total"] == 0
+    assert _track(client, url).json()["stage"] == "completed"
+    assert client.get("/public/orders/" + "x" * 32).status_code == 404
+
+
+def test_schedule_groups_items_by_lagos_day(client, db_session, manual_store, monkeypatch):
+    _, product, payload, _ = manual_store
+    product.track_stock = False
+    db_session.commit()
+    lagos = ZoneInfo("Africa/Lagos")
+    tomorrow = datetime.now(lagos).date() + timedelta(days=1)
+    needed = datetime.combine(tomorrow, datetime.min.time(), lagos) + timedelta(minutes=30)
+    for email in ("a@example.com", "b@example.com"):
+        body = {**payload, "customer_email": email, "needed_by": needed.astimezone(timezone.utc).isoformat()}
+        assert client.post(REQUESTS, json=body).status_code == 201
+    _invoice_request(client, monkeypatch)
+    _invoice_request(client, monkeypatch)
+    assert client.get(f"{ORDERS}/schedule").json()["days"] == [{
+        "date": tomorrow.isoformat(), "overdue": False, "orders": 2,
+        "items": [{"description": "Cake", "quantity": 4}],
+    }]
+
+
+def test_declining_hides_buyer_details_and_tells_the_buyer(client, db_session, manual_store):
+    _, _, payload, notify = manual_store
+    payload["delivery_address"] = "12 Test Street"
+    url = client.post(REQUESTS, json=payload).json()["tracking_url"]
+    request_id = client.get(INBOX).json()["items"][0]["id"]
+    notify.reset_mock()
+    assert client.delete(f"{INBOX}/{request_id}").status_code == 204
+    assert client.delete(f"{INBOX}/{request_id}").status_code == 404
+    tracked = _track(client, url).json()
+    assert tracked["stage"] == "declined" and tracked["steps"] == []
+    stored = db_session.get(models.StorefrontRequest, request_id)
+    db_session.refresh(stored)
+    assert stored.customer_email is None and stored.delivery_address is None
+    assert notify.call_args.args[0] == payload["customer_email"] and "could not take" in notify.call_args.args[-1]
+
+
+def test_request_fulfilment_choices_are_validated(client, db_session, manual_store):
+    _, product, payload, _ = manual_store
+    now = datetime.now(timezone.utc)
+    for invalid in (
+        {"fulfilment_method": "delivery"},
+        {"needed_by": (now + timedelta(days=1)).replace(tzinfo=None).isoformat()},
+        {"needed_by": (now - timedelta(days=1)).isoformat()},
+        {"needed_by": (now + timedelta(days=200)).isoformat()},
+    ):
+        assert client.post(REQUESTS, json={**payload, **invalid}).status_code == 422, invalid
+    product.fulfilment_type = "service"
+    db_session.commit()
+    assert client.post(REQUESTS, json={**payload, "fulfilment_method": "pickup"}).status_code == 422
+    assert client.post(REQUESTS, json=payload).status_code == 201
+    assert client.get(INBOX).json()["items"][0]["fulfilment_method"] is None
 
 
 @pytest.fixture
@@ -80,14 +191,19 @@ def test_request_to_manual_invoice_once(client, db_session, manual_store, monkey
     owner, product, payload, notify = manual_store
     payload["delivery_address"] = "12 Test Street, Ikeja"
     payload["reference_photo"] = _photo("red")
+    urls = set()
     for _ in range(2):
         response = client.post(REQUESTS, json=payload)
         assert response.status_code == 201, response.text
-        assert response.json() == {"received": True}
-    notify.assert_called_once()
-    assert notify.call_args.args[0] == owner.email
-    assert "/dashboard/storefront/orders" in notify.call_args.args[-1]
-    assert payload["delivery_address"] not in notify.call_args.args[-1]
+        assert response.json()["received"] is True
+        urls.add(response.json()["tracking_url"])
+    assert len(urls) == 1
+    seller = [call for call in notify.call_args_list if call.args[0] == owner.email]
+    buyer = [call for call in notify.call_args_list if call.args[0] == payload["customer_email"]]
+    assert len(seller) == len(buyer) == 1
+    assert "/dashboard/storefront/orders" in seller[0].args[-1]
+    assert payload["delivery_address"] not in seller[0].args[-1]
+    assert urls.pop() in buyer[0].args[-1]
     assert not db_session.query(models.Invoice).count()
     assert not db_session.query(models.StorefrontOrderEscrow).count()
     assert not db_session.query(models.Customer).count()
