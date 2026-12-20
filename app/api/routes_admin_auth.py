@@ -574,7 +574,11 @@ def accept_invite(request: Request, payload: AcceptInviteRequest, db: Session = 
             detail="Invalid or expired invitation",
         )
 
-    if admin.invite_expires_at and admin.invite_expires_at < datetime.now(timezone.utc):
+    expires_at = admin.invite_expires_at
+    # Invitations are issued in UTC, but SQLite drops the timezone on read.
+    if expires_at is not None and expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at is not None and expires_at < datetime.now(timezone.utc):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invitation has expired",

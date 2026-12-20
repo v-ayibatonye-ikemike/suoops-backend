@@ -465,8 +465,18 @@ No schema migration or delivery/outreach flag enablement is part of this change.
 
 The dependency scan workflow fails on both known vulnerabilities and scanner
 errors, and attempts to upload its JSON report even on failure. To reproduce the
-scan locally, run `pip-audit -r requirements.txt --format json`. The workflow's
-explicit advisory exception remains documented in its configuration.
+scan locally, run `pip-audit -r requirements.txt --format json`. The same workflow
+runs weekly. Dependabot proposes weekly Python, Docker and Actions updates;
+the frontend configuration covers both npm lockfiles and Actions.
+
+The production checks summary records the release suite and container job
+results. The latter builds a disposable image, checks its non-root user and
+Python dependency consistency, and retains a package inventory for 14 days.
+It does not publish the image. Review CodeQL, secret and dependency checks
+separately. Never copy raw logs, credentials or customer data into AI prompts.
+For assisted remediation, give Copilot the advisory ID and affected package
+version, request a minimal compatible update and regression test, then review
+the diff and require passing checks before merging.
 
 Both frontend applications use ESLint's flat configuration and the ESLint CLI.
 Their Next.js lint plugin is intentionally pinned to 14.2.35 with patched
