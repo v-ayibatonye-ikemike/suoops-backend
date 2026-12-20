@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.core.exceptions import InvoiceNotFoundError
 from app.models import models
+from app.utils.payment_reference import candidate_invoice_pks
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,9 @@ class InvoiceQueryMixin:
 
         # Free-text search across invoice id, amount and customer name — done in
         # SQL so it spans ALL invoices, not just the current page.
+        # A transfer reference (e.g. from a pasted bank narration) identifies the invoice exactly.
+        if references := candidate_invoice_pks(search):
+            return query.filter(models.Invoice.id.in_(references))
         if search and search.strip():
             like = f"%{search.strip()}%"
             number = search.strip().upper().removeprefix("#").removeprefix("INV-")
