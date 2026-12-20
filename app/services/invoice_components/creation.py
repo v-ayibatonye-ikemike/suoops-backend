@@ -162,7 +162,9 @@ class InvoiceCreationMixin:
 
         from app.utils.feature_gate import MIN_SALE_NAIRA, paid_this_month, platform_fee_kobo
 
-        if invoice_type == "revenue" and Decimal(str(data["amount"])) < MIN_SALE_NAIRA:
+        # A balance invoice's amount is computed from the order below and always meets the minimum.
+        below_minimum = Decimal(str(data["amount"])) < MIN_SALE_NAIRA
+        if invoice_type == "revenue" and not data.get("request_balance") and below_minimum:
             raise ValueError(f"Minimum sale amount is ₦{MIN_SALE_NAIRA}.")
 
         online = False
@@ -172,14 +174,16 @@ class InvoiceCreationMixin:
             if request_id is not None:
                 if online:
                     raise ValueError("Online payments are enabled. Ask the buyer to check out online.")
+                balance = bool(data.get("request_balance"))
                 pending = self.db.query(models.StorefrontRequest).filter_by(
-                    id=request_id, user_id=issuer_id, status="pending",
+                    id=request_id, user_id=issuer_id, status="invoiced" if balance else "pending",
                 ).with_for_update().one_or_none()
                 if not pending:
                     raise ValueError("This order request is no longer available. Refresh your orders.")
                 # Consume the request in the same transaction as the wallet debit.
+                data = _request_invoice_terms(pending, data, balance)
                 delivery_address = pending.delivery_address
-                reference_photo = pending.reference_photo
+                reference_photo = None if balance else pending.reference_photo
             if online:
                 consume_balance = False
         paid_count = None
@@ -326,7 +330,9 @@ class InvoiceCreationMixin:
 
             apply_review_policy(self.db, invoice)
         self.db.add(invoice)
-        if pending is not None:
+        if pending is not None and pending.status == "invoiced":
+            pending.balance_invoice = invoice
+        elif pending is not None:
             # Keep the request so the buyer can track it; the photo now lives on the invoice.
             pending.status = "invoiced"
             pending.invoice = invoice
@@ -601,3 +607,48 @@ class InvoiceCreationMixin:
         self.db.add(customer)
         self.db.flush()
         return customer
+
+
+def _request_invoice_terms(request: models.StorefrontRequest, data: dict, balance: bool) -> dict:
+    """Invoice terms for a storefront request: the full order, its deposit, or its balance.
+
+    The seller's reviewed lines become the agreed order. With ``deposit_amount``
+    the first invoice asks only for the deposit; the balance invoice later asks
+    for exactly the rest, computed here so the client cannot change it.
+    """
+    from app.utils.feature_gate import MIN_SALE_NAIRA
+
+    def one_line(amount: Decimal, label: str, note: str) -> dict:
+        lines = [{"description": label, "quantity": 1, "unit_price": amount, "product_id": None}]
+        return {**data, "amount": amount, "discount_amount": None, "lines": lines, "notes": note}
+
+    if balance:
+        open_balance = request.balance_invoice is not None and request.balance_invoice.status != "cancelled"
+        if request.deposit_amount is None or open_balance:
+            raise ValueError("This order has no balance left to invoice.")
+        if request.invoice is None or request.invoice.status != "paid":
+            raise ValueError("Record the deposit payment before sending the balance invoice.")
+        remaining = request.order_total - request.deposit_amount
+        return one_line(remaining, f"Balance for order #{request.id}", (
+            f"Order total ₦{request.order_total:,.2f}. Deposit of ₦{request.deposit_amount:,.2f} received."
+        ))
+    lines = data.get("lines") or []
+    request.lines = [
+        {"description": line["description"], "quantity": line["quantity"],
+         "unit_price": str(line["unit_price"]), "product_id": line.get("product_id")}
+        for line in lines
+    ] or request.lines
+    if data.get("deposit_amount") is None:
+        return data
+    if data.get("discount_amount"):
+        raise ValueError("Remove the discount before asking for a deposit; adjust the prices instead.")
+    total = Decimal(str(data["amount"]))
+    deposit = Decimal(str(data["deposit_amount"]))
+    if not MIN_SALE_NAIRA <= deposit <= total - MIN_SALE_NAIRA:
+        raise ValueError(f"The deposit and the balance must each be at least ₦{MIN_SALE_NAIRA}.")
+    request.order_total, request.deposit_amount = total, deposit
+    items = "; ".join(f"{line['quantity']} × {line['description']}" for line in lines)
+    return one_line(deposit, f"Deposit for order #{request.id}", (
+        f"Order total ₦{total:,.2f} ({items}). "
+        f"The balance of ₦{total - deposit:,.2f} is invoiced after this deposit is paid."
+    ))

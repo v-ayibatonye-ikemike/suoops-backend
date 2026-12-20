@@ -66,6 +66,7 @@ jobs:
           tests/test_flutterwave_settlements.py
           tests/test_flutterwave_seller_postgres.py
           tests/test_storefront_checkout_safety.py
+          tests/test_storefront_bookings.py
           tests/test_merchant_retention.py
           tests/test_bank_change_otp.py
           tests/test_collection_providers.py

@@ -32,6 +32,9 @@ class InvoiceCreate(BaseModel):
     # Invoice type
     invoice_type: Literal["revenue", "expense"] = "revenue"
     storefront_request_id: int | None = Field(default=None, gt=0)
+    # With storefront_request_id: ask for a deposit first, or invoice the remaining balance.
+    deposit_amount: Decimal | None = Field(default=None, gt=0)
+    request_balance: bool = False
 
     # Revenue invoice fields (when invoice_type="revenue")
     customer_name: str | None = None
@@ -62,6 +65,10 @@ class InvoiceCreate(BaseModel):
         if self.storefront_request_id is not None:
             if self.invoice_type != "revenue" or not (self.customer_phone or (self.customer_email or "").strip()):
                 raise ValueError("An invoice request requires a sales invoice with a phone number or email.")
+        if (self.deposit_amount is not None or self.request_balance) and self.storefront_request_id is None:
+            raise ValueError("Deposits and balance invoices apply to storefront order requests.")
+        if self.deposit_amount is not None and self.request_balance:
+            raise ValueError("Send either a deposit invoice or a balance invoice.")
         if self.invoice_type == "revenue" and self.currency != "NGN":
             raise ValueError("Enter invoice prices in naira. Customers choose how to pay at checkout.")
         # A discount can never exceed the amount (that would make the payable

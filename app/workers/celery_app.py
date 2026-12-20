@@ -106,6 +106,10 @@ def _create_celery() -> Celery:
                 "task": "maintenance.cleanup_stale_webhooks",
                 "schedule": crontab(minute=0, hour=3, day_of_week=0),  # Sun 03:00 UTC
             },
+            "hourly-storefront-order-reminders": {
+                "task": "storefront.order_reminders",
+                "schedule": crontab(minute=15),
+            },
             "daily-financial-integrity": {
                 "task": "integrity.reconcile",
                 "schedule": crontab(minute=30, hour=5),  # 05:30 UTC = 06:30 WAT

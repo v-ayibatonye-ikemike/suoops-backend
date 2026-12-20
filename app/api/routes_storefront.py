@@ -1598,6 +1598,11 @@ def request_store_invoice(
     if payload.fulfilment_method and not physical:
         raise HTTPException(422, "Pickup or delivery is not needed for this order.")
     method = (payload.fulfilment_method or ("delivery" if payload.delivery_address else "pickup")) if physical else None
+    if not physical and payload.needed_by and owner.storefront_hours:
+        if not _within_hours(owner.storefront_hours, payload.needed_by):
+            store_name = owner.business_name or owner.name or "the business"
+            hours = _hours_summary(owner.storefront_hours)
+            raise HTTPException(422, f"Choose a time when {store_name} is open: {hours}.")
     if total < MIN_SALE_NAIRA:
         raise HTTPException(422, f"Minimum order is ₦{MIN_SALE_NAIRA}.")
     if total * 100 != payload.expected_total_kobo:
@@ -1633,6 +1638,22 @@ def request_store_invoice(
     )
     db.commit()
     return {"received": True, "tracking_url": url}
+
+
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _within_hours(hours: dict, when: datetime) -> bool:
+    """Bookings must start during the store's Lagos opening hours that day."""
+    from zoneinfo import ZoneInfo
+
+    local = when.astimezone(ZoneInfo("Africa/Lagos"))
+    day = hours.get(str(local.weekday()))
+    return bool(day and day["open"] <= local.strftime("%H:%M") < day["close"])
+
+
+def _hours_summary(hours: dict) -> str:
+    return ", ".join(f"{_DAYS[int(day)]} {hours[day]['open']}–{hours[day]['close']}" for day in sorted(hours))
 
 
 def _same_time(stored: datetime | None, requested: datetime | None) -> bool:
@@ -1733,7 +1754,13 @@ def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
         "delivery_address": invoice.storefront_delivery_address or row.delivery_address,
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
-        "invoice_id": invoice.invoice_id, "invoice_status": invoice.status, "amount": str(invoice.amount),
+        "invoice_id": invoice.invoice_id, "invoice_status": invoice.status,
+        "amount": str(row.order_total if row.deposit_amount is not None else invoice.amount),
+        "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
+        "balance_due": None if row.deposit_amount is None or orders.fully_paid(row, invoice)
+        else str(row.order_total - row.deposit_amount),
+        "balance_invoice_id": getattr(orders.balance_invoice(row), "invoice_id", None),
+        "can_send_balance": orders.can_send_balance(row, invoice),
         "lines": [{"description": line["description"], "quantity": line["quantity"]} for line in row.lines],
         "tracking_url": orders.tracking_url(row.tracking_token),
         "next_statuses": [
@@ -1810,11 +1837,135 @@ def update_order_progress(
     owner = db.get(models.User, data_owner_id)
     store_name = owner.business_name or owner.name or "The seller"
     message = f"Update from {store_name}: {orders.label(payload.status, row.fulfilment_method)}."
+    if payload.status == "completed" and owner.storefront_slug and row.tracking_token:
+        message += (
+            f"\n\nThank you for your order. Order again: "
+            f"{settings.FRONTEND_URL.rstrip('/')}/store/{owner.storefront_slug}?reorder={row.tracking_token}"
+        )
     background_tasks.add_task(
         orders.notify_buyer, row.customer_email, store_name, message, orders.tracking_url(row.tracking_token),
     )
     db.commit()
     return _order_out(row, invoice)
+
+
+def _asset_bytes(url: str | None) -> bytes | None:
+    if not url:
+        return None
+    try:
+        from app.storage.s3_client import s3_client
+
+        key = s3_client.extract_key_from_url(url)
+        return s3_client.download_bytes(key) if key else None
+    except Exception:  # noqa: BLE001 - a missing image falls back to a placeholder
+        logger.warning("Share card asset unavailable")
+        return None
+
+
+@router.get("/products/{product_id}/share-card")
+def product_share_card(
+    product_id: int, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)], layout: Literal["story", "square"] = "story",
+) -> Response:
+    """A branded product image with price and an order QR for Status, Instagram or TikTok."""
+    from app.services.share_cards import render_card
+
+    owner = db.get(models.User, data_owner_id)
+    product = db.query(Product).filter(
+        Product.id == product_id, Product.user_id == data_owner_id, Product.is_active.is_(True),
+    ).first()
+    if owner is None or product is None:
+        raise HTTPException(404, "Product not found")
+    if not (owner.storefront_enabled and owner.storefront_slug and owner.store_status == "active"):
+        raise HTTPException(400, "Turn on your storefront first. The card's QR opens your store.")
+    if product.selling_price is None:
+        raise HTTPException(400, "Add a selling price before sharing this item.")
+    price = _storefront_price(product)
+    png = render_card(
+        layout=layout, product_name=product.name, price=price,
+        original_price=Decimal(product.selling_price) if price < Decimal(product.selling_price) else None,
+        business_name=owner.business_name or owner.name or "",
+        link=f"{settings.FRONTEND_URL}/store/{owner.storefront_slug}?p={product.id}",
+        product_image=_asset_bytes(product.image_url), logo=_asset_bytes(owner.logo_url),
+    )
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/storefront/top-customers")
+def top_customers(
+    response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)], days: int = Query(90, ge=7, le=365),
+) -> dict:
+    """Buyers who paid the most recently, to invite back with a new invoice or the store link."""
+    response.headers["Cache-Control"] = "private, no-store"
+    inv, customer = models.Invoice, models.Customer
+    total = func.sum(inv.amount)
+    rows = (
+        db.query(customer.name, customer.phone, customer.email, func.count(inv.id), total, func.max(inv.paid_at))
+        .join(inv, inv.customer_id == customer.id)
+        .filter(
+            inv.issuer_id == data_owner_id, inv.invoice_type == "revenue", inv.status == "paid",
+            inv.currency == "NGN", inv.paid_at >= models.utcnow() - timedelta(days=days),
+        )
+        .group_by(customer.id, customer.name, customer.phone, customer.email)
+        .order_by(total.desc()).limit(10).all()
+    )
+    owner = db.get(models.User, data_owner_id)
+    link = _link_for(owner.storefront_slug) if owner and owner.storefront_enabled else None
+    return {"days": days, "store_link": link, "customers": [
+        {"name": name, "phone": phone, "email": email, "orders": orders, "total": str(amount),
+         "last_paid_at": _iso(last)}
+        for name, phone, email, orders, amount, last in rows
+    ]}
+
+
+class MeasurementEntry(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=40)
+    value: str = Field(min_length=1, max_length=60)
+
+
+class MeasurementsIn(BaseModel):
+    entries: list[MeasurementEntry] = Field(max_length=30)
+
+
+def _measurement_key(db: Session, request_id: int, owner_id: int) -> str:
+    row = db.query(models.StorefrontRequest).filter_by(id=request_id, user_id=owner_id).one_or_none()
+    key = (row.customer_phone or (row.customer_email or "").lower()) if row else ""
+    if not key:
+        raise HTTPException(404, "No buyer contact for this order.")
+    return key
+
+
+@router.get("/storefront/requests/{request_id}/measurements")
+def get_measurements(
+    request_id: int, response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """This business's saved measurements or notes for the buyer, matched by phone or email."""
+    response.headers["Cache-Control"] = "private, no-store"
+    key = _measurement_key(db, request_id, data_owner_id)
+    saved = db.query(models.CustomerMeasurement).filter_by(user_id=data_owner_id, contact_key=key).one_or_none()
+    return {"entries": saved.entries if saved else [], "updated_at": _iso(saved.updated_at) if saved else None}
+
+
+@router.put("/storefront/requests/{request_id}/measurements")
+def save_measurements(
+    request_id: int, payload: MeasurementsIn, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    key = _measurement_key(db, request_id, data_owner_id)
+    saved = db.query(models.CustomerMeasurement).filter_by(
+        user_id=data_owner_id, contact_key=key,
+    ).with_for_update().one_or_none()
+    entries = [entry.model_dump() for entry in payload.entries]
+    if saved is None:
+        saved = models.CustomerMeasurement(user_id=data_owner_id, contact_key=key, entries=entries)
+        db.add(saved)
+    else:
+        saved.entries = entries
+    db.commit()
+    return {"entries": saved.entries, "updated_at": _iso(saved.updated_at)}
 
 
 @public_router.get("/orders/{token}")
@@ -1834,7 +1985,8 @@ def track_order(
     owner = db.get(models.User, row.user_id)
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     current = orders.stage(row, invoice)
-    payable = invoice is not None and invoice.status in ("pending", "awaiting_confirmation")
+    due = orders.payable(row, invoice)
+    settled = orders.balance_invoice(row) or invoice
     return {
         "store": {
             "name": owner.business_name or owner.name, "slug": owner.storefront_slug,
@@ -1844,10 +1996,14 @@ def track_order(
         "steps": [] if current in ("declined", "cancelled") else orders.steps(row, invoice),
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "created_at": _iso(row.created_at), "updated_at": _iso(row.fulfilment_updated_at),
-        "amount": str(invoice.amount if invoice else row.amount),
-        "lines": [{"description": line["description"], "quantity": line["quantity"]} for line in row.lines],
-        "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{invoice.invoice_id}" if payable else None,
-        "payment_confirmation": payment_confirmation(invoice, db) if invoice else None,
+        "amount": str(row.order_total or (invoice.amount if invoice else row.amount)),
+        "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
+        "lines": [
+            {"description": line["description"], "quantity": line["quantity"], "product_id": line.get("product_id")}
+            for line in row.lines
+        ],
+        "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}" if due else None,
+        "payment_confirmation": payment_confirmation(settled, db) if settled else None,
     }
 
 

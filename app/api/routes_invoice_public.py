@@ -38,7 +38,12 @@ def _tracking_url(invoice, db: Session | None) -> str | None:
 
     if db is None or getattr(invoice, "id", None) is None:
         return None
-    token = db.query(models.StorefrontRequest.tracking_token).filter_by(invoice_id=invoice.id).scalar()
+    from sqlalchemy import or_
+
+    request = models.StorefrontRequest
+    token = db.query(request.tracking_token).filter(
+        or_(request.invoice_id == invoice.id, request.balance_invoice_id == invoice.id),
+    ).scalar()
     return tracking_url(token)
 
 

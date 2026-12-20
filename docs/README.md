@@ -447,6 +447,31 @@ fulfilment forward only with `POST /inventory/storefront/requests/{id}/progress`
 incomplete orders, soonest needed first. `GET /inventory/storefront/requests/schedule`
 totals listed items per Lagos day for overdue days and the next 14 days.
 
+#### Bookings, deposits, repeat orders and share cards
+
+Service-only requests with `needed_by` must start within the store's Lagos opening
+hours when hours are set. Converting a request with `deposit_amount` issues a
+one-line deposit invoice (deposit and balance each at least the minimum sale; no
+discount) and stores the agreed order total and lines on the request. After the
+deposit invoice is paid, `POST /invoices/` with `storefront_request_id` and
+`request_balance: true` issues the server-computed balance invoice; a cancelled
+balance can be reissued. Each invoice charges the normal manual fee. Deposit and
+balance amounts sum to the order total for revenue, and product stock moves once
+from the agreed lines when the balance invoice is paid. Tracking adds the
+`deposit_paid` stage and points `pay_url` at the next unpaid invoice.
+`GET`/`PUT /inventory/storefront/requests/{id}/measurements` store up to 30
+name/value entries per business and buyer phone (or email); they are never
+shared across businesses.
+Tracking lines include `product_id`; `/store/{slug}?reorder={token}` refills the
+cart, and the completion email carries that link.
+`storefront.order_reminders` runs hourly: one email to the buyer when an order is
+due within 24 hours, one email when an order invoice is unpaid after 48 hours,
+and one digest to the seller (email, then verified WhatsApp) for requests waiting
+over 12 hours. `GET /inventory/storefront/top-customers` ranks buyers by paid NGN
+revenue (default 90 days). `GET /inventory/products/{id}/share-card?layout=story|square`
+returns a PNG with the photo, storefront price, brand and an order QR; it needs
+an active storefront and a selling price.
+
 `GET /admin/storefronts` uses the public directory's SQL checks. Active, enabled,
 unflagged stores need a link, logo, description, state, online payments and a
 shopper-ready product. `not_live_reasons` is empty only for discoverable stores.
