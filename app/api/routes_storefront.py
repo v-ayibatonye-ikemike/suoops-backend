@@ -13,9 +13,9 @@ import io
 import logging
 import re
 from collections import OrderedDict
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote_plus
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
@@ -32,6 +32,7 @@ from app.models import models
 from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
+from app.services import storefront_orders as orders
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
 from app.services.merchant_payment_policy import merchant_verified, public_verification
@@ -246,10 +247,23 @@ class StoreRequestIn(StoreCart):
     reference_photo: str | None = Field(default=None, max_length=600_000)
     customer_phone: str | None = Field(default=None, max_length=24)
     expected_total_kobo: int = Field(gt=0)
+    fulfilment_method: Literal["pickup", "delivery"] | None = None
+    needed_by: datetime | None = None
 
     @model_validator(mode="after")
     def validate_contact(self) -> StoreRequestIn:
         from app.bot.whatsapp_client import WhatsAppClient
+
+        if self.fulfilment_method == "pickup":
+            self.delivery_address = None
+        elif self.fulfilment_method == "delivery" and not self.delivery_address:
+            raise ValueError("Enter your delivery address.")
+        if self.needed_by is not None:
+            if self.needed_by.tzinfo is None:
+                raise ValueError("Send the needed-by time with its timezone.")
+            now = datetime.now(timezone.utc)
+            if not now - timedelta(minutes=5) <= self.needed_by <= now + timedelta(days=180):
+                raise ValueError("Choose a needed-by time within the next 6 months.")
 
         if self.customer_phone:
             digits = WhatsAppClient._clean_recipient(self.customer_phone)
@@ -1527,23 +1541,13 @@ def _price_cart(
 
 
 def _notify_order_request(email: str | None, phone: str | None, request_id: int, amount: Decimal) -> None:
-    from app.bot.whatsapp_client import WhatsAppClient
-    from app.utils.smtp import EmailOutcomeUnknown, send_smtp_email
-
     message = (
         f"New storefront request #{request_id} for ₦{amount:,.2f}. No payment has been made.\n"
-        "Review the items and buyer details, then create and send a manual invoice:\n"
+        "Review the items, then create and send a manual invoice:\n"
         f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/storefront/orders"
     )
-    if email:
-        try:
-            if send_smtp_email(email, "New storefront invoice request", None, message):
-                return
-        except EmailOutcomeUnknown:
-            logger.warning("Email delivery uncertain for storefront request %s", request_id)
-    if phone and settings.WHATSAPP_API_KEY and WhatsAppClient(settings.WHATSAPP_API_KEY).send_text(phone, message):
-        return
-    logger.warning("Storefront request %s available in dashboard only", request_id)
+    if not orders.notify_seller(email, phone, "New storefront invoice request", message):
+        logger.warning("Storefront request %s available in dashboard only", request_id)
 
 
 def _reference_photo(encoded: str) -> str:
@@ -1578,8 +1582,17 @@ def request_store_invoice(
     if owner.online_payments_active:
         raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
     lines, total, products = _price_cart(db, owner, payload)
-    if payload.delivery_address and all(p.fulfilment_type in ("service", "digital") for p in products.values()):
+    physical = any(p.fulfilment_type not in ("service", "digital") for p in products.values())
+    if payload.delivery_address and not physical:
         raise HTTPException(422, "A delivery address is not needed for this order.")
+    if payload.fulfilment_method and not physical:
+        raise HTTPException(422, "Pickup or delivery is not needed for this order.")
+    method = (payload.fulfilment_method or ("delivery" if payload.delivery_address else "pickup")) if physical else None
+    if not physical and payload.needed_by and owner.storefront_hours:
+        if not _within_hours(owner.storefront_hours, payload.needed_by):
+            store_name = owner.business_name or owner.name or "the business"
+            hours = _hours_summary(owner.storefront_hours)
+            raise HTTPException(422, f"Choose a time when {store_name} is open: {hours}.")
     if total < MIN_SALE_NAIRA:
         raise HTTPException(422, f"Minimum order is ₦{MIN_SALE_NAIRA}.")
     if total * 100 != payload.expected_total_kobo:
@@ -1590,21 +1603,55 @@ def request_store_invoice(
     pending = models.StorefrontRequest
     contact = dict(
         user_id=owner.id, customer_phone=payload.customer_phone or None, customer_email=payload.customer_email,
-        delivery_address=payload.delivery_address,
+        delivery_address=payload.delivery_address, fulfilment_method=method, status="pending",
     )
     recent = db.query(pending).filter_by(**contact).filter(
         pending.created_at >= models.utcnow() - timedelta(minutes=5),
     )
-    if any(row.lines == snapshot and row.reference_photo == photo for row in recent):
-        return {"received": True}
-    entry = pending(**contact, customer_name=payload.customer_name, amount=total, lines=snapshot, reference_photo=photo)
+    for row in recent:
+        if row.lines == snapshot and row.reference_photo == photo and _same_time(row.needed_by, payload.needed_by):
+            return {"received": True, "tracking_url": orders.tracking_url(row.tracking_token)}
+    entry = pending(
+        **contact, customer_name=payload.customer_name, amount=total, lines=snapshot, reference_photo=photo,
+        needed_by=payload.needed_by, tracking_token=orders.new_token(),
+    )
     db.add(entry)
     db.flush()
+    url = orders.tracking_url(entry.tracking_token)
+    store_name = owner.business_name or owner.name or "the seller"
     background_tasks.add_task(
         _notify_order_request, owner.email, owner.phone if owner.phone_verified else None, entry.id, total,
     )
+    background_tasks.add_task(
+        orders.notify_buyer, payload.customer_email, store_name,
+        f"{store_name} received your order request. They will review it and send your invoice.", url,
+        orders.buyer_phones(entry),
+    )
     db.commit()
-    return {"received": True}
+    return {"received": True, "tracking_url": url}
+
+
+_DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def _within_hours(hours: dict, when: datetime) -> bool:
+    """Bookings must start during the store's Lagos opening hours that day."""
+    from zoneinfo import ZoneInfo
+
+    local = when.astimezone(ZoneInfo("Africa/Lagos"))
+    day = hours.get(str(local.weekday()))
+    return bool(day and day["open"] <= local.strftime("%H:%M") < day["close"])
+
+
+def _hours_summary(hours: dict) -> str:
+    return ", ".join(f"{_DAYS[int(day)]} {hours[day]['open']}–{hours[day]['close']}" for day in sorted(hours))
+
+
+def _same_time(stored: datetime | None, requested: datetime | None) -> bool:
+    if stored is None or requested is None:
+        return stored is requested
+    stored = stored if stored.tzinfo else stored.replace(tzinfo=timezone.utc)
+    return stored == requested
 
 
 @router.get("/storefront/requests")
@@ -1614,7 +1661,7 @@ def list_store_requests(
 ) -> dict:
     response.headers["Cache-Control"] = "private, no-store"
     pending = models.StorefrontRequest
-    query = db.query(pending).filter_by(user_id=data_owner_id)
+    query = db.query(pending).filter_by(user_id=data_owner_id, status="pending")
     rows = (
         query.add_columns(pending.reference_photo.is_not(None))
         .order_by(pending.id.desc()).offset(offset).limit(limit).all()
@@ -1624,15 +1671,28 @@ def list_store_requests(
         "items": [
             {
                 "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
-                "customer_name": row.customer_name, "customer_phone": row.customer_phone,
-                "customer_email": row.customer_email,
-                "delivery_address": row.delivery_address,
+                # Contact details and the full address appear once the seller invoices.
+                "customer_name": row.customer_name, "customer_phone": None, "customer_email": None,
+                "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
+                "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
+                "fulfilment_method": row.fulfilment_method,
+                "needed_by": _iso(row.needed_by),
                 "has_photo": has_photo,
                 "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
             }
             for row, has_photo in rows
         ],
     }
+
+
+def _delivery_area(address: str | None) -> str | None:
+    """The last part of an address, without house numbers or phone numbers, for pricing delivery."""
+    parts = [part.strip() for part in (address or "").split(",") if part.strip()]
+    if len(parts) < 2:
+        return None
+    area = re.sub(r"\d{2,}\w*", "", ", ".join(parts[-2:] if len(parts) > 2 else parts[-1:]))
+    area = re.sub(r"\s{2,}", " ", area).strip(" ,")
+    return area or None
 
 
 @router.get("/storefront/requests/{request_id}/photo")
@@ -1650,13 +1710,304 @@ def request_photo(
 
 @router.delete("/storefront/requests/{request_id}", status_code=204)
 def dismiss_store_request(
-    request_id: int, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
-    db: Annotated[Session, Depends(get_db)],
+    request_id: int, background_tasks: BackgroundTasks,
+    data_owner_id: Annotated[int, Depends(get_data_owner_id)], db: Annotated[Session, Depends(get_db)],
 ):
-    removed = db.query(models.StorefrontRequest).filter_by(id=request_id, user_id=data_owner_id).delete()
-    if not removed:
+    row = db.query(models.StorefrontRequest).filter_by(
+        id=request_id, user_id=data_owner_id, status="pending",
+    ).with_for_update().one_or_none()
+    if row is None:
         raise HTTPException(404, "Order request not found.")
+    email, phones = row.customer_email, orders.buyer_phones(row)
+    # Declined requests keep only what the buyer's tracking page shows.
+    row.status = "declined"
+    row.customer_phone = row.customer_email = row.delivery_address = row.reference_photo = None
+    owner = db.get(models.User, data_owner_id)
+    store_name = owner.business_name or owner.name or "The seller"
+    background_tasks.add_task(
+        orders.notify_buyer, email, store_name, f"{store_name} could not take this order request.",
+        orders.tracking_url(row.tracking_token), phones,
+    )
     db.commit()
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+
+
+def _active_orders(db: Session, owner_id: int):
+    req = models.StorefrontRequest
+    return (
+        db.query(req, models.Invoice).join(models.Invoice, models.Invoice.id == req.invoice_id)
+        .filter(
+            req.user_id == owner_id, req.status == "invoiced", models.Invoice.status != "cancelled",
+            func.coalesce(req.fulfilment_status, "") != "completed",
+        )
+    )
+
+
+def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
+    current = orders.stage(row, invoice)
+    return {
+        "id": row.id, "customer_name": row.customer_name, "customer_phone": row.customer_phone,
+        "customer_email": row.customer_email,
+        "delivery_address": invoice.storefront_delivery_address or row.delivery_address,
+        "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
+        "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
+        "invoice_id": invoice.invoice_id, "invoice_status": invoice.status,
+        "amount": str(row.order_total if row.deposit_amount is not None else invoice.amount),
+        "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
+        "balance_due": None if row.deposit_amount is None or orders.fully_paid(row, invoice)
+        else str(row.order_total - row.deposit_amount),
+        "balance_invoice_id": getattr(orders.balance_invoice(row), "invoice_id", None),
+        "can_send_balance": orders.can_send_balance(row, invoice),
+        "lines": [{"description": line["description"], "quantity": line["quantity"]} for line in row.lines],
+        "tracking_url": orders.tracking_url(row.tracking_token),
+        "next_statuses": [
+            {"status": status, "label": orders.label(status, row.fulfilment_method)}
+            for status in orders.next_statuses(row, invoice)
+        ],
+    }
+
+
+@router.get("/storefront/requests/active")
+def list_active_orders(
+    response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)], offset: int = Query(0, ge=0), limit: int = Query(20, ge=1, le=50),
+) -> dict:
+    """Invoiced requests still being fulfilled, soonest needed first."""
+    response.headers["Cache-Control"] = "private, no-store"
+    req = models.StorefrontRequest
+    query = _active_orders(db, data_owner_id)
+    rows = query.order_by(req.needed_by.is_(None), req.needed_by, req.id).offset(offset).limit(limit).all()
+    return {"total": query.count(), "items": [_order_out(row, invoice) for row, invoice in rows]}
+
+
+@router.get("/storefront/requests/schedule")
+def order_schedule(
+    response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Items to prepare per Lagos day: overdue days plus the next two weeks."""
+    from zoneinfo import ZoneInfo
+
+    response.headers["Cache-Control"] = "private, no-store"
+    lagos = ZoneInfo("Africa/Lagos")
+    today = datetime.now(lagos).date()
+    req = models.StorefrontRequest
+    days: dict = {}
+    for row, _invoice in _active_orders(db, data_owner_id).filter(req.needed_by.isnot(None)).limit(500):
+        due = row.needed_by if row.needed_by.tzinfo else row.needed_by.replace(tzinfo=timezone.utc)
+        day = due.astimezone(lagos).date()
+        if (day - today).days > 14:
+            continue
+        entry = days.setdefault(day, {"orders": 0, "items": {}})
+        entry["orders"] += 1
+        for line in row.lines:
+            if line.get("product_id") is not None:
+                entry["items"][line["description"]] = entry["items"].get(line["description"], 0) + line["quantity"]
+    return {"days": [
+        {
+            "date": day.isoformat(), "overdue": day < today, "orders": entry["orders"],
+            "items": [{"description": name, "quantity": qty} for name, qty in sorted(entry["items"].items())],
+        }
+        for day, entry in sorted(days.items())
+    ]}
+
+
+class OrderProgressIn(BaseModel):
+    status: Literal["preparing", "ready", "out_for_delivery", "completed"]
+
+
+@router.post("/storefront/requests/{request_id}/progress")
+def update_order_progress(
+    request_id: int, payload: OrderProgressIn, background_tasks: BackgroundTasks,
+    data_owner_id: Annotated[int, Depends(get_data_owner_id)], db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    row = db.query(models.StorefrontRequest).filter_by(
+        id=request_id, user_id=data_owner_id, status="invoiced",
+    ).with_for_update().one_or_none()
+    if row is None:
+        raise HTTPException(404, "Order not found.")
+    invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
+    if payload.status not in orders.next_statuses(row, invoice):
+        raise HTTPException(409, "This order can't move to that step. Refresh your orders.")
+    row.fulfilment_status = payload.status
+    row.fulfilment_updated_at = models.utcnow()
+    owner = db.get(models.User, data_owner_id)
+    store_name = owner.business_name or owner.name or "The seller"
+    message = f"Update from {store_name}: {orders.label(payload.status, row.fulfilment_method)}."
+    if payload.status == "completed" and owner.storefront_slug and row.tracking_token:
+        message += (
+            f"\n\nThank you for your order. Order again: "
+            f"{settings.FRONTEND_URL.rstrip('/')}/store/{owner.storefront_slug}?reorder={row.tracking_token}"
+        )
+    background_tasks.add_task(
+        orders.notify_buyer, row.customer_email, store_name, message, orders.tracking_url(row.tracking_token),
+        orders.buyer_phones(row),
+    )
+    db.commit()
+    return _order_out(row, invoice)
+
+
+def _asset_bytes(url: str | None) -> bytes | None:
+    if not url:
+        return None
+    try:
+        from app.storage.s3_client import s3_client
+
+        key = s3_client.extract_key_from_url(url)
+        return s3_client.download_bytes(key) if key else None
+    except Exception:  # noqa: BLE001 - a missing image falls back to a placeholder
+        logger.warning("Share card asset unavailable")
+        return None
+
+
+@router.get("/products/{product_id}/share-card")
+def product_share_card(
+    product_id: int, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)], layout: Literal["story", "square"] = "story",
+) -> Response:
+    """A branded product image with price and an order QR for Status, Instagram or TikTok."""
+    from app.services.share_cards import render_card
+
+    owner = db.get(models.User, data_owner_id)
+    product = db.query(Product).filter(
+        Product.id == product_id, Product.user_id == data_owner_id, Product.is_active.is_(True),
+    ).first()
+    if owner is None or product is None:
+        raise HTTPException(404, "Product not found")
+    if not (owner.storefront_enabled and owner.storefront_slug and owner.store_status == "active"):
+        raise HTTPException(400, "Turn on your storefront first. The card's QR opens your store.")
+    if product.selling_price is None:
+        raise HTTPException(400, "Add a selling price before sharing this item.")
+    price = _storefront_price(product)
+    png = render_card(
+        layout=layout, product_name=product.name, price=price,
+        original_price=Decimal(product.selling_price) if price < Decimal(product.selling_price) else None,
+        business_name=owner.business_name or owner.name or "",
+        link=f"{settings.FRONTEND_URL}/store/{owner.storefront_slug}?p={product.id}",
+        product_image=_asset_bytes(product.image_url), logo=_asset_bytes(owner.logo_url),
+    )
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, no-store"})
+
+
+@router.get("/storefront/top-customers")
+def top_customers(
+    response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)], days: int = Query(90, ge=7, le=365),
+) -> dict:
+    """Buyers who paid the most recently, to invite back with a new invoice or the store link."""
+    response.headers["Cache-Control"] = "private, no-store"
+    inv, customer = models.Invoice, models.Customer
+    total = func.sum(inv.amount)
+    rows = (
+        db.query(customer.name, customer.phone, customer.email, func.count(inv.id), total, func.max(inv.paid_at))
+        .join(inv, inv.customer_id == customer.id)
+        .filter(
+            inv.issuer_id == data_owner_id, inv.invoice_type == "revenue", inv.status == "paid",
+            inv.currency == "NGN", inv.paid_at >= models.utcnow() - timedelta(days=days),
+        )
+        .group_by(customer.id, customer.name, customer.phone, customer.email)
+        .order_by(total.desc()).limit(10).all()
+    )
+    owner = db.get(models.User, data_owner_id)
+    link = _link_for(owner.storefront_slug) if owner and owner.storefront_enabled else None
+    return {"days": days, "store_link": link, "customers": [
+        {"name": name, "phone": phone, "email": email, "orders": orders, "total": str(amount),
+         "last_paid_at": _iso(last)}
+        for name, phone, email, orders, amount, last in rows
+    ]}
+
+
+class MeasurementEntry(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=40)
+    value: str = Field(min_length=1, max_length=60)
+
+
+class MeasurementsIn(BaseModel):
+    entries: list[MeasurementEntry] = Field(max_length=30)
+
+
+def _measurement_key(db: Session, request_id: int, owner_id: int) -> str:
+    row = db.query(models.StorefrontRequest).filter_by(id=request_id, user_id=owner_id).one_or_none()
+    key = (row.customer_phone or (row.customer_email or "").lower()) if row else ""
+    if not key:
+        raise HTTPException(404, "No buyer contact for this order.")
+    return key
+
+
+@router.get("/storefront/requests/{request_id}/measurements")
+def get_measurements(
+    request_id: int, response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """This business's saved measurements or notes for the buyer, matched by phone or email."""
+    response.headers["Cache-Control"] = "private, no-store"
+    key = _measurement_key(db, request_id, data_owner_id)
+    saved = db.query(models.CustomerMeasurement).filter_by(user_id=data_owner_id, contact_key=key).one_or_none()
+    return {"entries": saved.entries if saved else [], "updated_at": _iso(saved.updated_at) if saved else None}
+
+
+@router.put("/storefront/requests/{request_id}/measurements")
+def save_measurements(
+    request_id: int, payload: MeasurementsIn, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    key = _measurement_key(db, request_id, data_owner_id)
+    saved = db.query(models.CustomerMeasurement).filter_by(
+        user_id=data_owner_id, contact_key=key,
+    ).with_for_update().one_or_none()
+    entries = [entry.model_dump() for entry in payload.entries]
+    if saved is None:
+        saved = models.CustomerMeasurement(user_id=data_owner_id, contact_key=key, entries=entries)
+        db.add(saved)
+    else:
+        saved.entries = entries
+    db.commit()
+    return {"entries": saved.entries, "updated_at": _iso(saved.updated_at)}
+
+
+@public_router.get("/orders/{token}")
+@limiter.limit("60/minute")
+def track_order(
+    request: Request, token: str, response: Response, db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Buyer's private status page. Never exposes the buyer's contact details or address."""
+    from app.services.payment_provenance import payment_confirmation
+
+    if not 20 <= len(token) <= 64:
+        raise HTTPException(404, "Order not found.")
+    row = db.query(models.StorefrontRequest).filter_by(tracking_token=token).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Order not found.")
+    response.headers["Cache-Control"] = "private, no-store"
+    owner = db.get(models.User, row.user_id)
+    invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
+    current = orders.stage(row, invoice)
+    due = orders.payable(row, invoice)
+    settled = orders.balance_invoice(row) or invoice
+    return {
+        "store": {
+            "name": owner.business_name or owner.name, "slug": owner.storefront_slug,
+            "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL), "whatsapp_url": _wa_url(owner),
+        },
+        "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
+        "steps": [] if current in ("declined", "cancelled") else orders.steps(row, invoice),
+        "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
+        "created_at": _iso(row.created_at), "updated_at": _iso(row.fulfilment_updated_at),
+        "amount": str(row.order_total or (invoice.amount if invoice else row.amount)),
+        "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
+        "lines": [
+            {"description": line["description"], "quantity": line["quantity"], "product_id": line.get("product_id")}
+            for line in row.lines
+        ],
+        "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}" if due else None,
+        "payment_confirmation": payment_confirmation(settled, db) if settled else None,
+    }
 
 
 @public_router.post("/store/{slug}/order")

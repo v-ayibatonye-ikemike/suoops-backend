@@ -285,33 +285,23 @@ def test_invite_reinvite_pending(client, db_session):
 # ---------------------------------------------------------------------------
 
 
-def test_accept_invite_success(client, db_session, monkeypatch):
+def test_accept_invite_success(client, db_session):
     import datetime as dt
-
-    # SQLite stores datetimes naive; the route compares against
-    # datetime.now(timezone.utc) (aware). Patch the module clock to naive UTC
-    # so the comparison works under SQLite (production uses tz-aware Postgres).
-    import app.api.routes_admin_auth as _auth_mod
-
-    class _NaiveNow(dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return dt.datetime.utcnow()
-
-    monkeypatch.setattr(_auth_mod, "datetime", _NaiveNow)
 
     pending = make_admin(
         db_session,
         email="acceptme@suoops.com",
         is_active=False,
         invite_token="tok-123",
-        invite_expires_at=dt.datetime.utcnow() + dt.timedelta(days=3),
+        invite_expires_at=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=3),
     )
     r = client.post("/admin/auth/accept-invite", json={"token": "tok-123"})
     assert r.status_code == 200, r.text
     assert r.json()["access_token"]
     db_session.refresh(pending)
     assert pending.is_active is True
+    assert pending.invite_token is None and pending.invite_expires_at is None
+    assert client.post("/admin/auth/accept-invite", json={"token": "tok-123"}).status_code == 400
 
 
 def test_accept_invite_invalid_token_400(client, db_session):
@@ -319,27 +309,21 @@ def test_accept_invite_invalid_token_400(client, db_session):
     assert r.status_code == 400
 
 
-def test_accept_invite_expired_400(client, db_session, monkeypatch):
+def test_accept_invite_expired_400(client, db_session):
     import datetime as dt
 
-    import app.api.routes_admin_auth as _auth_mod
-
-    class _NaiveNow(dt.datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return dt.datetime.utcnow()
-
-    monkeypatch.setattr(_auth_mod, "datetime", _NaiveNow)
-
-    make_admin(
+    pending = make_admin(
         db_session,
         email="expired@suoops.com",
         is_active=False,
         invite_token="tok-exp",
-        invite_expires_at=dt.datetime.utcnow() - dt.timedelta(days=1),
+        invite_expires_at=dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=1),
     )
     r = client.post("/admin/auth/accept-invite", json={"token": "tok-exp"})
     assert r.status_code == 400
+    assert r.json()["detail"] == "Invitation has expired"
+    db_session.refresh(pending)
+    assert not pending.is_active
 
 
 def test_accept_invite_already_active_400(client, db_session):

@@ -77,7 +77,8 @@
   {% endif %}
   <footer>
     {% if created_by_name %}Prepared by: {{ created_by_name }}<br>{% endif %}
-    {% if confirmed_by_name %}Confirmed by: {{ confirmed_by_name }}{% endif %}
+    {% if payment_confirmation_label %}<strong>{{ payment_confirmation_label }}</strong><br>{% endif %}
+    {% if confirmed_by_name %}{{ 'Recorded by' if payment_confirmation in ('business', 'under_review') else 'Confirmed by' }}: {{ confirmed_by_name }}{% endif %}
     {% if watermark_text and not is_receipt %}{{ watermark_text }}{% endif %}
   </footer>
 </article>

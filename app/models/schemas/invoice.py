@@ -32,6 +32,9 @@ class InvoiceCreate(BaseModel):
     # Invoice type
     invoice_type: Literal["revenue", "expense"] = "revenue"
     storefront_request_id: int | None = Field(default=None, gt=0)
+    # With storefront_request_id: ask for a deposit first, or invoice the remaining balance.
+    deposit_amount: Decimal | None = Field(default=None, gt=0)
+    request_balance: bool = False
 
     # Revenue invoice fields (when invoice_type="revenue")
     customer_name: str | None = None
@@ -59,9 +62,13 @@ class InvoiceCreate(BaseModel):
 
     @model_validator(mode="after")
     def _validate_amounts(self) -> InvoiceCreate:
-        if self.storefront_request_id is not None:
-            if self.invoice_type != "revenue" or not (self.customer_phone or (self.customer_email or "").strip()):
-                raise ValueError("An invoice request requires a sales invoice with a phone number or email.")
+        # Storefront request invoices are sent to the contact on the request, filled in by the server.
+        if self.storefront_request_id is not None and self.invoice_type != "revenue":
+            raise ValueError("An invoice request requires a sales invoice.")
+        if (self.deposit_amount is not None or self.request_balance) and self.storefront_request_id is None:
+            raise ValueError("Deposits and balance invoices apply to storefront order requests.")
+        if self.deposit_amount is not None and self.request_balance:
+            raise ValueError("Send either a deposit invoice or a balance invoice.")
         if self.invoice_type == "revenue" and self.currency != "NGN":
             raise ValueError("Enter invoice prices in naira. Customers choose how to pay at checkout.")
         # A discount can never exceed the amount (that would make the payable
@@ -264,6 +271,10 @@ class InvoicePublicOut(BaseModel):
     account_number: str | None = None
     account_name: str | None = None
     paid_at: dt.datetime | None = None
+    # suoops | business | under_review; None until paid. See services/payment_provenance.
+    payment_confirmation: str | None = None
+    # Buyer's order status link when the invoice came from a storefront request.
+    tracking_url: str | None = None
     # True when the issuer has an active Paystack subaccount (can be paid online).
     online_payments_enabled: bool = False
     usdt_checkout_available: bool = False
@@ -315,7 +326,10 @@ class InvoiceVerificationOut(BaseModel):
     fulfilment_label: str | None = None  # human-readable
     created_at: dt.datetime
     verified_at: dt.datetime
+    # The document is genuine; payment_confirmation says who confirmed payment.
     authentic: bool = True
+    payment_confirmation: str | None = None
+    payment_confirmation_label: str | None = None
 
     @field_serializer("amount")
     def _serialize_amount(self, value: Decimal) -> str:

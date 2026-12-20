@@ -1301,7 +1301,9 @@ def _settle_refunded_delivery_fee(db: Session, escrow: models.StorefrontOrderEsc
             .populate_existing().with_for_update().first()
         )
         if seller is not None:
-            seller.wallet_balance_kobo = int(getattr(seller, "wallet_balance_kobo", 0) or 0) - fee
+            from app.models.integrity_models import adjust
+
+            adjust(seller, -fee, "delivery_fee_recovery", reference=f"escrow:{escrow.id}")
             db.commit()
             logger.info(
                 "Seller %s absorbed delivery fee %s kobo (delivered order refunded, escrow %s)",

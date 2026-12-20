@@ -754,10 +754,17 @@ class Testimonial(Base):
 
 
 class StorefrontRequest(Base):
-    """An unpaid cart, removed when dismissed or converted to a manual invoice."""
+    """A buyer's order request: pending review, invoiced (then fulfilled) or declined.
+
+    ``tracking_token`` is the buyer's private status link. Fulfilment progress is
+    set by the business; payment state comes from the linked invoice.
+    """
 
     __tablename__ = "storefront_request"
-    __table_args__ = (Index("ix_storefront_request_owner_id", "user_id", "id"),)
+    __table_args__ = (
+        Index("ix_storefront_request_owner_id", "user_id", "id"),
+        Index("ix_storefront_request_owner_status", "user_id", "status"),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
@@ -769,6 +776,44 @@ class StorefrontRequest(Base):
     amount: Mapped[Decimal] = mapped_column(Numeric(18, 2))
     lines: Mapped[list[dict]] = mapped_column(JSON)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    status: Mapped[str] = mapped_column(String(20), default="pending", server_default="pending")
+    invoice_id: Mapped[int | None] = mapped_column(ForeignKey("invoice.id", ondelete="SET NULL"))
+    fulfilment_method: Mapped[str | None] = mapped_column(String(10))
+    needed_by: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    fulfilment_status: Mapped[str | None] = mapped_column(String(20))
+    fulfilment_updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    tracking_token: Mapped[str | None] = mapped_column(String(64), unique=True)
+    # Deposit orders: ``invoice`` asks for the deposit and ``balance_invoice`` for the rest.
+    order_total: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    deposit_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    balance_invoice_id: Mapped[int | None] = mapped_column(ForeignKey("invoice.id", ondelete="SET NULL"))
+    # One-off reminders: buyer before the needed-by time, buyer about an unpaid
+    # invoice, and the seller about a request still waiting for review.
+    reminder_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    followup_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    merchant_reminded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # WhatsApp chat the buyer linked by messaging their tracking code; updates use the free 24-hour window.
+    whatsapp_updates_to: Mapped[str | None] = mapped_column(String(20))
+
+    invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[invoice_id])
+    balance_invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[balance_invoice_id])
+
+
+class CustomerMeasurement(Base):
+    """A business's private notes for one buyer, e.g. a tailor's measurements.
+
+    Keyed by the buyer's normalised phone (or email) because ``Customer`` rows
+    are shared across businesses.
+    """
+
+    __tablename__ = "customer_measurement"
+    __table_args__ = (UniqueConstraint("user_id", "contact_key", name="uq_customer_measurement_contact"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
+    contact_key: Mapped[str] = mapped_column(String(255))
+    entries: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class StorefrontStockNotification(Base):
@@ -1111,3 +1156,7 @@ class SocialPost(Base):
 
     product: Mapped[Product] = relationship("Product")  # type: ignore
     user: Mapped[User] = relationship("User")  # type: ignore
+
+
+# Registers the wallet ledger, integrity alerts and their flush listener with every model import.
+from app.models import integrity_models  # noqa: E402,F401

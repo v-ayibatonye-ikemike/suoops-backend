@@ -207,7 +207,9 @@ class AuthService:
                     # Credit the influencer signup bonus to the wallet at ₦30 per
                     # bonus invoice (matching the migration rate) — commission model.
                     bonus_kobo = code_obj.bonus_invoices * 3000
-                    user.wallet_balance_kobo += bonus_kobo
+                    from app.models.integrity_models import adjust
+
+                    adjust(user, bonus_kobo, "referral_bonus", note=referral_code_str[:255])
                     self.db.commit()
                     logger.info(
                         "Credited ₦%d bonus wallet to user %s via code %s",

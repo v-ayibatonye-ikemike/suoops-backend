@@ -461,12 +461,49 @@ They require courier delivery plus the inspection window, or buyer confirmation.
 Overdue undelivered/unconfirmed bookings enter the existing admin-review flow.
 No schema migration or delivery/outreach flag enablement is part of this change.
 
+### Wallet ledger and financial integrity
+
+Every wallet balance change is recorded in the append-only `wallet_entry` table
+(migration `20261220_wallet_ledger`, which records each existing balance as an
+opening entry). Change balances only with
+`app.models.integrity_models.adjust(user, delta_kobo, kind, reference=...)`.
+A `(kind, reference)` pair is unique, so a payment reference cannot credit a
+wallet twice and an invoice cannot be fee-charged twice under one kind. An ORM
+balance change made without `adjust` is still recorded, as `unattributed`, and
+raises an alert. Bulk SQL updates bypass the ORM and must add their own entry,
+as `deduct_invoice_balance` does.
+
+The `integrity.reconcile` task runs daily at 05:30 UTC. It checks that balances
+equal their ledger, top-up credits match verified Paystack payments (and that
+verified top-ups were credited), and recorded manual invoice fees equal their
+wallet debits. It also flags unattributed changes and negative balances, then
+emails counts only to support@suoops.com. Review alerts under **Admin > Fraud >
+Financial integrity**. Only super-admins can resolve alerts or run the check on
+demand, and every resolution needs a note. Resolving wallet drift accepts the
+current balance with an audited `reconciliation_adjustment` entry; correct a
+wrong balance with an admin credit first. Findings that recur reopen.
+
+Receipts, QR verification and the public invoice API report
+`payment_confirmation`: `suoops` (a provider verified the money: online
+invoices, Bitnob checkouts and charged storefront escrow), `business` (the
+business recorded it; SuoOps did not process it) or `under_review`.
+
 ### Dependency security checks
 
 The dependency scan workflow fails on both known vulnerabilities and scanner
 errors, and attempts to upload its JSON report even on failure. To reproduce the
-scan locally, run `pip-audit -r requirements.txt --format json`. The workflow's
-explicit advisory exception remains documented in its configuration.
+scan locally, run `pip-audit -r requirements.txt --format json`. The same workflow
+runs weekly. Dependabot proposes weekly Python, Docker and Actions updates;
+the frontend configuration covers both npm lockfiles and Actions.
+
+The production checks summary records the release suite and container job
+results. The latter builds a disposable image, checks its non-root user and
+Python dependency consistency, and retains a package inventory for 14 days.
+It does not publish the image. Review CodeQL, secret and dependency checks
+separately. Never copy raw logs, credentials or customer data into AI prompts.
+For assisted remediation, give Copilot the advisory ID and affected package
+version, request a minimal compatible update and regression test, then review
+the diff and require passing checks before merging.
 
 Both frontend applications use ESLint's flat configuration and the ESLint CLI.
 Their Next.js lint plugin is intentionally pinned to 14.2.35 with patched

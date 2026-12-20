@@ -268,7 +268,9 @@ class InvoiceStatusMixin:
             )
         ):
             self.enforce_quota(issuer_id, "revenue", amount=invoice.amount)
-            self.deduct_invoice_balance(issuer_id, amount=invoice.amount)
+            self.deduct_invoice_balance(
+                issuer_id, amount=invoice.amount, reference=invoice.invoice_id, kind="invoice_fee_on_confirm",
+            )
 
         invoice.status = status
 
@@ -919,35 +921,40 @@ class InvoiceStatusMixin:
 
             from app.services.inventory import build_inventory_service
 
-            # Check if any lines have products linked
-            has_inventory_items = any(line.product_id for line in invoice.lines)
-            if not has_inventory_items:
+            sales = [
+                (line.product_id, line.quantity, line.unit_price, line.id)
+                for line in invoice.lines if line.product_id
+            ]
+            if not sales:
+                # A deposit order's goods leave stock once, when its balance invoice is paid.
+                order = self.db.query(models.StorefrontRequest).filter_by(balance_invoice_id=invoice.id).first()
+                sales = [
+                    (line["product_id"], line["quantity"], line["unit_price"], None)
+                    for line in (order.lines if order else []) if line.get("product_id")
+                ]
+            if not sales:
                 return
 
             inventory_service = build_inventory_service(self.db, invoice.issuer_id)
 
-            # Process each line item
-            for line in invoice.lines:
-                if not line.product_id:
-                    continue
-
+            for product_id, quantity, unit_price, line_id in sales:
                 try:
                     inventory_service.record_sale(
-                        product_id=line.product_id,
-                        quantity=line.quantity,
-                        unit_price=Decimal(str(line.unit_price)),
-                        invoice_line_id=line.id,
+                        product_id=product_id,
+                        quantity=quantity,
+                        unit_price=Decimal(str(unit_price)),
+                        invoice_line_id=line_id,
                         reference_id=invoice.invoice_id,
                     )
                     logger.info(
-                        f"Stock deducted for product {line.product_id}: "
-                        f"{line.quantity} units via invoice {invoice.invoice_id}"
+                        f"Stock deducted for product {product_id}: "
+                        f"{quantity} units via invoice {invoice.invoice_id}"
                     )
                 except ValueError as e:
                     # Log insufficient stock but don't block payment
                     logger.warning(
                         "Insufficient stock for product %s on invoice %s: %s",
-                        line.product_id,
+                        product_id,
                         invoice.invoice_id,
                         e,
                     )

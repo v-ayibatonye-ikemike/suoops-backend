@@ -13,6 +13,7 @@ from app.db.session import get_db
 from app.models import models, schemas
 from app.services import exchange_rate, invoice_pdf_share, usd_checkout
 from app.services.invoice_service import build_invoice_service
+from app.services.payment_provenance import payment_confirmation
 from app.storage.s3_client import s3_client
 from app.utils.invoice_assets import checkout_assets, reserved_asset
 from app.utils.invoice_delivery import hide_merchant_bank, invoice_has_contact, is_online_only
@@ -30,6 +31,20 @@ def _usd_estimate(amount: Decimal) -> str | None:
     if observation is None:
         return None
     return str((Decimal(str(amount)) / observation.rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _tracking_url(invoice, db: Session | None) -> str | None:
+    from app.services.storefront_orders import tracking_url
+
+    if db is None or getattr(invoice, "id", None) is None:
+        return None
+    from sqlalchemy import or_
+
+    request = models.StorefrontRequest
+    token = db.query(request.tracking_token).filter(
+        or_(request.invoice_id == invoice.id, request.balance_invoice_id == invoice.id),
+    ).scalar()
+    return tracking_url(token)
 
 
 def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[str, object]:
@@ -129,6 +144,8 @@ def _public_invoice_payload(invoice, issuer, db: Session | None = None) -> dict[
         "due_date": invoice.due_date,
         "created_at": invoice.created_at,
         "paid_at": invoice.paid_at,
+        "payment_confirmation": payment_confirmation(invoice, db),
+        "tracking_url": _tracking_url(invoice, db),
         "customer_name": customer_name,
         "business_name": getattr(issuer, "business_name", None),
         **public_verification(issuer),

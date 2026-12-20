@@ -39,6 +39,7 @@ from .growth_tasks import (
     send_payment_upsells,
     send_weekly_free_summary,
 )
+from .integrity_tasks import reconcile_financial_integrity
 from .maintenance_tasks import (
     cleanup_stale_webhooks,
     delete_inactive_accounts,
@@ -57,6 +58,7 @@ from .messaging_tasks import (
 from .morning_insights_tasks import (
     send_morning_insights,
 )
+from .order_tasks import send_order_reminders
 
 # Re-export all tasks for backward compatibility
 from .pdf_tasks import (
@@ -78,6 +80,8 @@ from .welcome_tasks import (
 )
 
 __all__ = [
+    "reconcile_financial_integrity",
+    "send_order_reminders",
     "refresh_merchants",
     # PDF tasks
     "generate_invoice_pdf_async",

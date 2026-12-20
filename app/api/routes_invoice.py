@@ -214,6 +214,20 @@ async def create_invoice(
 
     svc = get_invoice_service_for_user(data_owner_id, db)
 
+    if data.storefront_request_id is not None:
+        # Sellers never see a request's contact details before invoicing, so the
+        # invoice always goes to the buyer's own phone or email from the request.
+        request_contact = db.query(
+            models.StorefrontRequest.customer_phone, models.StorefrontRequest.customer_email,
+        ).filter_by(id=data.storefront_request_id, user_id=data_owner_id).one_or_none()
+        if request_contact is None or not any(request_contact):
+            raise HTTPException(
+                status_code=400, detail="This order request is no longer available. Refresh your orders.",
+            )
+        data = data.model_copy(update={
+            "customer_phone": request_contact.customer_phone, "customer_email": request_contact.customer_email,
+        })
+
     # Ensure PDF exists before sending notifications so it's available when customer replies
     effective_async = async_pdf
     if async_pdf and (data.customer_email or data.customer_phone):
@@ -708,6 +722,9 @@ def verify_invoice(invoice_id: str, db: DbDep):
 
     escrow = db.query(StorefrontOrderEscrow).filter(StorefrontOrderEscrow.invoice_id == invoice.id).first()
     fulfilment_status, fulfilment_label = _fulfilment(escrow)
+    from app.services.payment_provenance import LABELS, payment_confirmation
+
+    confirmation = payment_confirmation(invoice, db)
 
     return schemas.InvoiceVerificationOut(
         invoice_id=invoice_id,
@@ -722,6 +739,8 @@ def verify_invoice(invoice_id: str, db: DbDep):
         created_at=invoice.created_at,
         verified_at=datetime.now(timezone.utc),
         authentic=True,
+        payment_confirmation=confirmation,
+        payment_confirmation_label=LABELS.get(confirmation or ""),
     )
 
 
