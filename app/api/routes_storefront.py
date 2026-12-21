@@ -1930,6 +1930,32 @@ def product_share_card(
     return Response(png, media_type="image/png", headers={"Cache-Control": "private, no-store"})
 
 
+@router.get("/storefront/share-card")
+def storefront_share_card(
+    data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)], layout: Literal["story", "square"] = "story",
+) -> Response:
+    """A branded card for the whole store with a 'Scan to order' QR, for Status, Instagram or print."""
+    from app.services.share_cards import hours_summary, render_store_card
+
+    owner = db.get(models.User, data_owner_id)
+    if owner is None or not (owner.storefront_enabled and owner.storefront_slug and owner.store_status == "active"):
+        raise HTTPException(400, "Turn on your storefront first. The card's QR opens your store.")
+    images = [
+        p.image_url for p in db.query(Product).filter(
+            Product.user_id == data_owner_id, Product.is_active.is_(True), Product.image_url.isnot(None),
+        ).order_by(Product.storefront_featured.desc(), Product.id.desc()).limit(3)
+    ]
+    png = render_store_card(
+        layout=layout, business_name=owner.business_name or owner.name or "",
+        description=owner.storefront_description, city=owner.storefront_city,
+        hours=hours_summary(owner.storefront_hours), link=_link_for(owner.storefront_slug) or "",
+        logo=_asset_bytes(owner.logo_url),
+        product_images=[b for b in (_asset_bytes(url) for url in images) if b],
+    )
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, no-store"})
+
+
 @router.get("/storefront/top-customers")
 def top_customers(
     response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
