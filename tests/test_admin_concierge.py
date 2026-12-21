@@ -43,6 +43,12 @@ def test_price_lists_in_common_formats():
         ("Tasting session", Decimal("5000")),
     ]
     assert skipped == ["Call us"]
+    hostile = "!" + "--" * 50_000 + "x"
+    assert parse_price_list(hostile) == ([], [hostile[:120]])
+    assert parse_price_list("Rice at 2,500\nDelivery for N1500\nBad 1.234")[0] == [
+        ("Rice", Decimal("2500")),
+        ("Delivery", Decimal("1500")),
+    ]
 
 
 def test_setup_needs_recorded_owner_agreement_that_expires(client, db_session, admin, business):

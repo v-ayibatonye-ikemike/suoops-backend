@@ -7,7 +7,6 @@ Bank, payout, wallet, invoices, customers and messages are deliberately out of r
 from __future__ import annotations
 
 import datetime as dt
-import re
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
@@ -248,11 +247,40 @@ def add_product(
     return _summary(db, user)
 
 
-_PRICE_LINE = re.compile(
-    r"^(?P<name>.*?\S)\s*(?:[-–—:|=]+|\bat\b|\bfor\b)?\s*(?:(?<![a-z])(?:₦|NGN|N))?\s*"
-    r"(?P<amount>\d[\d,]*(?:\.\d{1,2})?)\s*(?P<k>k)?\s*$",
-    re.IGNORECASE,
-)
+_SEPARATORS = " \t-–—:|="
+MAX_LINE = 300
+
+
+def _split_price(line: str) -> tuple[str, Decimal] | None:
+    """Split 'name … 25,000' / '₦18,500' / '5k' from the end of a line in linear time (no backtracking)."""
+    text = line.rstrip()
+    multiplier = Decimal(1)
+    if text[-1:].lower() == "k":
+        multiplier, text = Decimal(1000), text[:-1].rstrip()
+    end = len(text)
+    i = end
+    while i > 0 and (text[i - 1].isdigit() or text[i - 1] in ",."):
+        i -= 1
+    digits = text[i:end].replace(",", "")
+    if not digits or not digits[0].isdigit():
+        return None
+    try:
+        amount = Decimal(digits)
+    except InvalidOperation:
+        return None
+    if amount.as_tuple().exponent < -2:
+        return None
+    head = text[:i].rstrip()
+    for prefix in ("₦", "NGN", "N"):
+        # The naira prefix only counts when it isn't the end of a word ("session 5k" keeps its "n").
+        if head.upper().endswith(prefix) and not head[: len(head) - len(prefix)][-1:].isalpha():
+            head = head[: len(head) - len(prefix)]
+            break
+    head = head.rstrip(_SEPARATORS)
+    for word in (" at", " for"):
+        if head.lower().endswith(word):
+            head = head[: -len(word)].rstrip(_SEPARATORS)
+    return (head, amount * multiplier) if head else None
 
 
 def parse_price_list(text: str) -> tuple[list[tuple[str, Decimal]], list[str]]:
@@ -263,16 +291,11 @@ def parse_price_list(text: str) -> tuple[list[tuple[str, Decimal]], list[str]]:
         line = raw.strip().lstrip("•*-– ").strip()
         if not line:
             continue
-        match = _PRICE_LINE.match(line)
-        name = match.group("name").rstrip(" -–—:|=") if match else ""
-        try:
-            amount = Decimal(match.group("amount").replace(",", "")) if match else None
-        except InvalidOperation:
-            amount = None
-        if not match or not name or amount is None or len(name) > 200:
+        parsed = _split_price(line) if len(line) <= MAX_LINE else None
+        if not parsed or len(parsed[0]) > 200:
             skipped.append(raw.strip()[:120])
             continue
-        items.append((name, amount * 1000 if match.group("k") else amount))
+        items.append(parsed)
     return items, skipped
 
 
