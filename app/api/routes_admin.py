@@ -1459,6 +1459,10 @@ def onboard_sme(
         adjust(user, CONCIERGE_WALLET_KOBO - current_kobo, "concierge_credit", admin_id=admin_user.id)
         wallet_credited = True
 
+    if is_new:
+        from app.api.routes_admin_concierge import record_onboarding_consent
+
+        record_onboarding_consent(db, admin_user, user.id, payload.business_name)
     db.commit()
 
     # ── 3. Create team + invite staff ────────────────────────────

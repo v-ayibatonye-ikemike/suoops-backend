@@ -123,6 +123,11 @@ async def upload_product_image(
     file: UploadFile = File(...),
 ):
     """Upload a product image (shown on the storefront)."""
+    return await store_product_image(service, product_id, file)
+
+
+async def store_product_image(service, product_id: int, file: UploadFile) -> schemas.ProductOut:
+    """Validate, optimise and attach an image to one of the service owner's products."""
     product = service.get_product(product_id)
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")

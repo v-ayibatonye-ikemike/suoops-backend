@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 
-from sqlalchemy import Boolean, DateTime, String, func
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Index, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base_class import Base
@@ -117,3 +117,22 @@ class AdminIpAllowlistEntry(Base):
 
     def __repr__(self) -> str:
         return f"<AdminIpAllowlistEntry {self.cidr}>"
+
+
+class ConciergeLog(Base):
+    """Every concierge setup step an admin takes on a business, including the owner's consent.
+
+    A ``consent`` row records that the owner agreed (with a note) and unlocks setup
+    for 48 hours. Bank and payout details are never editable through concierge.
+    """
+
+    __tablename__ = "concierge_log"
+    __table_args__ = (Index("ix_concierge_log_user_id", "user_id", "created_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"))
+    admin_id: Mapped[int | None] = mapped_column(ForeignKey("admin_users.id", ondelete="SET NULL"))
+    admin_email: Mapped[str] = mapped_column(String(255))
+    action: Mapped[str] = mapped_column(String(40))
+    detail: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
