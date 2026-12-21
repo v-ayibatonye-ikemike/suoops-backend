@@ -528,6 +528,21 @@ including part payments by name. It records nothing; the seller records each
 payment with the credit text as `source_text`, and a fingerprint stops the same
 transfer being recorded twice.
 
+#### Concierge setup
+
+Admins can set up a business's order or booking page for them at
+`/admin/concierge?id=<user id>` (linked from Businesses and after Onboard), via
+`/admin/concierge/{user_id}` endpoints (`app/api/routes_admin_concierge.py`).
+Every write needs a recorded owner agreement (`consent`, with a note) from the
+last 48 hours; accounts created through `/admin/sme-onboard` get one
+automatically. Admins can edit page settings and opening hours (bookings must
+fall inside them), the logo, and products or bookable services, including a
+pasted price list (`Chocolate cake – 25000`, `₦18,500`, `5k`). Products added
+this way have stock tracking off. Handover sends the owner their link on
+WhatsApp inside the free 24-hour window, otherwise by email. Every step is
+stored in `concierge_log` and the audit log. Bank, payout, wallet, invoices,
+customers and messages are not reachable through concierge.
+
 #### Social share metrics
 
 `GET /admin/metrics/share?period=week|month|half|year&which=last|current`
