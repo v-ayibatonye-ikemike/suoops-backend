@@ -132,6 +132,31 @@ def test_share_cards_render_for_live_priced_products(client, db_session, request
     assert client.get(f"/inventory/products/{product.id}/share-card").status_code == 400
 
 
+def test_store_business_card_renders_the_whole_store(client, db_session, request):
+    import io
+
+    from PIL import Image
+
+    from app.services.share_cards import hours_summary
+
+    assert hours_summary({
+        "0": {"open": "09:00", "close": "17:00"}, "1": {"open": "09:00", "close": "17:00"},
+        "2": {"open": "09:00", "close": "17:00"}, "5": {"open": "10:00", "close": "16:00"},
+    }) == "Mon-Wed 09:00-17:00, Sat 10:00-16:00"
+    assert hours_summary(None) is None
+
+    owner, _, _, _ = request.getfixturevalue("manual_store")
+    owner.storefront_description = "Custom celebration cakes and small chops for every occasion"
+    db_session.commit()
+    for layout, size in (("story", (1080, 1920)), ("square", (1080, 1080))):
+        response = client.get(f"/inventory/storefront/share-card?layout={layout}")
+        assert response.status_code == 200 and response.headers["content-type"] == "image/png"
+        assert Image.open(io.BytesIO(response.content)).size == size
+    owner.storefront_enabled = False
+    db_session.commit()
+    assert client.get("/inventory/storefront/share-card").status_code == 400
+
+
 def test_reminders_nudge_buyers_and_sellers_once(client, db_session, request):
     owner, _, payload, notify = request.getfixturevalue("manual_store")
     now = models.utcnow()

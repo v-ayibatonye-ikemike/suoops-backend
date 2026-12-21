@@ -481,6 +481,9 @@ over 12 hours. `GET /inventory/storefront/top-customers` ranks buyers by paid NG
 revenue (default 90 days). `GET /inventory/products/{id}/share-card?layout=story|square`
 returns a PNG with the photo, storefront price, brand and an order QR; it needs
 an active storefront and a selling price.
+`GET /inventory/storefront/share-card?layout=story|square` returns the store's
+business card: logo, name, description, city, opening hours, up to three product
+photos and a "Scan to order" QR for the store link (Settings, next to QR code).
 
 `GET /admin/storefronts` uses the public directory's SQL checks. Active, enabled,
 unflagged stores need a link, logo, description, state, online payments and a
