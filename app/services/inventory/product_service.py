@@ -102,6 +102,7 @@ class ProductService(BaseInventoryService):
             unit=data.unit,
             track_stock=data.track_stock,
             fulfilment_type=data.fulfilment_type,
+            duration_minutes=data.duration_minutes,
             image_url=data.image_url,
         )
         self._db.add(product)

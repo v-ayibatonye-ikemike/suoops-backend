@@ -151,6 +151,8 @@ class Product(Base):
     fulfilment_type: Mapped[str] = mapped_column(
         String(20), default="physical", server_default="physical", nullable=False
     )
+    # Bookable services: how long one booking takes (None = the 60-minute default).
+    duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # Media
     image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)

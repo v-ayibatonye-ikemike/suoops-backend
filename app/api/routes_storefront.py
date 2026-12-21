@@ -13,6 +13,7 @@ import io
 import logging
 import re
 from collections import OrderedDict
+from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Literal
@@ -151,6 +152,7 @@ class StorefrontUpdateIn(BaseModel):
     # Page + Instagram (a curated daily batch, not every product). Off by
     # default — see User.social_promotion_opt_in.
     social_promotion_opt_in: bool | None = None
+    booking_capacity: int | None = Field(default=None, ge=1, le=50)
 
 
 class StorefrontOut(BaseModel):
@@ -175,6 +177,7 @@ class StorefrontOut(BaseModel):
     listable_product_count: int = 0
     suggestions: list[str] = Field(default_factory=list)
     social_promotion_opt_in: bool = False
+    booking_capacity: int = 1
 
 
 def _storefront_out(db: Session, user) -> StorefrontOut:
@@ -201,6 +204,7 @@ def _storefront_out(db: Session, user) -> StorefrontOut:
         listable_product_count=_listable_product_count(db, user.id),
         suggestions=_storefront_suggestions(db, user),
         social_promotion_opt_in=bool(user.social_promotion_opt_in),
+        booking_capacity=user.booking_capacity or 1,
     )
 
 
@@ -420,6 +424,8 @@ def _apply_storefront_profile(db: Session, user, payload: StorefrontUpdateIn) ->
         user.storefront_announcement = payload.announcement.strip() or None
     if payload.social_promotion_opt_in is not None:
         user.social_promotion_opt_in = payload.social_promotion_opt_in
+    if payload.booking_capacity is not None:
+        user.booking_capacity = payload.booking_capacity
 
 
 @router.patch("/storefront", response_model=StorefrontOut)
@@ -1151,6 +1157,8 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
                 "image_url": _presign(p.image_url, expires_in=_PUBLIC_ASSET_TTL),
                 "in_stock": (not p.track_stock) or (p.quantity_in_stock > 0),
                 "fulfilment_type": getattr(p, "fulfilment_type", "physical"),
+                "duration_minutes": (getattr(p, "duration_minutes", None) or 60)
+                if getattr(p, "fulfilment_type", "physical") == "service" else None,
                 # Category pack fee (₦) — one flat pack is added to an order that
                 # contains any packaged item; the frontend shows it in the total.
                 "pack_price": (float(p.category.pack_price) if p.category and p.category.pack_price else None),
@@ -1588,6 +1596,14 @@ def request_store_invoice(
     if payload.fulfilment_method and not physical:
         raise HTTPException(422, "Pickup or delivery is not needed for this order.")
     method = (payload.fulfilment_method or ("delivery" if payload.delivery_address else "pickup")) if physical else None
+    from app.services import booking_slots
+
+    # A cart of services at a store with opening hours is a booking: it needs a free slot.
+    booking_minutes = 0 if physical or not owner.storefront_hours else booking_slots.service_minutes(
+        products, payload.items,
+    )
+    if booking_minutes and not payload.needed_by:
+        raise HTTPException(422, "Choose a date and time for your booking.")
     if not physical and payload.needed_by and owner.storefront_hours:
         if not _within_hours(owner.storefront_hours, payload.needed_by):
             store_name = owner.business_name or owner.name or "the business"
@@ -1611,9 +1627,14 @@ def request_store_invoice(
     for row in recent:
         if row.lines == snapshot and row.reference_photo == photo and _same_time(row.needed_by, payload.needed_by):
             return {"received": True, "tracking_url": orders.tracking_url(row.tracking_token)}
+    # Checked under the store row lock, so two buyers can't both take the last place in a slot.
+    if booking_minutes and not booking_slots.is_free(db, owner, payload.needed_by, booking_minutes):
+        raise HTTPException(409, "That time is no longer available. Choose another time.")
     entry = pending(
         **contact, customer_name=payload.customer_name, amount=total, lines=snapshot, reference_photo=photo,
-        needed_by=payload.needed_by, tracking_token=orders.new_token(),
+        # Stored in UTC: every reader treats a time without an offset as UTC.
+        needed_by=payload.needed_by.astimezone(timezone.utc) if payload.needed_by else None,
+        tracking_token=orders.new_token(), duration_minutes=booking_minutes or None,
     )
     db.add(entry)
     db.flush()
@@ -1629,6 +1650,20 @@ def request_store_invoice(
     )
     db.commit()
     return {"received": True, "tracking_url": url}
+
+
+@public_router.get("/store/{slug}/slots")
+@limiter.limit("120/minute")
+def store_booking_slots(
+    request: Request, slug: str, db: Annotated[Session, Depends(get_db)],
+    date: date_type = Query(...), minutes: int = Query(60, ge=15, le=720),
+) -> dict:
+    """Free booking start times (Lagos) on one day for a booking of ``minutes``."""
+    from app.services import booking_slots
+
+    owner = _lookup_store(db, slug)
+    return {"date": date.isoformat(), "timezone": "Africa/Lagos",
+            "slots": booking_slots.free_slots(db, owner, date, minutes)}
 
 
 _DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -1676,7 +1711,7 @@ def list_store_requests(
                 "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
                 "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
                 "fulfilment_method": row.fulfilment_method,
-                "needed_by": _iso(row.needed_by),
+                "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
                 "has_photo": has_photo,
                 "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
             }
@@ -1755,6 +1790,7 @@ def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
         "customer_email": row.customer_email,
         "delivery_address": invoice.storefront_delivery_address or row.delivery_address,
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
+        "duration_minutes": row.duration_minutes,
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
         "invoice_id": invoice.invoice_id, "invoice_status": invoice.status,
         "amount": str(row.order_total if row.deposit_amount is not None else invoice.amount),
@@ -2024,6 +2060,7 @@ def track_order(
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
         "steps": [] if current in ("declined", "cancelled") else orders.steps(row, invoice),
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
+        "duration_minutes": row.duration_minutes,
         "created_at": _iso(row.created_at), "updated_at": _iso(row.fulfilment_updated_at),
         "amount": str(row.order_total or (invoice.amount if invoice else row.amount)),
         "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
