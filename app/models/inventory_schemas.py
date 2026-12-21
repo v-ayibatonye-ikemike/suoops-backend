@@ -82,6 +82,8 @@ class ProductCreate(BaseModel):
     track_stock: bool = True
     # Fulfilment: physical items are delivered; service/digital are not.
     fulfilment_type: Literal["physical", "service", "digital"] = "physical"
+    # Bookable services: minutes one booking takes (defaults to 60).
+    duration_minutes: int | None = Field(None, ge=15, le=720)
 
     # Media
     image_url: str | None = None
@@ -112,6 +114,7 @@ class ProductUpdate(BaseModel):
     track_stock: bool | None = None
     is_active: bool | None = None
     fulfilment_type: Literal["physical", "service", "digital"] | None = None
+    duration_minutes: int | None = Field(None, ge=15, le=720)
     image_url: str | None = None
     # Opt out of the storefront-wide social promotion opt-in for this one item.
     exclude_from_social: bool | None = None
@@ -142,6 +145,7 @@ class ProductOut(BaseModel):
     is_active: bool = True
     track_stock: bool = True
     fulfilment_type: str = "physical"
+    duration_minutes: int | None = None
     exclude_from_social: bool = False
 
     image_url: str | None = None

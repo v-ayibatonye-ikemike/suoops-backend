@@ -212,6 +212,7 @@ class ConciergeProductIn(BaseModel):
     price: Decimal = Field(ge=0, le=Decimal("100000000"))
     description: str | None = Field(default=None, max_length=1000)
     fulfilment_type: Literal["physical", "service", "digital"] = "physical"
+    duration_minutes: int | None = Field(default=None, ge=15, le=720)
 
 
 def _create_product(db: Session, user_id: int, item: ConciergeProductIn):
@@ -221,6 +222,7 @@ def _create_product(db: Session, user_id: int, item: ConciergeProductIn):
         selling_price=item.price,
         description=(item.description or "").strip() or None,
         fulfilment_type=item.fulfilment_type,
+        duration_minutes=item.duration_minutes if item.fulfilment_type == "service" else None,
         track_stock=False,
         unit="service" if item.fulfilment_type == "service" else "pcs",
     )

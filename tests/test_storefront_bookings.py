@@ -83,6 +83,72 @@ def test_service_bookings_must_fall_within_opening_hours(client, db_session, req
     assert client.post(REQUESTS, json={**payload, "needed_by": at(10)}).status_code == 201
 
 
+def test_slots_come_from_hours_duration_and_capacity(db_session, request):
+    from app.services import booking_slots
+
+    owner, _, _, _ = request.getfixturevalue("manual_store")
+    owner.storefront_hours = {"0": {"open": "09:00", "close": "12:00"}}
+    db_session.commit()
+    lagos = storefront_orders._lagos()
+    sunday = dt.datetime(2026, 12, 27, 8, 0, tzinfo=lagos)
+    monday = dt.date(2026, 12, 28)
+    assert booking_slots.free_slots(db_session, owner, monday, 60, now=sunday) == [
+        "09:00", "09:30", "10:00", "10:30", "11:00",
+    ]
+    assert booking_slots.free_slots(db_session, owner, monday, 120, now=sunday) == ["09:00", "09:30", "10:00"]
+    # The lead time hides slots less than an hour away; closed days have none.
+    soon = dt.datetime(2026, 12, 28, 9, 10, tzinfo=lagos)
+    assert booking_slots.free_slots(db_session, owner, monday, 60, now=soon) == ["10:30", "11:00"]
+    assert booking_slots.free_slots(db_session, owner, monday + dt.timedelta(days=1), 60, now=sunday) == []
+
+    booked = models.StorefrontRequest(
+        user_id=owner.id, customer_name="A", amount=1, lines=[], status="pending",
+        needed_by=dt.datetime(2026, 12, 28, 9, 0, tzinfo=dt.UTC), duration_minutes=60,  # 10:00 in Lagos
+    )
+    db_session.add(booked)
+    db_session.commit()
+    assert booking_slots.free_slots(db_session, owner, monday, 60, now=sunday) == ["09:00", "11:00"]
+    owner.booking_capacity = 2
+    db_session.commit()
+    assert booking_slots.free_slots(db_session, owner, monday, 60, now=sunday)[2] == "10:00"
+    owner.booking_capacity = 1
+    booked.status = "declined"
+    db_session.commit()
+    assert "10:00" in booking_slots.free_slots(db_session, owner, monday, 60, now=sunday)
+
+
+def test_bookings_need_a_free_slot_and_cannot_double_book(client, db_session, request):
+    owner, product, payload, _ = request.getfixturevalue("manual_store")
+    product.fulfilment_type = "service"
+    product.duration_minutes = 30
+    owner.storefront_hours = {str(day): {"open": "09:00", "close": "17:00"} for day in range(7)}
+    db_session.commit()
+    lagos = storefront_orders._lagos()
+    day = dt.datetime.now(lagos).date() + dt.timedelta(days=2)
+    at = lambda hhmm: dt.datetime.combine(day, dt.time.fromisoformat(hhmm), lagos).isoformat()  # noqa: E731
+
+    catalog = client.get("/public/store/teststore").json()
+    assert catalog["products"][0]["duration_minutes"] == 30
+    slots = client.get(f"/public/store/teststore/slots?date={day}&minutes=60").json()["slots"]
+    assert slots[0] == "09:00" and slots[-1] == "16:00" and "10:00" in slots
+
+    assert client.post(REQUESTS, json=payload).json()["detail"] == "Choose a date and time for your booking."
+    assert client.post(REQUESTS, json={**payload, "needed_by": at("10:15")}).status_code == 409
+    first = client.post(REQUESTS, json={**payload, "needed_by": at("10:00")})
+    assert first.status_code == 201
+    assert client.post(REQUESTS, json={**payload, "needed_by": at("10:00")}).json() == first.json()
+    taken = client.post(REQUESTS, json={**payload, "customer_email": "other@example.com", "needed_by": at("10:30")})
+    assert taken.status_code == 409 and "no longer available" in taken.json()["detail"]
+    slots = client.get(f"/public/store/teststore/slots?date={day}&minutes=60").json()["slots"]
+    assert {"09:30", "10:00", "10:30"}.isdisjoint(slots) and {"09:00", "11:00"} <= set(slots)
+    row = db_session.query(models.StorefrontRequest).one()
+    assert row.duration_minutes == 60
+
+    client.delete(f"{INBOX}/{row.id}")
+    retry = {**payload, "customer_email": "other@example.com", "needed_by": at("10:30")}
+    assert client.post(REQUESTS, json=retry).status_code == 201
+
+
 def test_measurements_are_private_to_each_business(client, db_session, request, monkeypatch):
     owner, _, payload, _ = request.getfixturevalue("manual_store")
     client.post(REQUESTS, json=payload)

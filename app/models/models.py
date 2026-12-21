@@ -23,7 +23,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from sqlalchemy.sql import func
+from sqlalchemy.sql import func, text
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.base_class import Base
@@ -421,6 +421,8 @@ class User(Base):
     storefront_state: Mapped[str | None] = mapped_column(String(80), nullable=True)
     # Weekly opening hours: {"0": {"open": "09:00", "close": "18:00"}, ...} (0=Mon).
     storefront_hours: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # How many bookings the business can serve at the same time (chairs, staff, rooms).
+    booking_capacity: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     # Single editable promo/announcement banner shown atop the store.
     storefront_announcement: Mapped[str | None] = mapped_column(String(200), nullable=True)
     # Discovery analytics — incremented on each public store view.
@@ -780,6 +782,10 @@ class StorefrontRequest(Base):
     __table_args__ = (
         Index("ix_storefront_request_owner_id", "user_id", "id"),
         Index("ix_storefront_request_owner_status", "user_id", "status"),
+        Index(
+            "ix_storefront_request_bookings", "user_id", "needed_by",
+            postgresql_where=text("duration_minutes IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -796,6 +802,8 @@ class StorefrontRequest(Base):
     invoice_id: Mapped[int | None] = mapped_column(ForeignKey("invoice.id", ondelete="SET NULL"))
     fulfilment_method: Mapped[str | None] = mapped_column(String(10))
     needed_by: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set for slot bookings: how long the booking holds the business's time.
+    duration_minutes: Mapped[int | None] = mapped_column(Integer)
     fulfilment_status: Mapped[str | None] = mapped_column(String(20))
     fulfilment_updated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     tracking_token: Mapped[str | None] = mapped_column(String(64), unique=True)

@@ -453,6 +453,18 @@ totals listed items per Lagos day for overdue days and the next 14 days.
 
 #### Bookings, deposits, repeat orders and share cards
 
+Booking slots (`app/services/booking_slots.py`): a request whose cart holds only
+services, at a store with opening hours, is a booking. Its length is the sum of
+each service's `duration_minutes` (default 60) times quantity. Slots start every
+30 minutes (Lagos), end by closing time and are at least an hour away.
+`GET /public/store/{slug}/slots?date=YYYY-MM-DD&minutes=N` lists free starts; a
+slot is free while fewer than the business's `booking_capacity` (default 1)
+pending or invoiced bookings overlap it. Declined or cancelled bookings free the
+time. The request endpoint requires a free slot and re-checks it under the store
+row lock, so two buyers can't take the last place (409 "no longer available").
+Times are stored in UTC. The store shows a Book button on service items and a
+required day and time picker.
+
 Service-only requests with `needed_by` must start within the store's Lagos opening
 hours when hours are set. Converting a request with `deposit_amount` issues a
 one-line deposit invoice (deposit and balance each at least the minimum sale; no
