@@ -10,6 +10,10 @@ def init_monitoring() -> None:
     if _initialized:
         return
     dsn = getattr(settings, "SENTRY_DSN", None)
+    # Test runs exercise failure paths on purpose; never page anyone for them.
+    if dsn and str(settings.ENV).lower() == "test":
+        logging.getLogger(__name__).info("Sentry disabled in test environment")
+        dsn = None
     if dsn:
         try:
             import sentry_sdk

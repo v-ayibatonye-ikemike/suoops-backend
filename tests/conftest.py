@@ -24,6 +24,9 @@ if str(ROOT_DIR) not in sys.path:
 # without one running). Env vars outrank .env, and setdefault respects an explicit
 # REDIS_URL if a dev really wants to test against Redis. Must run before app import.
 os.environ.setdefault("REDIS_URL", "")
+# Test runs must never report to the production Sentry project, even when a local
+# .env carries a real DSN.
+os.environ["SENTRY_DSN"] = ""
 
 app = import_module("app.api.main").app
 settings = import_module("app.core.config").settings
