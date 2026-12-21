@@ -126,3 +126,106 @@ def render_card(
     output = io.BytesIO()
     card.save(output, format="PNG", optimize=True)
     return output.getvalue()
+
+
+EVERGREEN, JADE = (11, 51, 24), (20, 181, 106)
+_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def hours_summary(hours: dict | None) -> str | None:
+    """{"0": {"open": "09:00", "close": "17:00"}, ...} -> "Mon-Fri 09:00-17:00, Sat 10:00-16:00"."""
+    if not hours:
+        return None
+    groups: list[tuple[int, int, str]] = []
+    for day in range(7):
+        slot = hours.get(str(day))
+        if not slot:
+            continue
+        span = f"{slot['open']}-{slot['close']}"
+        if groups and groups[-1][1] == day - 1 and groups[-1][2] == span:
+            groups[-1] = (groups[-1][0], day, span)
+        else:
+            groups.append((day, day, span))
+    parts = [
+        f"{_DAYS[start]}{'' if start == end else '-' + _DAYS[end]} {span}" for start, end, span in groups
+    ]
+    return ", ".join(parts) or None
+
+
+def render_store_card(
+    *, layout: str, business_name: str, description: str | None, city: str | None, hours: str | None,
+    link: str, logo: bytes | None, product_images: list[bytes],
+) -> bytes:
+    """The whole store on one card: brand, what they sell, a few products and a big 'Scan to order' QR."""
+    import qrcode
+
+    width, height = SIZES[layout]
+    story = layout == "story"
+    card = Image.new("RGB", (width, height), PAPER)
+    draw = ImageDraw.Draw(card)
+    margin = 72
+
+    # Lay the header out first so the green band always fits its text.
+    brand = _fit(logo, (200, 200) if story else (130, 130))
+    title = _font(76 if story else 60)
+    blurb = _font(36 if story else 30)
+    title_lines = _wrap(draw, business_name, title, width - 2 * margin, 2)
+    blurb_lines = _wrap(draw, description, blurb, width - 2 * margin, 2) if description else []
+    title_step, blurb_step = (88, 46) if story else (70, 40)
+    band = (
+        margin + (brand.height + 44 if brand is not None else 0)
+        + len(title_lines) * title_step + len(blurb_lines) * blurb_step + 48
+    )
+    draw.rectangle((0, 0, width, band), fill=EVERGREEN)
+    y = margin
+    if brand is not None:
+        draw.rounded_rectangle(
+            ((width - brand.width) // 2 - 12, y - 12, (width + brand.width) // 2 + 12, y + brand.height + 12),
+            radius=24, fill=PAPER,
+        )
+        card.paste(brand, ((width - brand.width) // 2, y))
+        y += brand.height + 44
+    for line in title_lines:
+        draw.text((width // 2, y), line, font=title, fill=PAPER, anchor="ma")
+        y += title_step
+    for line in blurb_lines:
+        draw.text((width // 2, y + 6), line, font=blurb, fill=(200, 230, 210), anchor="ma")
+        y += blurb_step
+    y = band + 48
+
+    details = [d for d in (city, hours) if d]
+    for line in details:
+        for wrapped in _wrap(draw, line, _font(34), width - 2 * margin, 2):
+            draw.text((width // 2, y), wrapped, font=_font(34), fill=MUTED, anchor="ma")
+            y += 46
+    if details:
+        y += 24
+
+    qr_size = 420 if story else 300
+    footer = qr_size + 150
+    photos = [p for p in (_fit(image, (300, 300)) for image in product_images[:3]) if p is not None]
+    if photos and height - footer - margin - y >= 260:
+        gap = 24
+        tile = min(
+            300, (width - 2 * margin - gap * (len(photos) - 1)) // len(photos), height - footer - margin - y - 20
+        )
+        x = (width - (tile * len(photos) + gap * (len(photos) - 1))) // 2
+        for photo in photos:
+            square = ImageOps.fit(photo, (tile, tile))
+            card.paste(square, (x, y))
+            x += tile + gap
+
+    code = qrcode.QRCode(box_size=10, border=1)
+    code.add_data(link)
+    code.make(fit=True)
+    qr = code.make_image(fill_color="black", back_color="white").get_image().convert("RGB")
+    qr = qr.resize((qr_size, qr_size), Image.Resampling.NEAREST)
+    qr_top = height - margin - 110 - qr_size
+    card.paste(qr, ((width - qr_size) // 2, qr_top))
+    draw.text((width // 2, qr_top + qr_size + 24), "Scan to order", font=_font(48), fill=EVERGREEN, anchor="ma")
+    short = link.split("://", 1)[-1]
+    draw.text((width // 2, qr_top + qr_size + 84), short, font=_font(30), fill=JADE, anchor="ma")
+
+    output = io.BytesIO()
+    card.save(output, format="PNG", optimize=True)
+    return output.getvalue()
