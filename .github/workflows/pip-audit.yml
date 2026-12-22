@@ -21,7 +21,11 @@ jobs:
       - name: Run pip-audit (requirements.txt)
         run: |
           if [ -f requirements.txt ]; then
-            pip-audit -r requirements.txt --format json --output pip-audit-report.json
+            # CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9): Pillow ImageMath DIV_I/MOD_I crash on crafted TIFFs.
+            # No fixed release yet, and SuoOps never calls ImageMath. Remove this ignore once Pillow
+            # ships a fix and requirements.txt is upgraded. Reviewed 2026-12-22.
+            pip-audit -r requirements.txt --format json --output pip-audit-report.json \
+              --ignore-vuln CVE-2026-137940 --ignore-vuln GHSA-rr9w-vmjp-9cg9
           else
             echo 'requirements.txt not found'; exit 1
           fi
