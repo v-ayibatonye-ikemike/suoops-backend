@@ -37,12 +37,28 @@ def _business(db, n, **extra):
 
 
 def test_body_renders_safe_simple_html():
-    page = announcements.body_html(DRAFT["body"], "Ada")
+    body = announcements.personalize(DRAFT["body"], announcements.SAMPLE)
+    page = announcements.body_html(body)
     assert "<p" in page and "Hi Ada," in page
     assert "<h2" in page and "Pay less as you grow" in page
     assert "<li" in page and "<strong>0.2%</strong> per invoice" in page
     assert "<script>" not in page and "&lt;script&gt;" in page
-    assert announcements.body_text(DRAFT["body"], "Ada").startswith("Hi Ada,\n\nPay less as you grow")
+    assert announcements.body_text(body).startswith("Hi Ada,\n\nPay less as you grow")
+
+
+def test_placeholders_and_links_are_filled_per_business():
+    values = {"first_name": "Chidi", "business_name": "Chidi Cuts", "store_link": "https://suoops.com/store/chidi"}
+    text = "Hi {first name}, {Business_Name} at {store link}. {firstname} {unknown}"
+    assert announcements.personalize(text, values) == (
+        "Hi Chidi, Chidi Cuts at https://suoops.com/store/chidi. Chidi {unknown}")
+
+    page = announcements.body_html("Add products: https://suoops.com/dashboard/inventory?create=1&x=1.\n"
+                                   "[Match transfers](https://suoops.com/dashboard/invoices/match) **now**")
+    assert '<a href="https://suoops.com/dashboard/inventory?create=1&amp;x=1"' in page
+    assert ">https://suoops.com/dashboard/inventory?create=1&amp;x=1</a>." in page
+    assert '<a href="https://suoops.com/dashboard/invoices/match"' in page and ">Match transfers</a>" in page
+    assert "<strong>now</strong>" in page
+    assert announcements.body_text("[Match](https://suoops.com/m)") == "Match: https://suoops.com/m"
 
 
 def test_admin_writes_previews_and_sends_once_to_active_businesses(client, db_session, admin, monkeypatch):
@@ -60,6 +76,7 @@ def test_admin_writes_previews_and_sends_once_to_active_businesses(client, db_se
 
     preview = client.get(f"/admin/announcements/{created['id']}/preview").json()
     assert "Hi Ada," in preview["html"] and "Open SuoOps" in preview["html"]
+    assert "https://suoops.com/icon.png" in preview["html"]
     assert "Stop business emails" in preview["html"]
     assert preview["whatsapp"] == "Hi Ada, SuoOps just got better."
 
@@ -75,7 +92,7 @@ def test_admin_writes_previews_and_sends_once_to_active_businesses(client, db_se
         def fake(*args, **kwargs):
             # Fail like the real sender would on an unsupported argument.
             call = signature.bind(*args, **kwargs).arguments
-            sent.append((call["to_email"], call["subject"], call["plain_body"], kwargs))
+            sent.append((call["to_email"], call["subject"], call["plain_body"], call))
             return True
         return fake
 
@@ -99,6 +116,7 @@ def test_admin_writes_previews_and_sends_once_to_active_businesses(client, db_se
     assert stats == {"email_sent": 1, "email_failed": 0, "whatsapp_sent": 1}
     assert [s[0] for s in sent] == [active.email]
     assert "Hi Owner1," in sent[0][2] and "unsubscribe" in sent[0][3]["unsubscribe_url"]
+    assert sent[0][3]["from_name"] == "Tonye from SuoOps" and sent[0][3]["reply_to"] == "support@suoops.com"
     assert whatsapp == [(active.phone, "Hi Owner1, SuoOps just got better.")]
     assert flagged.email not in [s[0] for s in sent]
 
