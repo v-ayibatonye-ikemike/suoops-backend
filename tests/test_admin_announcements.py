@@ -1,0 +1,100 @@
+import pytest
+
+from app.api.main import app
+from app.api.routes_admin_auth import get_current_admin
+from app.models import models
+from app.models.admin_models import AdminUser, Announcement
+from app.models.retention_models import MerchantLifecycle
+from app.services import announcements
+
+DRAFT = {
+    "subject": "We've made SuoOps work better for your business",
+    "headline": "This week on SuoOps",
+    "body": "Hi {first_name},\n\n## Pay less as you grow\n- **0.2%** per invoice\n- Flat ₦50 after 30 paid sales\n\n"
+            "Reply if you need help. <script>x</script>",
+    "cta_label": "Open SuoOps",
+    "cta_url": "https://suoops.com/dashboard",
+    "whatsapp_text": "Hi {first_name}, SuoOps just got better.",
+}
+
+
+@pytest.fixture
+def admin(db_session):
+    admin = AdminUser(email="tonye@suoops.com", name="Tonye Admin", hashed_password="x", is_active=True,
+                      is_super_admin=True)
+    db_session.add(admin)
+    db_session.commit()
+    app.dependency_overrides[get_current_admin] = lambda: admin
+    yield admin
+    app.dependency_overrides.pop(get_current_admin, None)
+
+
+def _business(db, n, **extra):
+    user = models.User(name=f"Owner{n} Name", phone=f"+23480100000{n:02d}", email=f"owner{n}@example.com", **extra)
+    db.add(user)
+    db.commit()
+    return user
+
+
+def test_body_renders_safe_simple_html():
+    page = announcements.body_html(DRAFT["body"], "Ada")
+    assert "<p" in page and "Hi Ada," in page
+    assert "<h2" in page and "Pay less as you grow" in page
+    assert "<li" in page and "<strong>0.2%</strong> per invoice" in page
+    assert "<script>" not in page and "&lt;script&gt;" in page
+    assert announcements.body_text(DRAFT["body"], "Ada").startswith("Hi Ada,\n\nPay less as you grow")
+
+
+def test_admin_writes_previews_and_sends_once_to_active_businesses(client, db_session, admin, monkeypatch):
+    active = _business(db_session, 1, phone_verified=True)
+    flagged = _business(db_session, 2, flagged_for_review=True)
+    opted_out = _business(db_session, 3)
+    bounced = _business(db_session, 4)
+    db_session.add(MerchantLifecycle(user_id=opted_out.id, email_opted_out=True, state_since=models.utcnow()))
+    db_session.add(models.EmailSuppression(email=bounced.email, reason="bounce"))
+    db_session.commit()
+
+    assert client.post("/admin/announcements", json={**DRAFT, "cta_url": "https://evil.example"}).status_code == 422
+    created = client.post("/admin/announcements", json=DRAFT).json()
+    assert created["status"] == "draft" and created["recipients"] == 1
+
+    preview = client.get(f"/admin/announcements/{created['id']}/preview").json()
+    assert "Hi Ada," in preview["html"] and "Open SuoOps" in preview["html"]
+    assert "Stop business emails" in preview["html"]
+    assert preview["whatsapp"] == "Hi Ada, SuoOps just got better."
+
+    sent = []
+    monkeypatch.setattr("app.utils.smtp.send_smtp_email",
+                        lambda to, subject, page, text, **kw: sent.append((to, subject, text, kw)) or True)
+    whatsapp = []
+    monkeypatch.setattr("app.services.storefront_orders.whatsapp_if_open",
+                        lambda phone, text: whatsapp.append((phone, text)) or True)
+    assert client.post(f"/admin/announcements/{created['id']}/test").json() == {"sent_to": "tonye@suoops.com"}
+    assert sent.pop()[1].startswith("[Test] ")
+
+    queued = []
+    monkeypatch.setattr("app.workers.tasks.announcement_tasks.send_admin_announcement.delay", queued.append)
+    stale = client.post(f"/admin/announcements/{created['id']}/send", json={"confirm_recipients": 5})
+    assert stale.status_code == 409 and "changed to 1" in stale.json()["detail"]
+    started = client.post(f"/admin/announcements/{created['id']}/send", json={"confirm_recipients": 1}).json()
+    assert started["status"] == "sending" and queued == [created["id"]]
+
+    row = db_session.get(Announcement, created["id"])
+    stats = announcements.deliver(db_session, row)
+    assert stats == {"email_sent": 1, "email_failed": 0, "whatsapp_sent": 1}
+    assert [s[0] for s in sent] == [active.email]
+    assert "Hi Owner1," in sent[0][2] and "unsubscribe" in sent[0][3]["unsubscribe_url"]
+    assert whatsapp == [(active.phone, "Hi Owner1, SuoOps just got better.")]
+    assert flagged.email not in [s[0] for s in sent]
+
+    # A rerun resumes without sending anyone the same announcement twice.
+    assert announcements.deliver(db_session, row) == {"email_sent": 0, "email_failed": 0, "whatsapp_sent": 0}
+    assert announcements.recipient_count(db_session, row.id) == 0
+
+
+def test_only_super_admins_can_send(client, db_session, admin):
+    created = client.post("/admin/announcements", json=DRAFT).json()
+    admin.is_super_admin = False
+    assert client.post(f"/admin/announcements/{created['id']}/send", json={"confirm_recipients": 0}).status_code == 403
+    app.dependency_overrides.pop(get_current_admin, None)
+    assert client.get("/admin/announcements").status_code in (401, 403)

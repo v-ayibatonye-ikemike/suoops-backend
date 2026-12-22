@@ -543,6 +543,20 @@ including part payments by name. It records nothing; the seller records each
 payment with the credit text as `source_text`, and a fingerprint stops the same
 transfer being recorded twice.
 
+#### Announcements
+
+Admins write announcements at `/admin/announcements` (`app/api/routes_admin_announcements.py`):
+subject, headline, a plain-text body (blank line = paragraph, `## ` heading,
+`- ` bullet, `**bold**`, `{first_name}`), an optional button to a suoops.com page
+and an optional WhatsApp version. Preview and "send test to me" are open to any
+admin; sending is super-admin only and must confirm the current recipient count.
+Delivery runs in Celery (`announcement.send_admin_announcement`) to every business
+with an email that is not flagged, suspended, opted out of business emails or on
+the bounce/complaint suppression list, with an unsubscribe link and
+`List-Unsubscribe` header. WhatsApp goes only to verified numbers inside the free
+24-hour window. `user_email_log` records each delivery, so nobody gets the same
+announcement twice and a rerun resumes.
+
 #### Concierge setup
 
 Admins can set up a business's order or booking page for them at

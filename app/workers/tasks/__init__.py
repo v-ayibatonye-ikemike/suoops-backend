@@ -15,6 +15,7 @@ Sub-modules:
 from __future__ import annotations
 
 from .announcement_tasks import (
+    send_admin_announcement,
     send_feature_announcement,
 )
 from .customer_engagement_tasks import (
@@ -80,6 +81,7 @@ from .welcome_tasks import (
 )
 
 __all__ = [
+    "send_admin_announcement",
     "reconcile_financial_integrity",
     "send_order_reminders",
     "refresh_merchants",
