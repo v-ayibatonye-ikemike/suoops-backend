@@ -2,7 +2,7 @@
 
 **Owner:** Data Protection Officer (privacy@suoops.com)
 **Applies to:** SuoOps platform (invoicing, payments, storefront, courier delivery)
-**Last reviewed:** 2026-07-14 · **Review cycle:** annual (or on material change)
+**Last reviewed:** 2026-12-08 · **Review cycle:** annual (or on material change)
 
 > This policy states how long SuoOps keeps each category of personal data, why,
 > and how it is deleted or archived. It exists to satisfy the NDPA 2023 storage‑
@@ -54,6 +54,14 @@
   automatically; periodic jobs purge data past its retention window. The weekly
   AI retention task enforces the 30-day narrative and 18-month operational,
   action, draft and feedback schedules.
+- **AI data on completed account deletion**: private briefings, preferences and
+  unacted-on drafts are removed. Operational usage/cost metadata, quality signals,
+  completed action decisions and reminder outcomes retain their existing expiry
+  dates without account/actor links. Free-text comments, contextual identifiers,
+  reminder bodies, recipient details, action payloads and private narratives are
+  removed from these retained records. Other businesses' records are preserved;
+  only attribution to the deleted actor is cleared. This does not shorten
+  financial-record retention or remove escrow/legal-hold safeguards.
 
 ## 4. Legal holds
 Retention is extended beyond the periods above where required by: an open dispute
