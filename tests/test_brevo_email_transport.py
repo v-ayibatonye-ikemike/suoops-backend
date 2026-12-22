@@ -237,3 +237,65 @@ def test_admin_and_support_accept_api_only_configuration(api_transport, monkeypa
     assert routes_support._get_smtp_config() is not None
     assert routes_admin_auth.send_admin_invite_email("owner@example.test", "Owner", "https://example.test/invite")
     assert api_transport.post.call_count == 1
+
+
+@pytest.fixture
+def zepto_transport(api_transport, monkeypatch):
+    monkeypatch.setattr(settings, "EMAIL_TRANSPORT", "zeptomail_api")
+    monkeypatch.setattr(settings, "SMTP_PASSWORD_ZEP", "zepto-test-token")
+    responses = {"zeptomail": httpx.Response(201, json={"message": "OK", "request_id": "r1"})}
+
+    def post(url, **kwargs):
+        if "zeptomail" in url:
+            return responses["zeptomail"]
+        return httpx.Response(201, json={"messageId": "<accepted@example.test>"}, request=httpx.Request("POST", url))
+
+    api_transport.post.side_effect = post
+    return api_transport, responses
+
+
+def _urls(client):
+    return [call.args[0] for call in client.post.call_args_list]
+
+
+def test_zeptomail_sends_transactional_mail(zepto_transport):
+    client, _ = zepto_transport
+    message = MIMEMultipart()
+    message["From"] = "Tonye from SuoOps <noreply@suoops.com>"
+    message["To"] = "Owner <owner@example.test>"
+    message["Reply-To"] = "support@suoops.com"
+    message["Subject"] = "Invoice"
+    message.attach(MIMEText("Amount: ₦100", "plain", "utf-8"))
+    message.attach(MIMEText("<b>Invoice</b>", "html"))
+    pdf = MIMEApplication(b"%PDF-test", _subtype="pdf")
+    pdf.add_header("Content-Disposition", "attachment", filename="Invoice_test.pdf")
+    message.attach(pdf)
+
+    assert smtp.send_email_message(message)
+    assert _urls(client) == [settings.ZEPTOMAIL_API_URL]
+    call = client.post.call_args
+    assert call.kwargs["headers"]["Authorization"] == "Zoho-enczapikey zepto-test-token"
+    payload = call.kwargs["json"]
+    assert payload["from"] == {"address": "noreply@suoops.com", "name": "Tonye from SuoOps"}
+    assert payload["to"] == [{"email_address": {"address": "owner@example.test", "name": "Owner"}}]
+    assert payload["reply_to"] == [{"address": "support@suoops.com"}]
+    assert payload["textbody"] == "Amount: ₦100" and payload["htmlbody"] == "<b>Invoice</b>"
+    assert payload["attachments"] == [{
+        "name": "Invoice_test.pdf", "mime_type": "application/pdf", "content": base64.b64encode(b"%PDF-test").decode(),
+    }]
+
+
+def test_zeptomail_failure_falls_back_to_brevo(zepto_transport, caplog):
+    client, responses = zepto_transport
+    responses["zeptomail"] = httpx.Response(401, json={"error": {"code": "TM_3601"}})
+    assert smtp.send_email_with_fallback("owner@example.test", "Code", None, "TEST-OTP", check_suppression=False)
+    assert _urls(client) == [settings.ZEPTOMAIL_API_URL, "https://api.brevo.com/v3/smtp/email"]
+    assert "zepto-test-token" not in caplog.text and "TEST-OTP" not in caplog.text
+
+
+def test_commercial_mail_never_uses_zeptomail(zepto_transport):
+    client, _ = zepto_transport
+    assert smtp.send_retention_email("owner@example.test", "Retention", "Body", "https://suoops.com/unsubscribe/test")
+    assert smtp.send_email_with_fallback("owner@example.test", "News", "<p>x</p>", "x",
+                                         unsubscribe_url="https://suoops.com/unsubscribe/test")
+    assert _urls(client) == ["https://api.brevo.com/v3/smtp/email"] * 2

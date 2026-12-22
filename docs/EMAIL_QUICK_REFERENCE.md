@@ -20,7 +20,13 @@ unchanged. This formatting does not apply to WhatsApp messages.
 `EMAIL_TRANSPORT=brevo_api` selects Brevo HTTPS delivery using `BREVO_API_KEY`
 (a REST API key, not an SMTP key). API mode requires confirmed provider acceptance;
 an uncertain retention submission must not be retried through another channel.
-Both modes preserve MIME body alternatives, attachments and unsubscribe headers.
+`EMAIL_TRANSPORT=zeptomail_api` (production) sends transactional mail through the
+ZeptoMail / Zoho CPaaS HTTPS API (`ZEPTOMAIL_API_URL`, authorised with the Send Mail
+token in `SMTP_PASSWORD_ZEP`) and falls back to the Brevo API if ZeptoMail fails.
+ZeptoMail forbids marketing and bulk email, so anything with an unsubscribe header
+(announcements, retention) always goes through Brevo.
+The droplet blocks outbound SMTP ports, so production must use an API transport.
+All modes preserve MIME body alternatives, attachments and unsubscribe headers.
 
 ## Current Setup (October 22, 2025)
 

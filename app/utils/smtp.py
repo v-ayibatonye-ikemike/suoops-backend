@@ -6,6 +6,7 @@ import logging
 import smtplib
 from base64 import b64encode
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from email.message import Message
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -27,13 +28,75 @@ _smtp_connection: smtplib.SMTP | None = None
 
 
 def email_api_enabled() -> bool:
-    return settings.EMAIL_TRANSPORT == "brevo_api"
+    """True when mail goes over an HTTPS API instead of SMTP (the droplet blocks SMTP ports)."""
+    return settings.EMAIL_TRANSPORT in ("brevo_api", "zeptomail_api")
+
+
+def _zeptomail_token() -> str | None:
+    # ZeptoMail's SMTP password is its Send Mail token, which also authorises the API.
+    token = (settings.SMTP_PASSWORD_ZEP or "").strip()
+    return token or None
 
 
 def email_is_configured() -> bool:
+    if settings.EMAIL_TRANSPORT == "zeptomail_api":
+        return bool(_zeptomail_token() or settings.BREVO_API_KEY)
     if email_api_enabled():
         return bool(settings.BREVO_API_KEY)
     return bool(get_smtp_configs())
+
+
+@dataclass
+class _ApiEmail:
+    sender: tuple[str, str]
+    subject: str
+    recipients: dict[str, list[tuple[str, str]]]
+    reply_to: tuple[str, str] | None
+    headers: dict[str, str]
+    bodies: dict[str, str]
+    attachments: list[tuple[str, str, str]]
+
+
+def _parse_message(message: Message) -> _ApiEmail | None:
+    """Flatten a MIME message into what the HTTPS email APIs need."""
+    from_header = str(message.get("From") or settings.FROM_EMAIL or "noreply@suoops.com")
+    sender = parseaddr(from_header)
+    recipients = {
+        field: [(name, email) for name, email in getaddresses([str(message.get(header, ""))]) if email]
+        for header, field in (("To", "to"), ("Cc", "cc"), ("Bcc", "bcc"))
+    }
+    if not recipients["to"] or not sender[1]:
+        logger.error("Email submission requires a sender and recipient")
+        return None
+    reply_to = parseaddr(str(message["Reply-To"])) if message.get("Reply-To") else None
+    headers = {
+        header: str(message[header])
+        for header in ("List-Unsubscribe", "List-Unsubscribe-Post")
+        if message.get(header)
+    }
+    bodies: dict[str, str] = {}
+    attachments: list[tuple[str, str, str]] = []
+    for part in message.walk():
+        if part.is_multipart():
+            continue
+        content = part.get_payload(decode=True)
+        if not isinstance(content, bytes):
+            logger.error("Email MIME part has no encoded content")
+            return None
+        if part.get_content_disposition() == "attachment":
+            attachments.append((
+                part.get_filename() or "attachment", part.get_content_type(), b64encode(content).decode("ascii"),
+            ))
+        elif part.get_content_type() in {"text/plain", "text/html"}:
+            try:
+                bodies[part.get_content_type()] = content.decode(part.get_content_charset() or "utf-8")
+            except (UnicodeError, LookupError):
+                logger.error("Email MIME content has an invalid character encoding")
+                return None
+        else:
+            logger.error("Unsupported email MIME content type")
+            return None
+    return _ApiEmail(sender, str(message.get("Subject", "")), recipients, reply_to, headers, bodies, attachments)
 
 
 def _send_brevo_message(message: Message, timeout: int) -> bool:
@@ -41,56 +104,27 @@ def _send_brevo_message(message: Message, timeout: int) -> bool:
     if not key or not key.startswith("xkeysib-"):
         logger.error("Brevo HTTPS delivery requires a REST API key")
         return False
-    from_header = str(message.get("From") or settings.FROM_EMAIL or "noreply@suoops.com")
-    name, address = parseaddr(from_header)
-    sender = {"email": address}
-    if name:
-        sender["name"] = name
-    payload: dict[str, object] = {"sender": sender, "subject": str(message.get("Subject", ""))}
-    for header, field in (("To", "to"), ("Cc", "cc"), ("Bcc", "bcc")):
-        recipients = [
-            {"email": email, **({"name": display} if display else {})}
-            for display, email in getaddresses([str(message.get(header, ""))])
-            if email
-        ]
-        if recipients:
-            payload[field] = recipients
-    if "to" not in payload or not address:
-        logger.error("Email submission requires a sender and recipient")
+    email = _parse_message(message)
+    if email is None:
         return False
-    reply_to = message.get("Reply-To")
-    if reply_to:
-        reply_name, reply_email = parseaddr(str(reply_to))
-        payload["replyTo"] = {"email": reply_email, **({"name": reply_name} if reply_name else {})}
-    headers = {
-        header: str(message[header])
-        for header in ("List-Unsubscribe", "List-Unsubscribe-Post")
-        if message.get(header)
-    }
+
+    def contact(name: str, address: str) -> dict[str, str]:
+        return {"email": address, **({"name": name} if name else {})}
+
+    payload: dict[str, object] = {"sender": contact(*email.sender), "subject": email.subject}
+    for field, people in email.recipients.items():
+        if people:
+            payload[field] = [contact(*person) for person in people]
+    if email.reply_to:
+        payload["replyTo"] = contact(*email.reply_to)
+    headers = email.headers
     if headers:
         payload["headers"] = headers
-    attachments: list[dict[str, str]] = []
-    for part in message.walk():
-        if part.is_multipart():
-            continue
-        content = part.get_payload(decode=True)
-        if not isinstance(content, bytes):
-            logger.error("Email MIME part has no encoded content")
-            return False
-        if part.get_content_disposition() == "attachment":
-            attachments.append({"name": part.get_filename() or "attachment", "content": b64encode(content).decode("ascii")})
-        elif part.get_content_type() in {"text/plain", "text/html"}:
-            field = "htmlContent" if part.get_content_type() == "text/html" else "textContent"
-            try:
-                payload[field] = content.decode(part.get_content_charset() or "utf-8")
-            except (UnicodeError, LookupError):
-                logger.error("Email MIME content has an invalid character encoding")
-                return False
-        else:
-            logger.error("Unsupported email MIME content type")
-            return False
-    if attachments:
-        payload["attachment"] = attachments
+    for content_type, field in (("text/plain", "textContent"), ("text/html", "htmlContent")):
+        if content_type in email.bodies:
+            payload[field] = email.bodies[content_type]
+    if email.attachments:
+        payload["attachment"] = [{"name": name, "content": content} for name, _, content in email.attachments]
     try:
         with httpx.Client(timeout=timeout) as client:
             response = client.post(
@@ -112,7 +146,8 @@ def _send_brevo_message(message: Message, timeout: int) -> bool:
         if headers:
             raise EmailOutcomeUnknown("Brevo acceptance is unknown; do not retry on another channel") from error
         return False
-    if response.status_code != 201 or not isinstance(result, dict) or not isinstance(result.get("messageId"), str) or not result["messageId"].strip():
+    message_id = result.get("messageId") if isinstance(result, dict) else None
+    if response.status_code != 201 or not isinstance(message_id, str) or not message_id.strip():
         logger.error("Brevo did not confirm email acceptance")
         if headers:
             raise EmailOutcomeUnknown("Brevo acceptance is unknown; do not retry on another channel")
@@ -121,13 +156,70 @@ def _send_brevo_message(message: Message, timeout: int) -> bool:
     return True
 
 
+def _send_zeptomail_message(email: _ApiEmail, timeout: int) -> bool:
+    token = _zeptomail_token()
+    if not token:
+        logger.error("ZeptoMail HTTPS delivery requires a Send Mail token")
+        return False
+    authorization = token if token.lower().startswith("zoho-enczapikey") else f"Zoho-enczapikey {token}"
+
+    def contact(name: str, address: str) -> dict[str, str]:
+        return {"address": address, **({"name": name} if name else {})}
+
+    payload: dict[str, object] = {"from": contact(*email.sender), "subject": email.subject}
+    for field, people in email.recipients.items():
+        if people:
+            payload[field] = [{"email_address": contact(*person)} for person in people]
+    if email.reply_to:
+        payload["reply_to"] = [contact(*email.reply_to)]
+    for content_type, field in (("text/plain", "textbody"), ("text/html", "htmlbody")):
+        if content_type in email.bodies:
+            payload[field] = email.bodies[content_type]
+    if email.attachments:
+        payload["attachments"] = [
+            {"name": name, "mime_type": mime_type, "content": content} for name, mime_type, content in email.attachments
+        ]
+    try:
+        with httpx.Client(timeout=timeout) as client:
+            response = client.post(
+                settings.ZEPTOMAIL_API_URL, json=payload,
+                headers={"Authorization": authorization, "Accept": "application/json"},
+            )
+    except httpx.RequestError as error:
+        logger.error("ZeptoMail email request failed: %s", type(error).__name__)
+        return False
+    if not 200 <= response.status_code < 300:
+        logger.error("ZeptoMail rejected email submission: HTTP %d", response.status_code)
+        return False
+    logger.info("ZeptoMail HTTPS API accepted email submission")
+    return True
+
+
+def _send_api_message(message: Message, timeout: int) -> bool:
+    """ZeptoMail for transactional mail, falling back to Brevo; Brevo only for commercial mail.
+
+    ZeptoMail forbids marketing and bulk email, so anything carrying an unsubscribe
+    header (announcements, retention) always goes through Brevo.
+    """
+    if settings.EMAIL_TRANSPORT == "zeptomail_api" and not message.get("List-Unsubscribe"):
+        email = _parse_message(message)
+        if email is None:
+            return False
+        if _send_zeptomail_message(email, timeout):
+            return True
+        if not settings.BREVO_API_KEY:
+            return False
+        logger.warning("ZeptoMail failed; falling back to Brevo")
+    return _send_brevo_message(message, timeout)
+
+
 def send_email_message(
     message: Message, *, smtp_config: Mapping[str, object] | None = None, timeout: int = 15,
 ) -> bool:
     """Deliver existing MIME content using the explicitly selected transport."""
     add_html_alternative(message)
     if email_api_enabled():
-        return _send_brevo_message(message, timeout)
+        return _send_api_message(message, timeout)
     if smtp_config is None:
         host, port, user, password, _ = get_smtp_config()
     else:
