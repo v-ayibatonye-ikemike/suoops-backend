@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import logging
 import re
 from pathlib import Path
 
@@ -25,6 +26,7 @@ _templates = Environment(
     loader=FileSystemLoader(str(Path(__file__).resolve().parents[2] / "templates" / "email")),
     autoescape=select_autoescape(["html"]),
 )
+logger = logging.getLogger(__name__)
 _BOLD = re.compile(r"\*\*(.+?)\*\*")
 
 
@@ -104,7 +106,7 @@ def unsubscribe_url(user: User, now: dt.datetime) -> str:
 def deliver(db: Session, a: Announcement, batch: int = 50) -> dict[str, int]:
     """Send to everyone in the audience who hasn't had it yet. Safe to run again (resumes)."""
     from app.services.storefront_orders import whatsapp_if_open
-    from app.utils.smtp import EmailOutcomeUnknown, send_smtp_email
+    from app.utils.smtp import EmailOutcomeUnknown, send_email_with_fallback
 
     stats = {"email_sent": 0, "email_failed": 0, "whatsapp_sent": 0}
     sent_email = email_type(a.id)
@@ -126,11 +128,12 @@ def deliver(db: Session, a: Announcement, batch: int = 50) -> dict[str, int]:
             if (user.id, sent_email) not in done:
                 page, text = render(a, name, unsubscribe_url(user, now))
                 try:
-                    accepted = send_smtp_email(user.email, a.subject, page, text,
-                                               unsubscribe_url=unsubscribe_url(user, now))
+                    accepted = send_email_with_fallback(user.email, a.subject, page, text,
+                                                        unsubscribe_url=unsubscribe_url(user, now))
                 except EmailOutcomeUnknown:
                     accepted = True
                 except Exception:  # noqa: BLE001 - one bad address must not stop the run
+                    logger.exception("Announcement %s email to user %s failed", a.id, user.id)
                     accepted = False
                 if accepted:
                     db.add(UserEmailLog(user_id=user.id, email_type=sent_email))
