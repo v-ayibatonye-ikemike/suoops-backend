@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from email.message import Message
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
-from email.utils import getaddresses, parseaddr
+from email.utils import formataddr, getaddresses, parseaddr
 
 import httpx
 
@@ -246,6 +246,11 @@ def get_retention_smtp_configs() -> list[tuple[str, int, str | None, str | None,
     return [config for config in get_smtp_configs() if config[0].lower() == "smtp-relay.brevo.com"]
 
 
+def _sender(from_header: str, from_name: str | None) -> str:
+    """Keep the provider's verified address but show ``from_name`` as the sender."""
+    return formataddr((from_name, parseaddr(from_header)[1])) if from_name else from_header
+
+
 def send_email_with_fallback(
     to_email: str,
     subject: str,
@@ -256,6 +261,8 @@ def send_email_with_fallback(
     timeout: int = 15,
     provider_configs: Sequence[tuple[str, int, str | None, str | None, str]] | None = None,
     unsubscribe_url: str | None = None,
+    from_name: str | None = None,
+    reply_to: str | None = None,
 ) -> bool:
     """Send one email, trying each configured provider until one accepts it.
 
@@ -281,9 +288,11 @@ def send_email_with_fallback(
             logger.error("Brevo API cannot deliver an explicit non-Brevo provider configuration")
             return False
         msg = MIMEMultipart("alternative")
-        msg["From"] = settings.FROM_EMAIL or "noreply@suoops.com"
+        msg["From"] = _sender(settings.FROM_EMAIL or "noreply@suoops.com", from_name)
         msg["To"] = to_email
         msg["Subject"] = subject
+        if reply_to:
+            msg["Reply-To"] = reply_to
         if unsubscribe_url:
             msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"
             msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
@@ -295,9 +304,11 @@ def send_email_with_fallback(
     last_error: str | None = None
     for host, port, user, password, from_email in configs:
         msg = MIMEMultipart("alternative")
-        msg["From"] = from_email
+        msg["From"] = _sender(from_email, from_name)
         msg["To"] = to_email
         msg["Subject"] = subject
+        if reply_to:
+            msg["Reply-To"] = reply_to
         if unsubscribe_url:
             msg["List-Unsubscribe"] = f"<{unsubscribe_url}>"
             msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"

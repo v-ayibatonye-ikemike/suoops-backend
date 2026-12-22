@@ -3,27 +3,47 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light">
+<meta name="supported-color-schemes" content="light">
 <title>{{ headline }}</title>
 </head>
-<body style="margin:0;padding:0;background:#f4f6f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
-<table width="100%" cellpadding="0" cellspacing="0" style="background:#f4f6f8;padding:32px 16px;">
+<body style="margin:0;padding:0;background:#eef3ef;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+{% if preheader %}<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">{{ preheader }}&#847;&zwnj;&nbsp;&#847;&zwnj;&nbsp;&#847;&zwnj;&nbsp;&#847;&zwnj;&nbsp;</div>{% endif %}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#eef3ef" style="background:#eef3ef;padding:28px 12px;">
 <tr><td align="center">
-<table width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border-radius:12px;overflow:hidden;">
-  <tr><td style="background:#0b3318;padding:28px 32px;text-align:center;">
-    <p style="color:#bff74a;font-size:13px;font-weight:700;letter-spacing:1px;margin:0 0 8px;">SUOOPS</p>
-    <h1 style="color:#ffffff;margin:0;font-size:22px;line-height:1.3;">{{ headline }}</h1>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:16px;overflow:hidden;">
+  <!-- The gradient keeps the brand green in Gmail's dark mode. -->
+  <tr><td bgcolor="#0b3318" style="background-color:#0b3318;background-image:linear-gradient(#0b3318,#0b3318);padding:24px 32px 32px;">
+    <table role="presentation" cellpadding="0" cellspacing="0"><tr>
+      <td style="padding-right:10px;vertical-align:middle;">
+        <a href="https://suoops.com"><img src="https://suoops.com/icon.png" width="36" height="36" alt="SuoOps" style="display:block;border:0;border-radius:9px;"></a>
+      </td>
+      <td style="vertical-align:middle;color:#ffffff;font-size:19px;font-weight:800;letter-spacing:-0.2px;">SuoOps</td>
+    </tr></table>
+    <div style="height:3px;width:48px;background-color:#bff74a;background-image:linear-gradient(#bff74a,#bff74a);border-radius:2px;margin:24px 0 14px;line-height:3px;font-size:0;">&nbsp;</div>
+    <h1 style="color:#ffffff;margin:0;font-size:26px;line-height:1.25;font-weight:800;">{{ headline }}</h1>
   </td></tr>
-  <tr><td style="padding:28px 32px;color:#334155;font-size:15px;line-height:1.6;">
+  <tr><td style="padding:30px 32px 8px;color:#1f2d24;font-size:16px;line-height:1.65;">
     {{ body_html | safe }}
     {% if cta_url and cta_label %}
-    <table width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:12px 0 4px;">
-      <a href="{{ cta_url }}" style="background:#14b56a;color:#ffffff;padding:14px 32px;border-radius:8px;text-decoration:none;font-weight:600;font-size:15px;display:inline-block;">{{ cta_label }}</a>
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:14px 0 18px;">
+      <a href="{{ cta_url }}" style="background-color:#14b56a;background-image:linear-gradient(#14b56a,#14b56a);color:#ffffff;padding:15px 34px;border-radius:10px;text-decoration:none;font-weight:700;font-size:16px;display:inline-block;">{{ cta_label }}</a>
     </td></tr></table>
     {% endif %}
+    <p style="margin:8px 0 24px;">Tonye<br><span style="color:#5c6b61;font-size:14px;">Founder, SuoOps</span></p>
   </td></tr>
-  <tr><td style="padding:18px 32px;border-top:1px solid #e2e8f0;text-align:center;">
-    <p style="color:#94a3b8;font-size:12px;margin:0;">You're getting this because you have a SuoOps account.
-    {% if unsubscribe_url %}<a href="{{ unsubscribe_url }}" style="color:#14b56a;">Stop business emails</a>{% endif %}</p>
+  <tr><td style="padding:0 32px 26px;">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#f2f8f3" style="background:#f2f8f3;border-radius:12px;"><tr><td style="padding:16px 18px;color:#1f2d24;font-size:14px;line-height:1.55;">
+      <strong>Want us to set it up with you?</strong><br>
+      Reply to this email or write to <a href="mailto:support@suoops.com" style="color:#0b7a43;font-weight:600;">support@suoops.com</a>. We'll add your products, prices, hours and logo with you.
+    </td></tr></table>
+  </td></tr>
+  <tr><td style="padding:20px 32px 26px;border-top:1px solid #e3ebe5;text-align:center;">
+    <p style="margin:0 0 10px;font-size:13px;">
+      <a href="https://instagram.com/suoops4" style="color:#0b3318;text-decoration:none;font-weight:600;">Instagram</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="https://tiktok.com/@suoops4" style="color:#0b3318;text-decoration:none;font-weight:600;">TikTok</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="https://x.com/suoops4" style="color:#0b3318;text-decoration:none;font-weight:600;">X</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="https://facebook.com/suoops4" style="color:#0b3318;text-decoration:none;font-weight:600;">Facebook</a>&nbsp;&nbsp;·&nbsp;&nbsp;<a href="https://linkedin.com/company/suoops" style="color:#0b3318;text-decoration:none;font-weight:600;">LinkedIn</a>
+    </p>
+    <p style="color:#7b8a80;font-size:12px;line-height:1.5;margin:0;">SuoOps · Orders, bookings and invoices for small businesses in Nigeria<br>
+    You're getting this because you have a SuoOps account.{% if unsubscribe_url %} <a href="{{ unsubscribe_url }}" style="color:#7b8a80;text-decoration:underline;">Stop business emails</a>{% endif %}</p>
   </td></tr>
 </table>
 </td></tr>

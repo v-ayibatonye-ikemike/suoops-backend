@@ -90,8 +90,10 @@ def update_announcement(
 @router.get("/{announcement_id}/preview")
 def preview(announcement_id: int, db: Session = Depends(get_db), admin: AdminUser = Depends(get_current_admin)) -> dict:
     a = _get(db, announcement_id)
-    page, text = announcements.render(a, "Ada", "https://api.suoops.com/ai/retention/unsubscribe?token=preview")
-    return {"html": page, "text": text, "whatsapp": (a.whatsapp_text or "").replace("{first_name}", "Ada") or None}
+    subject, page, text = announcements.render(
+        a, announcements.SAMPLE, "https://api.suoops.com/ai/retention/unsubscribe?token=preview")
+    whatsapp = announcements.personalize(a.whatsapp_text, announcements.SAMPLE)
+    return {"subject": subject, "html": page, "text": text, "whatsapp": whatsapp or None}
 
 
 @router.post("/{announcement_id}/test")
@@ -100,11 +102,10 @@ def send_test(
     request: Request, announcement_id: int,
     db: Session = Depends(get_db), admin: AdminUser = Depends(get_current_admin),
 ) -> dict:
-    from app.utils.smtp import send_smtp_email
-
     a = _get(db, announcement_id)
-    page, text = announcements.render(a, (admin.name or "there").split()[0], None)
-    if not send_smtp_email(admin.email, f"[Test] {a.subject}", page, text):
+    values = {**announcements.SAMPLE, "first_name": (admin.name or "there").split()[0]}
+    subject, page, text = announcements.render(a, values, None)
+    if not announcements.send_email(admin.email, f"[Test] {subject}", page, text):
         raise HTTPException(502, "The test email couldn't be sent. Check email settings.")
     return {"sent_to": admin.email}
 
