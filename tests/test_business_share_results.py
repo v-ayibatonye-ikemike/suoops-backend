@@ -67,6 +67,7 @@ def test_business_shares_only_its_own_customer_facing_numbers(client, db_session
     finally:
         app.dependency_overrides.pop(get_current_user_id, None)
 
+    assert (body["logo"], body["brand_color"]) == (None, None)
     assert (body["business_name"], body["store_url"], body["title"]) == (
         "Ada's Cakes", "https://suoops.com/store/adas-cakes", "November 2026")
     # Expenses and the rejected payment are left out; the accepted order isn't counted twice.
@@ -74,3 +75,29 @@ def test_business_shares_only_its_own_customer_facing_numbers(client, db_session
         "paid_value": 59000.0, "invoices": 5, "customers": 2, "orders": 2, "bookings": 1, "receipts": 2,
     }
     assert blocked.status_code == 403
+
+
+def test_logo_is_inlined_and_its_main_colour_becomes_the_brand_colour(monkeypatch):
+    import io
+
+    from PIL import Image
+
+    from app.services.business_share import brand_assets
+    from app.storage.s3_client import s3_client
+
+    logo = Image.new("RGB", (400, 400), "white")
+    logo.paste((200, 30, 60), (100, 100, 300, 300))
+    logo.paste((20, 20, 20), (0, 0, 40, 40))
+    raw = io.BytesIO()
+    logo.save(raw, "PNG")
+    monkeypatch.setattr(s3_client, "extract_key_from_url", lambda url: "logos/1.png")
+    monkeypatch.setattr(s3_client, "download_bytes", lambda key: raw.getvalue())
+
+    data_url, colour = brand_assets("https://bucket.example/logos/1.png")
+    assert data_url.startswith("data:image/png;base64,")
+    # White background and black text are ignored; the red block wins.
+    rgb = [int(colour[i:i + 2], 16) for i in (1, 3, 5)]
+    assert all(abs(a - b) <= 4 for a, b in zip(rgb, (200, 30, 60), strict=True))
+    monkeypatch.setattr(s3_client, "download_bytes", lambda key: b"not an image")
+    assert brand_assets("https://bucket.example/logos/1.png") == (None, None)
+    assert brand_assets(None) == (None, None)

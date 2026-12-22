@@ -486,15 +486,16 @@ def get_share_results(
 ) -> dict:
     """This business's own results for read-only, branded share images."""
     from app.api.routes_admin_share import share_window
-    from app.services.business_share import business_share_numbers, store_url
+    from app.services.business_share import brand_assets, business_share_numbers, store_url
 
     owner = db.get(models.User, data_owner_id)
     if owner is None or owner.flagged_for_review:
         raise HTTPException(403, "Sharing results isn't available for this account.")
     window = share_window(period, which, datetime.now(UTC))
+    logo, brand_color = brand_assets(owner.logo_url)
     return {
         **window, "start": window["start"].isoformat(), "end": window["end"].isoformat(),
         "business_name": (owner.business_name or owner.name or "").strip() or "Our business",
-        "store_url": store_url(owner),
+        "store_url": store_url(owner), "logo": logo, "brand_color": brand_color,
         "metrics": business_share_numbers(db, data_owner_id, window["start"], window["end"]),
     }

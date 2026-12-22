@@ -6,13 +6,19 @@ posts. Only customer-facing results are returned: no expenses, profit or fees.
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import io
+import logging
+from collections import Counter
 
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.models import Invoice, StorefrontRequest
+
+logger = logging.getLogger(__name__)
 
 
 def _reviewed(query):
@@ -50,3 +56,46 @@ def business_share_numbers(db: Session, owner_id: int, start: dt.datetime, end: 
 def store_url(user) -> str | None:
     slug = getattr(user, "storefront_slug", None)
     return f"{(settings.FRONTEND_URL or 'https://suoops.com').rstrip('/')}/store/{slug}" if slug else None
+
+
+def _dominant_colour(image) -> str | None:
+    """Most common clearly coloured pixel group, ignoring white, black, grey and transparency."""
+    groups: Counter[tuple[int, int, int]] = Counter()
+    totals: dict[tuple[int, int, int], list[int]] = {}
+    for r, g, b, a in image.resize((48, 48)).getdata():
+        if a < 200 or max(r, g, b) - min(r, g, b) < 40 or min(r, g, b) > 225 or max(r, g, b) < 30:
+            continue
+        key = (r // 32, g // 32, b // 32)
+        groups[key] += 1
+        total = totals.setdefault(key, [0, 0, 0])
+        total[0] += r
+        total[1] += g
+        total[2] += b
+    if not groups:
+        return None
+    key, count = groups.most_common(1)[0]
+    return "#" + "".join(f"{round(c / count):02x}" for c in totals[key])
+
+
+def brand_assets(logo_url: str | None) -> tuple[str | None, str | None]:
+    """(logo as a small PNG data URL, brand colour from the logo). Inline so the browser canvas stays exportable."""
+    if not logo_url:
+        return None, None
+    try:
+        from PIL import Image, ImageOps
+
+        from app.storage.s3_client import s3_client
+
+        key = s3_client.extract_key_from_url(logo_url)
+        data = s3_client.download_bytes(key) if key else None
+        if not data:
+            return None, None
+        with Image.open(io.BytesIO(data)) as source:
+            image = ImageOps.exif_transpose(source).convert("RGBA")
+        image.thumbnail((256, 256))
+        out = io.BytesIO()
+        image.save(out, "PNG", optimize=True)
+        return f"data:image/png;base64,{base64.b64encode(out.getvalue()).decode('ascii')}", _dominant_colour(image)
+    except Exception:  # noqa: BLE001 - a missing or broken logo falls back to initials
+        logger.warning("Share results logo unavailable")
+        return None, None
