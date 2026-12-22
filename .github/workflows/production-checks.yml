@@ -96,6 +96,7 @@ jobs:
           tests/test_guided_draft_edits.py
           tests/test_pending_price_flow.py
           tests/test_smart_support.py
+          tests/test_admin_announcements.py
           tests/test_admin_concierge.py
           tests/test_admin_share_metrics.py
           tests/test_part_payments.py

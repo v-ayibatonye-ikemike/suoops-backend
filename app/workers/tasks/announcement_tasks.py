@@ -236,3 +236,27 @@ def send_feature_announcement(limit: int | None = None) -> dict[str, Any]:
     except Exception as exc:
         logger.error("Feature announcement task failed: %s", exc)
         raise
+
+
+@celery_app.task(name="announcement.send_admin_announcement", soft_time_limit=3000, time_limit=3060)
+def send_admin_announcement(announcement_id: int) -> dict[str, Any]:
+    """Deliver an admin-written announcement. Idempotent per user, so a rerun resumes."""
+    import datetime as dt
+
+    from app.models.admin_models import Announcement
+    from app.services.announcements import deliver
+
+    with session_scope() as db:
+        announcement = db.get(Announcement, announcement_id)
+        if announcement is None or announcement.status not in ("sending", "sent"):
+            return {"skipped": True}
+        stats = deliver(db, announcement)
+        totals = dict(announcement.stats or {})
+        for key, value in stats.items():
+            totals[key] = totals.get(key, 0) + value
+        announcement.stats = totals
+        announcement.status = "sent"
+        announcement.sent_at = dt.datetime.now(dt.UTC)
+        db.commit()
+        logger.info("Announcement %s delivered: %s", announcement_id, stats)
+        return stats
