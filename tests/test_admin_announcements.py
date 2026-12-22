@@ -63,9 +63,24 @@ def test_admin_writes_previews_and_sends_once_to_active_businesses(client, db_se
     assert "Stop business emails" in preview["html"]
     assert preview["whatsapp"] == "Hi Ada, SuoOps just got better."
 
+    import inspect
+
+    from app.utils import smtp
+
     sent = []
-    monkeypatch.setattr("app.utils.smtp.send_smtp_email",
-                        lambda to, subject, page, text, **kw: sent.append((to, subject, text, kw)) or True)
+
+    def strict_fake(real):
+        signature = inspect.signature(real)
+
+        def fake(*args, **kwargs):
+            # Fail like the real sender would on an unsupported argument.
+            call = signature.bind(*args, **kwargs).arguments
+            sent.append((call["to_email"], call["subject"], call["plain_body"], kwargs))
+            return True
+        return fake
+
+    monkeypatch.setattr("app.utils.smtp.send_smtp_email", strict_fake(smtp.send_smtp_email))
+    monkeypatch.setattr("app.utils.smtp.send_email_with_fallback", strict_fake(smtp.send_email_with_fallback))
     whatsapp = []
     monkeypatch.setattr("app.services.storefront_orders.whatsapp_if_open",
                         lambda phone, text: whatsapp.append((phone, text)) or True)
