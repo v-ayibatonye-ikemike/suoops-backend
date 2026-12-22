@@ -23,7 +23,10 @@ class BaseAppSettings(BaseSettings):
 
     # Email Configuration - Using Brevo
     EMAIL_PROVIDER: str = "brevo"  # We use Brevo for email
-    EMAIL_TRANSPORT: Literal["smtp", "brevo_api"] = "smtp"
+    # zeptomail_api: transactional mail via ZeptoMail (Zoho CPaaS) HTTPS, Brevo API as
+    # fallback and for all commercial mail. brevo_api: everything via Brevo HTTPS.
+    EMAIL_TRANSPORT: Literal["smtp", "brevo_api", "zeptomail_api"] = "smtp"
+    ZEPTOMAIL_API_URL: str = "https://api.zeptomail.com/v1.1/email"
     FROM_EMAIL: str | None = None
     SUPPORT_EMAIL: str = "support@suoops.com"
 
