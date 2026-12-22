@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
@@ -475,3 +475,26 @@ def get_storefront_insights(
     )
     result["period"] = period
     return result
+
+
+@router.get("/share")
+def get_share_results(
+    data_owner_id: DataOwnerDep,
+    db: DbDep,
+    period: Literal["week", "month", "half", "year"] = Query("month"),
+    which: Literal["last", "current"] = Query("last"),
+) -> dict:
+    """This business's own results for read-only, branded share images."""
+    from app.api.routes_admin_share import share_window
+    from app.services.business_share import business_share_numbers, store_url
+
+    owner = db.get(models.User, data_owner_id)
+    if owner is None or owner.flagged_for_review:
+        raise HTTPException(403, "Sharing results isn't available for this account.")
+    window = share_window(period, which, datetime.now(UTC))
+    return {
+        **window, "start": window["start"].isoformat(), "end": window["end"].isoformat(),
+        "business_name": (owner.business_name or owner.name or "").strip() or "Our business",
+        "store_url": store_url(owner),
+        "metrics": business_share_numbers(db, data_owner_id, window["start"], window["end"]),
+    }

@@ -99,6 +99,7 @@ jobs:
           tests/test_admin_announcements.py
           tests/test_admin_concierge.py
           tests/test_admin_share_metrics.py
+          tests/test_business_share_results.py
           tests/test_part_payments.py
           tests/test_transfer_matching.py
           tests/test_support_postgres.py
