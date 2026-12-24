@@ -20,6 +20,7 @@ DELIVERY_CODES = {
     "provider_rate_limited", "provider_connect_timeout",
 }
 DELIVERY_CHANNELS = {"whatsapp"}
+WHATSAPP_UNDELIVERABLE = "131026"
 
 
 def lock_support_identity(db: Session, identity: str) -> None:
@@ -47,7 +48,7 @@ def safe_location(location: str) -> str:
 
 def record_incident(
     db: Session, *, user_id: int, source: str, location: str, correlation_id: str | None = None,
-    delivery_code: str | None = None, channel: str | None = None,
+    delivery_code: str | None = None, channel: str | None = None, provider_code: str | None = None,
 ) -> SupportTicket | None:
     """Deduplicate for 24 hours; at most five new automatic tickets per user/day.
 
@@ -59,6 +60,8 @@ def record_incident(
         raise ValueError("Unsupported incident source")
     if source == "delivery_error" and (delivery_code not in DELIVERY_CODES or channel not in DELIVERY_CHANNELS):
         raise ValueError("Unsupported delivery classification")
+    if provider_code is not None and not re.fullmatch(r"[0-9]{1,7}", provider_code):
+        raise ValueError("Unsupported provider code")
     user = db.get(User, user_id)
     if not user:
         return None
@@ -67,6 +70,8 @@ def record_incident(
     fingerprint_key = f"{source}:{location}"
     if source == "delivery_error":
         fingerprint_key += f":{channel}:{delivery_code}"
+        if provider_code:
+            fingerprint_key += f":{provider_code}"
     fingerprint = hashlib.sha256(fingerprint_key.encode()).hexdigest()
     since = datetime.now(timezone.utc) - timedelta(days=1)
     ticket = db.query(SupportTicket).filter(
@@ -104,6 +109,17 @@ def record_incident(
             "Check its delivery status before retrying and add safe details here for support."
         )
         notes += f"; channel={channel}; code={delivery_code}"
+        if provider_code:
+            notes += f"; provider_code={provider_code}"
+        if delivery_code == "provider_delivery_failed" and provider_code == WHATSAPP_UNDELIVERABLE:
+            message = (
+                "WhatsApp could not deliver an invoice notification to your customer's number. "
+                "The number may be mistyped or may not be on WhatsApp. "
+                "Your invoice is saved; do not create a duplicate invoice. "
+                "Open the invoice marked as failed in your dashboard, confirm the number with your customer, "
+                "and send them the invoice or receipt directly."
+            )
+            notes += " (undeliverable: check the recipient's number; resending to it is unlikely to help)"
     ticket = SupportTicket(
         owner_user_id=user_id, name=user.name or "SuoOps customer",
         email=user.email or NO_CONTACT_EMAIL,
@@ -152,8 +168,8 @@ def capture_outbound_incident(key: str) -> str | None:
             invoice = db.get(Invoice, row.invoice_id)
             if invoice is None or invoice_delivery_evidence(db, invoice)["status"] not in {"failed", "uncertain"}:
                 return None
-            code = row.error
-            if code and re.fullmatch(r"provider_http_4\d\d", code):
+            code, _, provider_code = (row.error or "").partition(":")
+            if re.fullmatch(r"provider_http_4\d\d", code):
                 code = "provider_http_4xx"
             elif code in {"sender_interrupted", "delivery_outcome_unknown"}:
                 code = "provider_outcome_unknown"
@@ -163,6 +179,7 @@ def capture_outbound_incident(key: str) -> str | None:
             ticket = record_incident(
                 db, user_id=invoice.issuer_id, source="delivery_error",
                 location="/dashboard/invoices", delivery_code=code, channel="whatsapp",
+                provider_code=provider_code or None,
             )
             return f"WEB-{ticket.id}" if ticket else None
     except Exception:

@@ -3,9 +3,13 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.api import routes_support
+from app.api.main import app
+from app.api.routes_admin_auth import get_current_admin
 from app.bot.message_delivery import message_context
 from app.bot.whatsapp_adapter import WhatsAppHandler
 from app.core.security import create_access_token
+from app.models.admin_models import AdminUser
 from app.models.models import User
 from app.models.support_models import SupportTicket, TicketPriority
 from app.services import support_tickets
@@ -126,3 +130,38 @@ def test_failed_commit_does_not_send_emails(db_session, email_transport, monkeyp
     db_session.rollback()
     assert db_session.query(SupportTicket).count() == 0
     email_transport.assert_not_called()
+
+
+@pytest.fixture
+def admin_ticket(client, db_session, monkeypatch):
+    ticket = SupportTicket(name="Customer", email="customer@example.com", subject="Help", message="Stuck")
+    db_session.add(ticket)
+    db_session.commit()
+    send = Mock(return_value=True)
+    monkeypatch.setattr(routes_support, "_send_ticket_response_email", send)
+    app.dependency_overrides[get_current_admin] = lambda: AdminUser(id=1, name="Support")
+    yield lambda **changes: client.patch(f"/support/admin/tickets/{ticket.id}", json=changes).json(), send
+    app.dependency_overrides.pop(get_current_admin, None)
+
+
+def test_saving_other_edits_never_resends_the_response(admin_ticket):
+    save, send = admin_ticket
+    first = save(status="open", response="Check the number.")
+    assert first["status"] == "resolved"
+
+    edited = save(status="in_progress", response="Check the number.", internal_notes="Called customer")
+    assert send.call_count == 1
+    assert (edited["status"], edited["internal_notes"]) == ("in_progress", "Called customer")
+    assert edited["responded_at"] == first["responded_at"]
+
+    save(response="Here is an update.")
+    assert send.call_count == 2
+
+
+def test_failed_response_email_can_be_retried(admin_ticket):
+    save, send = admin_ticket
+    send.return_value = False
+    assert save(response="Check the number.")["responded_at"] is None
+    send.return_value = True
+    assert save(response="Check the number.")["responded_at"] is not None
+    assert send.call_count == 2

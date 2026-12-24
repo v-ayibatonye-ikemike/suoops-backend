@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import logging
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -173,6 +174,16 @@ def document_attachments(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _receipt_failure(receipt: dict[str, Any]) -> str:
+    """Keep only Meta's numeric error code; its free text can contain recipient details."""
+    errors = receipt.get("errors")
+    first = errors[0] if isinstance(errors, list) and errors else None
+    code = first.get("code") if isinstance(first, dict) else None
+    if re.fullmatch(r"[0-9]{1,7}", str(code)):
+        return f"provider_delivery_failed:{code}"
+    return "provider_delivery_failed"
+
+
 def reconcile_receipt(receipt: dict[str, Any]) -> None:
     status = receipt.get("status")
     if not isinstance(status, str) or status not in {"sent", "delivered", "read", "failed"}:
@@ -198,7 +209,7 @@ def reconcile_receipt(receipt: dict[str, Any]) -> None:
         if status == "failed":
             if row.state not in {"delivered", "read"}:
                 row.state = "failed"
-                row.error = "provider_delivery_failed"
+                row.error = _receipt_failure(receipt)
         elif row.state != "read" and not (row.state == "delivered" and status == "sent"):
             row.state = status
             row.error = None

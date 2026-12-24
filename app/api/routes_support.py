@@ -418,15 +418,14 @@ def update_ticket(
     if update.assigned_to_id is not None:
         ticket.assigned_to_id = update.assigned_to_id if update.assigned_to_id > 0 else None
 
-    # Add response
-    if update.response:
+    # The admin form resubmits the saved response with every edit. Only email a new
+    # response, or retry one whose email failed (responded_at is then unset).
+    if update.response and (update.response != ticket.response or ticket.responded_at is None):
         ticket.response = update.response
-        ticket.responded_at = datetime.now(timezone.utc)
         ticket.responded_by_id = admin_user.id
         ticket.status = TicketStatus.RESOLVED
-
-        # Send response email to customer
-        _send_ticket_response_email(ticket, update.response, admin_user.name)
+        sent = _send_ticket_response_email(ticket, update.response, admin_user.name)
+        ticket.responded_at = datetime.now(timezone.utc) if sent else None
 
     db.commit()
     db.refresh(ticket)

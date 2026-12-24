@@ -61,11 +61,17 @@ The shared WhatsApp outbox also reports committed invoice failures, exhausted
 retries, ambiguous provider outcomes, failed delivery receipts and interrupted
 senders. The owner is looked up from the persisted invoice, never a request-supplied
 ID or recipient number. Provider classifications are allowlisted; provider bodies,
-PDF links, invoice IDs and recipient details are not copied into tickets.
+PDF links, invoice IDs and recipient details are not copied into tickets. Only
+Meta's numeric error code from a failed receipt is kept, as `provider_code` in
+the internal notes. Code 131026 (undeliverable) also tells the merchant to check
+the customer's number; other codes keep the general review message.
 Queued retries, test sends, merchant acknowledgements and delayed PDFs do not
 open tickets. Duplicate failed receipts do not increase the occurrence count.
 Later PDF delivery takes precedence over an older failed invitation. An uncertain
 send opens a review ticket, not an automatic resend or a duplicate invoice.
+
+Saving a ticket emails the admin response only when its text is new or its last
+email failed. Saving other edits does not resend it or change the chosen status.
 
 The dashboard has a persistent **Help & tickets** link on desktop and mobile,
 plus a notice on server failures and render-error recovery screens. Customers
