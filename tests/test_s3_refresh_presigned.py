@@ -47,3 +47,16 @@ def test_refresh_falls_back_when_cannot_resign(monkeypatch):
     monkeypatch.setattr(c, "extract_key_from_url", lambda url: "logos/user_1.png")
     monkeypatch.setattr(c, "get_presigned_url", lambda key, expires_in=None: None)
     assert c.refresh_presigned_url(original) == original
+
+
+def test_local_storage_reads_stay_inside_the_storage_folder(tmp_path):
+    c = S3Client()
+    c._client = None
+    c._filesystem_root = tmp_path / "bucket"
+    (tmp_path / "bucket" / "logos").mkdir(parents=True)
+    (tmp_path / "bucket" / "logos" / "a.png").write_bytes(b"logo")
+    (tmp_path / "secret.txt").write_bytes(b"secret")
+
+    assert c.download_bytes("logos/a.png") == b"logo"
+    assert c.download_bytes("../secret.txt") is None
+    assert c.download_bytes(str(tmp_path / "secret.txt")) is None

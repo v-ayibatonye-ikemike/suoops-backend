@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import boto3
@@ -192,10 +193,14 @@ class S3Client:
             File bytes or None if download fails / client unavailable.
         """
         if self._client is None:
-            root = self._filesystem_root or Path("storage") / self.bucket
-            local_path = root / key
-            if local_path.is_file():
-                return local_path.read_bytes()
+            root = os.path.realpath(self._filesystem_root or Path("storage") / self.bucket)
+            local_path = os.path.realpath(os.path.join(root, key))
+            # A key must never reach files outside the storage folder.
+            if not local_path.startswith(root + os.sep):
+                return None
+            if os.path.isfile(local_path):
+                with open(local_path, "rb") as stored:
+                    return stored.read()
             return None
         try:
             response = self._client.get_object(Bucket=self.bucket, Key=key)
