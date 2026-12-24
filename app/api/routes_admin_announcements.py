@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,8 @@ from app.models.admin_models import AdminUser, Announcement
 from app.services import announcements
 
 router = APIRouter(prefix="/admin/announcements", tags=["admin"])
+public_router = APIRouter(prefix="/public/announcement-images", tags=["public"])
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 
 class AnnouncementIn(BaseModel):
@@ -36,6 +38,14 @@ class AnnouncementIn(BaseModel):
         host = (url.hostname or "").lower()
         if url.scheme != "https" or not (host == "suoops.com" or host.endswith(".suoops.com")):
             raise ValueError("Button links must be https://suoops.com pages.")
+        return value
+
+
+    @field_validator("body")
+    @classmethod
+    def uploaded_images(cls, value: str) -> str:
+        if announcements.unsupported_images(value):
+            raise ValueError("Add images with the Add image button, and describe each one between the [ ] brackets.")
         return value
 
 
@@ -71,6 +81,31 @@ def create_announcement(
     db.add(a)
     db.commit()
     return _out(db, a)
+
+
+@router.post("/images", status_code=201)
+@limiter.limit("30/hour")
+def upload_image(
+    request: Request, file: UploadFile = File(...), admin: AdminUser = Depends(get_current_admin),
+) -> dict:
+    content = file.file.read(MAX_IMAGE_BYTES + 1)
+    if len(content) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "Images must be 5MB or smaller.")
+    try:
+        return {"url": announcements.store_image(content)}
+    except ValueError as exc:
+        raise HTTPException(400, "Use a PNG, JPG or WEBP image.") from exc
+
+
+@public_router.get("/{name}")
+def announcement_image(name: str) -> Response:
+    """Permanent address: emails are opened long after a signed storage link would expire."""
+    image = announcements.load_image(name)
+    if image is None:
+        raise HTTPException(404, "Image not found")
+    return Response(image[0], media_type=image[1], headers={
+        "Cache-Control": "public, max-age=31536000, immutable", "X-Robots-Tag": "noindex",
+    })
 
 
 @router.put("/{announcement_id}")

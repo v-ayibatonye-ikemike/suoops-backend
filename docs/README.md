@@ -548,7 +548,11 @@ transfer being recorded twice.
 Admins write announcements at `/admin/announcements` (`app/api/routes_admin_announcements.py`):
 subject, headline, a plain-text body (blank line = paragraph, `## ` heading,
 `- ` bullet, `**bold**`, `{first_name}`), an optional button to a suoops.com page
-and an optional WhatsApp version. Preview and "send test to me" are open to any
+and an optional WhatsApp version. `POST /admin/announcements/images` stores an
+image (PNG, JPG or WEBP up to 5MB, re-encoded without metadata as JPG or PNG) and
+returns its permanent `/public/announcement-images/` address. It is placed with
+`![description](address)` on its own line; other image hosts and images without a
+description are rejected. Preview and "send test to me" are open to any
 admin; sending is super-admin only and must confirm the current recipient count.
 Delivery runs in Celery (`announcement.send_admin_announcement`) to every business
 with an email that is not flagged, suspended, opted out of business emails or on
