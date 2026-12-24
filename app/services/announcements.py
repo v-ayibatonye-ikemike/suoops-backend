@@ -2,7 +2,8 @@
 
 The body is plain text: blank lines separate paragraphs, ``## `` starts a
 heading, ``- `` starts a bullet, ``**text**`` is bold, web addresses become
-links and ``[text](https://...)`` is a named link. Everything else is escaped.
+links, ``[text](https://...)`` is a named link and ``![description](https://...)`` on
+its own line is an uploaded image. Everything else is escaped.
 Placeholders such as ``{first_name}``, ``{business_name}`` and ``{store_link}``
 are filled in per business (spaces instead of underscores also work).
 """
@@ -11,8 +12,10 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import io
 import logging
 import re
+import secrets
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -39,6 +42,11 @@ _PLACEHOLDER = re.compile(r"\{\s*(first[\s_-]*name|name|business[\s_-]*name|stor
 _PLACEHOLDER_KEYS = {"firstname": "first_name", "name": "first_name", "businessname": "business_name",
                      "storelink": "store_link"}
 _LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)|(https?://[^\s<>()]*[^\s<>().,;:!?'\"])")
+# Only images uploaded here: other hosts could change, disappear or track readers.
+_IMAGE = re.compile(r"!\[([^\]\n]*)\]\((https?://[^\s)]+)\)")
+IMAGE_NAME = re.compile(r"[a-f0-9]{32}\.(?:jpg|png)")
+IMAGE_MAX_WIDTH = 1200
+_IMAGE_WIDTH = 536  # the email's text column
 _LINK_STYLE = "color:#0b7a43;font-weight:600;text-decoration:underline;"
 
 
@@ -67,6 +75,57 @@ def personalize(text: str | None, values: dict[str, str]) -> str:
     return _PLACEHOLDER.sub(fill, text or "")
 
 
+def _image_base() -> str:
+    return f"{settings.BACKEND_URL.rstrip('/')}/public/announcement-images/"
+
+
+def is_uploaded_image(url: str) -> bool:
+    base = _image_base()
+    return url.startswith(base) and IMAGE_NAME.fullmatch(url[len(base):]) is not None
+
+
+def unsupported_images(body: str) -> bool:
+    return any(not match.group(1).strip() or not is_uploaded_image(match.group(2)) for match in _IMAGE.finditer(body))
+
+
+def store_image(content: bytes) -> str:
+    """Re-encode an upload for email and return its permanent public address.
+
+    Outlook can't show WebP, so photos become JPEG and flat graphics stay PNG
+    when that is smaller. Raises ValueError if it isn't a readable image.
+    """
+    from PIL import Image, ImageOps
+
+    from app.storage.s3_client import s3_client
+
+    try:
+        with Image.open(io.BytesIO(content), formats=("PNG", "JPEG", "WEBP")) as source:
+            if source.width * source.height > 24_000_000:
+                raise ValueError("Image dimensions are too large")
+            image = ImageOps.exif_transpose(source).convert("RGBA")
+    except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ValueError("Unreadable image") from exc
+    image.thumbnail((IMAGE_MAX_WIDTH, IMAGE_MAX_WIDTH * 2), Image.Resampling.LANCZOS)
+    flat = Image.new("RGB", image.size, "white")
+    flat.paste(image, mask=image.getchannel("A"))
+    encoded = []
+    for extension, options in (("jpg", {"format": "JPEG", "quality": 88}), ("png", {"format": "PNG"})):
+        out = io.BytesIO()
+        flat.save(out, optimize=True, **options)
+        encoded.append((len(out.getvalue()), extension, out.getvalue()))
+    _, extension, data = min(encoded)
+    name = f"{secrets.token_hex(16)}.{extension}"
+    s3_client.upload_bytes(data, f"announcements/{name}", "image/jpeg" if extension == "jpg" else "image/png")
+    return f"{_image_base()}{name}"
+
+
+def load_image(name: str) -> tuple[bytes, str] | None:
+    from app.storage.s3_client import s3_client
+
+    data = s3_client.download_bytes(f"announcements/{name}") if IMAGE_NAME.fullmatch(name) else None
+    return (data, "image/jpeg" if name.endswith(".jpg") else "image/png") if data else None
+
+
 def _inline(text: str) -> str:
     out, last = [], 0
     for match in _LINK.finditer(text):
@@ -81,9 +140,16 @@ def _inline(text: str) -> str:
 def body_html(body: str) -> str:
     """Plain-text body (already personalised) -> simple, escaped email HTML."""
     out: list[str] = []
+    body = _IMAGE.sub(r"\n\n\g<0>\n\n", body)  # an image is always its own block
     for block in re.split(r"\n\s*\n", body.strip()):
         lines = [line.rstrip() for line in block.strip().splitlines() if line.strip()]
         if not lines:
+            continue
+        image = _IMAGE.fullmatch(lines[0].strip()) if len(lines) == 1 else None
+        if image and is_uploaded_image(image.group(2)):
+            out.append(f'<img src="{html.escape(image.group(2))}" alt="{html.escape(image.group(1))}" '
+                       f'width="{_IMAGE_WIDTH}" style="display:block;width:100%;max-width:{_IMAGE_WIDTH}px;height:auto;'
+                       f'border:0;border-radius:12px;margin:4px 0 20px;color:#5c6b61;font-size:14px;">')
             continue
         if lines[0].startswith("## "):
             out.append(f'<h2 style="color:#0b3318;font-size:18px;line-height:1.35;margin:28px 0 10px;">'
@@ -99,6 +165,7 @@ def body_html(body: str) -> str:
 
 
 def body_text(body: str) -> str:
+    body = _IMAGE.sub(r"[Image: \1]", body)
     text = _LINK.sub(lambda m: f"{m.group(1)}: {m.group(2)}" if m.group(2) else m.group(3), body)
     return _BOLD.sub(r"\1", text.replace("## ", "")).strip()
 
@@ -107,7 +174,7 @@ def _preheader(body: str) -> str:
     """Inbox preview line: the first real paragraph after the greeting."""
     for block in re.split(r"\n\s*\n", body.strip()):
         line = " ".join(block.split())
-        if line and not line.startswith(("## ", "- ")) and not re.match(r"(hi|hello|dear)\b", line, re.IGNORECASE):
+        if line and not line.startswith(("## ", "- ", "![")) and not re.match(r"(hi|hello|dear)\b", line, re.I):
             text = body_text(line)
             return text if len(text) <= 140 else text[:137].rstrip() + "..."
     return ""

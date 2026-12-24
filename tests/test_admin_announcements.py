@@ -1,4 +1,7 @@
+import io
+
 import pytest
+from PIL import Image
 
 from app.api.main import app
 from app.api.routes_admin_auth import get_current_admin
@@ -123,6 +126,61 @@ def test_admin_writes_previews_and_sends_once_to_active_businesses(client, db_se
     # A rerun resumes without sending anyone the same announcement twice.
     assert announcements.deliver(db_session, row) == {"email_sent": 0, "email_failed": 0, "whatsapp_sent": 0}
     assert announcements.recipient_count(db_session, row.id) == 0
+
+
+def _upload(client, image_format, size=(2400, 1350), colour=(11, 51, 24, 128)):
+    out = io.BytesIO()
+    Image.new("RGB" if image_format == "JPEG" else "RGBA", size, colour[:3] if image_format == "JPEG" else colour).save(
+        out, image_format)
+    return client.post("/admin/announcements/images", files={"file": ("year.img", out.getvalue(), "image/png")})
+
+
+@pytest.fixture
+def stored_images(monkeypatch):
+    from app.storage.s3_client import s3_client
+
+    files = {}
+    monkeypatch.setattr(s3_client, "upload_bytes", lambda data, key, content_type: files.setdefault(key, data))
+    monkeypatch.setattr(s3_client, "download_bytes", files.get)
+    return files
+
+
+@pytest.mark.parametrize("image_format", ["PNG", "JPEG", "WEBP"])
+def test_uploaded_image_is_email_safe_and_permanently_public(client, admin, stored_images, image_format):
+    url = _upload(client, image_format).json()["url"]
+    app.dependency_overrides.pop(get_current_admin, None)
+
+    served = client.get(url.removeprefix(announcements.settings.BACKEND_URL.rstrip("/")))
+    assert served.status_code == 200 and "max-age=31536000" in served.headers["cache-control"]
+    with Image.open(io.BytesIO(served.content)) as image:
+        assert image.format in {"PNG", "JPEG"} and image.size == (1200, 675)
+    assert client.get("/public/announcement-images/unknown.png").status_code == 404
+    assert _upload(client, "PNG").status_code in (401, 403)
+
+
+def test_image_is_placed_in_the_email_and_other_hosts_are_rejected(client, admin, stored_images):
+    url = _upload(client, "PNG").json()["url"]
+    body = f"Hi {{first_name}},\nLook:\n![2026 for \"{{business_name}}\"]({url})\n**Thank you**"
+    created = client.post("/admin/announcements", json={**DRAFT, "body": body})
+    assert created.status_code == 201, created.text
+    preview = client.get(f"/admin/announcements/{created.json()['id']}/preview").json()
+    assert f'<img src="{url}" alt="2026 for &quot;Ada&#x27;s Cakes&quot;"' in preview["html"]
+    assert "<strong>Thank you</strong>" in preview["html"]
+    assert "[Image: 2026 for" in preview["text"] and url not in preview["text"]
+
+    for bad in ("![Chart](https://evil.example/a.png)", f"![]({url})", f"![Chart]({url}.evil)"):
+        rejected = client.post("/admin/announcements", json={**DRAFT, "body": f"Hello there\n\n{bad}"})
+        assert rejected.status_code == 422, bad
+
+
+def test_unreadable_or_oversized_images_are_rejected(client, admin, stored_images):
+    def post(data):
+        return client.post("/admin/announcements/images", files={"file": ("a.png", data, "image/png")}).status_code
+
+    assert post(b"<svg onload=alert(1)>") == 400
+    assert post(b"\x89PNG\r\n\x1a\nbroken") == 400
+    assert post(b"x" * (5 * 1024 * 1024 + 1)) == 413
+    assert stored_images == {}
 
 
 def test_only_super_admins_can_send(client, db_session, admin):
