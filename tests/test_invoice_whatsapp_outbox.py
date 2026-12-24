@@ -302,6 +302,32 @@ def test_failed_receipts_create_one_safe_owner_ticket(db_session, web_delivery):
     assert db_session.query(SupportTicket).count() == 1
 
 
+@pytest.mark.parametrize(
+    ("errors", "note", "explains_number"),
+    [
+        ([{"code": 131026, "title": "PRIVATE +2348111000002"}], "provider_code=131026", True),
+        ([{"code": 131047}], "provider_code=131047", False),
+        ([{"code": "+2348111000002"}], None, False),
+        ("malformed", None, False),
+    ],
+)
+def test_failed_receipt_ticket_explains_provider_reason(db_session, web_delivery, errors, note, explains_number):
+    _, client, _ = web_delivery
+    create_invoice(client)
+    dispatch = db_session.query(WhatsAppOutbound).filter_by(purpose="invoice.dispatch").one()
+    delivery.deliver_reply(dispatch.key)
+    db_session.expire_all()
+    message = db_session.query(WhatsAppOutbound).filter_by(purpose="invoice.customer").one()
+
+    delivery.reconcile_receipt({"biz_opaque_callback_data": message.key, "status": "failed", "errors": errors})
+
+    ticket = db_session.query(SupportTicket).one()
+    assert "code=provider_delivery_failed" in ticket.internal_notes
+    assert (note in ticket.internal_notes) if note else ("provider_code" not in ticket.internal_notes)
+    assert ("could not deliver" in ticket.message) is explains_number
+    assert "8111000002" not in ticket.message + ticket.internal_notes
+
+
 def test_interrupted_customer_sender_opens_ticket_without_resend(db_session, web_delivery):
     _, client, _ = web_delivery
     create_invoice(client)
