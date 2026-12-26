@@ -25,7 +25,7 @@ from app.models.schemas.ai_governance import (
     AIGovernanceOverviewOut,
 )
 from app.models.schemas.dispute_ai import DisputeAssistantOut
-from app.services import payout_probe
+from app.services import payout_probe, sme_onboarding
 from app.services.business_health import business_health_score
 from app.utils.feature_gate import INVOICE_PACK_SIZE
 
@@ -1201,396 +1201,41 @@ def update_influencer(
 # SME Concierge Onboarding
 # ============================================================================
 
-# Tailored WhatsApp messages by business type
-_SME_MESSAGES: dict[str, str] = {
-    "bar_restaurant": (
-        "🍻 *Welcome to SuoOps, {name}!*\n\n"
-        "Your bar *{business}* is all set up with Pro features. "
-        "Here's everything you can do:\n\n"
-        "📱 *Invoice a customer:*\n"
-        "_invoice Chidi 08012345678, 5000 drinks, 3000 pepper soup_\n\n"
-        "💰 *Check who owes you:*\n"
-        "_owed_\n"
-        "→ Reply with the number to remind or mark paid\n"
-        "→ SuoOps auto-reminds customers who haven't paid\n\n"
-        "📦 *Track expenses:*\n"
-        "_expense: 50000 beer supply_\n\n"
-        "🛒 *Product catalog & inventory:*\n"
-        "Add your drinks and menu items on the dashboard at "
-        "suoops.com → Products. Set stock levels and get "
-        "low-stock alerts so you never run out.\n"
-        "Reply _products_ here to browse your catalog.\n\n"
-        "📊 *Business reports & analytics:*\n"
-        "_report_ — daily summary, revenue trends, "
-        "top customers, and cash position\n\n"
-        "🧾 *Tax reports:*\n"
-        "_tax report_ — auto-generated for FIRS compliance\n\n"
-        "🎨 *Brand your invoices:*\n"
-        "Upload your logo at suoops.com → Settings. "
-        "Every invoice PDF will carry your branding.\n\n"
-        "👥 *Your team:*\n"
-        "Your staff will receive invite emails shortly. "
-        "Each person invoices from their own WhatsApp — "
-        "you'll see who created what on the dashboard.\n\n"
-        "🖨️ *Print & share invoices:*\n"
-        "Every invoice generates a professional PDF. "
-        "Download it, print it, or send it directly to "
-        "your customers via WhatsApp or email.\n\n"
-        "🌐 *Dashboard:* suoops.com — full analytics, "
-        "inventory, customer insights & more\n\n"
-        "Need help? Just reply *help* anytime 🙂"
-    ),
-    "salon_beauty": (
-        "💅 *Welcome to SuoOps, {name}!*\n\n"
-        "Your salon *{business}* is all set up with Pro features. "
-        "Here's everything you can do:\n\n"
-        "📱 *Invoice a client:*\n"
-        "_invoice Amaka 08098765432, 15000 braids, 5000 nails_\n\n"
-        "💰 *Check unpaid services:*\n"
-        "_owed_\n"
-        "→ SuoOps auto-reminds clients who haven't paid\n\n"
-        "📦 *Track product expenses:*\n"
-        "_expense: 25000 hair extensions_\n\n"
-        "🛒 *Product catalog & inventory:*\n"
-        "Add your services and products (hair, nails, lashes) "
-        "at suoops.com → Products. Set stock levels for "
-        "extensions and supplies — get alerts before you run out.\n"
-        "Reply _products_ to browse your catalog.\n\n"
-        "📊 *Business reports:*\n"
-        "_report_ — see daily revenue, top clients, "
-        "busiest days, and profit trends\n\n"
-        "🧾 *Tax reports:*\n"
-        "_tax report_ — auto-generated for FIRS filing\n\n"
-        "🎨 *Brand your invoices:*\n"
-        "Upload your salon logo at suoops.com → Settings.\n\n"
-        "👥 *Your team:*\n"
-        "Staff can invoice from their own WhatsApp. "
-        "You'll see everything on the dashboard.\n\n"
-        "🖨️ *Print & share invoices:*\n"
-        "Every invoice generates a professional PDF. "
-        "Download it, print it, or send it directly to "
-        "your clients via WhatsApp or email.\n\n"
-        "🌐 *Dashboard:* suoops.com — analytics, inventory & more\n\n"
-        "Need help? Just reply *help* 🙂"
-    ),
-    "retail_shop": (
-        "🛍️ *Welcome to SuoOps, {name}!*\n\n"
-        "Your shop *{business}* is all set with Pro features "
-        "including full inventory management. "
-        "Here's everything you can do:\n\n"
-        "📱 *Invoice a customer:*\n"
-        "_invoice Joy 08012345678, 10000 shoes, 5000 bag_\n\n"
-        "💰 *Check who owes you:*\n"
-        "_owed_\n"
-        "→ Auto-reminders chase payments for you\n\n"
-        "📦 *Track expenses:*\n"
-        "_expense: 100000 new stock from supplier_\n\n"
-        "🛒 *Inventory & stock management:*\n"
-        "This is big for retail! At suoops.com → Products:\n"
-        "• Add all your products with prices\n"
-        "• Set stock quantities & reorder levels\n"
-        "• Get *low-stock alerts* before you run out\n"
-        "• Track suppliers & purchase history\n"
-        "Reply _products_ to browse your catalog from WhatsApp.\n\n"
-        "📊 *Business reports & analytics:*\n"
-        "_report_ — revenue, top-selling items, "
-        "customer insights, cash position\n\n"
-        "🧾 *Tax reports:*\n"
-        "_tax report_ — auto-generated for FIRS compliance\n\n"
-        "🎨 *Brand your invoices:*\n"
-        "Upload your shop logo at suoops.com → Settings. "
-        "Professional branded PDFs for every sale.\n\n"
-        "👥 *Your team:*\n"
-        "Staff get invite emails and can invoice from their "
-        "own WhatsApp — you'll see who sold what.\n\n"
-        "🖨️ *Print & share invoices:*\n"
-        "Every invoice generates a professional PDF. "
-        "Download it, print it, or send it directly to "
-        "your customers via WhatsApp or email.\n\n"
-        "🌐 *Dashboard:* suoops.com — full analytics, "
-        "inventory tracking, customer management\n\n"
-        "Need help? Reply *help* 🙂"
-    ),
-    "services_freelance": (
-        "💼 *Welcome to SuoOps, {name}!*\n\n"
-        "*{business}* is set up with Pro features. "
-        "Here's everything you can do:\n\n"
-        "📱 *Create an invoice:*\n"
-        "_invoice Client Name 08012345678, 150000 web design_\n\n"
-        "💰 *Follow up on payments:*\n"
-        "_owed_\n"
-        "→ SuoOps auto-reminds clients who haven't paid\n\n"
-        "📦 *Log project expenses:*\n"
-        "_expense: 20000 hosting_\n\n"
-        "🛒 *Service catalog:*\n"
-        "List your services with standard rates at "
-        "suoops.com → Products. Makes invoicing faster — "
-        "just pick from your catalog.\n"
-        "Reply _products_ to browse.\n\n"
-        "📊 *Business reports & analytics:*\n"
-        "_report_ — revenue trends, top clients, "
-        "outstanding payments, cash flow\n\n"
-        "🧾 *Tax reports:*\n"
-        "_tax report_ — auto-generated for FIRS filing. "
-        "Tracks your assessable profit.\n\n"
-        "🎨 *Brand your invoices:*\n"
-        "Upload your logo at suoops.com → Settings. "
-        "Professional PDFs with your branding.\n\n"
-        "🖨️ *Print & share invoices:*\n"
-        "Every invoice generates a professional PDF. "
-        "Download it, print it, or send it directly to "
-        "your clients via WhatsApp or email.\n\n"
-        "🌐 *Dashboard:* suoops.com — analytics, "
-        "client management, financial overview\n\n"
-        "Need help? Reply *help* anytime 🙂"
-    ),
-    "general": (
-        "🎉 *Welcome to SuoOps, {name}!*\n\n"
-        "*{business}* is all set up with Pro features. "
-        "Here's everything you can do:\n\n"
-        "📱 *Create an invoice:*\n"
-        "_invoice Customer Name Phone, Amount Item_\n"
-        "Example: _invoice Chidi 08012345678, 5000 wig_\n\n"
-        "💰 *Check unpaid invoices:*\n"
-        "_owed_\n"
-        "→ Auto-reminders chase payments for you\n\n"
-        "📦 *Track expenses:*\n"
-        "_expense: 5000 transport_\n\n"
-        "🛒 *Product catalog & inventory:*\n"
-        "Add your products/services at suoops.com → Products. "
-        "Track stock, set reorder alerts, manage suppliers.\n"
-        "Reply _products_ to browse from WhatsApp.\n\n"
-        "📊 *Business reports & analytics:*\n"
-        "_report_ — revenue, customer insights, "
-        "cash position, profit trends\n\n"
-        "🧾 *Tax reports:*\n"
-        "_tax report_ — auto-generated for FIRS compliance\n\n"
-        "🎨 *Brand your invoices:*\n"
-        "Upload your logo at suoops.com → Settings.\n\n"
-        "👥 *Your team:*\n"
-        "Team members will get invite emails. "
-        "Each person invoices from their own WhatsApp.\n\n"
-        "🖨️ *Print & share invoices:*\n"
-        "Every invoice generates a professional PDF. "
-        "Download it, print it, or send it directly to "
-        "your customers via WhatsApp or email.\n\n"
-        "🌐 *Dashboard:* suoops.com — full business "
-        "management, analytics & more\n\n"
-        "Need help? Reply *help* 🙂"
-    ),
-}
 
-
-class SMEOnboardPayload(BaseModel):
-    phone: str  # Business owner phone (Nigerian format)
-    name: str
-    business_name: str
-    business_type: str = "general"  # bar_restaurant, salon_beauty, retail_shop, services_freelance, general
-    staff_emails: list[str] = []  # up to 3 team member emails
-    notes: str | None = None
-
-
-class SMEOnboardResult(BaseModel):
-    user_id: int
-    is_new_user: bool
-    wallet_credited: bool
-    team_created: bool
-    invites_sent: int
-    whatsapp_sent: bool
-    message: str
-
-
-@router.post("/sme-onboard", response_model=SMEOnboardResult, status_code=201)
-def onboard_sme(
-    payload: SMEOnboardPayload,
+@router.post("/sme-onboard/preview", response_model=sme_onboarding.SMEOnboardPreview)
+def preview_sme_onboard(
+    payload: sme_onboarding.SMEOnboardPayload,
     db: Session = Depends(get_db),
     admin_user=Depends(get_current_admin),
 ) -> Any:
-    """
-    Concierge onboard an SME business.
+    """Dry run: what onboarding this business would do. Creates and sends nothing."""
+    return sme_onboarding.preview(db, payload)
 
-    1. Creates or finds the business owner's account
-    2. Credits their prepaid invoice wallet (all features are free)
-    3. Creates a team and invites staff members
-    4. Sends a tailored WhatsApp onboarding message
-    """
-    from app.utils.phone_utils import normalize_phone
 
+@router.post("/sme-onboard", response_model=sme_onboarding.SMEOnboardResult, status_code=201)
+def onboard_sme(
+    payload: sme_onboarding.SMEOnboardPayload,
+    db: Session = Depends(get_db),
+    admin_user=Depends(get_current_admin),
+) -> Any:
+    """Concierge onboard an SME: account, starter wallet, staff invites, WhatsApp guide."""
     log_audit_event(
         "admin.sme_onboard",
         user_id=admin_user.id,
         phone=payload.phone,
         business=payload.business_name,
     )
+    return sme_onboarding.execute(db, payload, admin_user)
 
-    # ── 1. Normalize phone and find/create user ──────────────────
-    phone = normalize_phone(payload.phone)
 
-    user = db.query(models.User).filter(models.User.phone == phone).first()
-    is_new = False
-
-    if not user:
-        user = models.User(
-            name=payload.name,
-            business_name=payload.business_name,
-            phone=phone,
-            phone_verified=True,
-            signup_source="admin_onboard",
-            invoice_balance=10,  # starter balance for concierge onboard
-        )
-        user.last_login = dt.datetime.now(dt.timezone.utc)
-        db.add(user)
-        db.commit()
-        db.refresh(user)
-        is_new = True
-        logger.info("Created user %s for SME onboard: %s", user.id, payload.business_name)
-    else:
-        # Update business name if not set
-        if not user.business_name and payload.business_name:
-            user.business_name = payload.business_name
-        if not user.name or user.name == phone:
-            user.name = payload.name
-
-    # ── 2. Credit the prepaid wallet (all features are free) ──
-    # Give concierge-onboarded businesses a starter wallet (₦500) so they can
-    # send invoices right away. Everything else is free under the 3% model.
-    CONCIERGE_WALLET_KOBO = 50000  # ₦500
-    wallet_credited = False
-    current_kobo = int(getattr(user, "wallet_balance_kobo", 0) or 0)
-    if current_kobo < CONCIERGE_WALLET_KOBO:
-        from app.models.integrity_models import adjust
-
-        adjust(user, CONCIERGE_WALLET_KOBO - current_kobo, "concierge_credit", admin_id=admin_user.id)
-        wallet_credited = True
-
-    if is_new:
-        from app.api.routes_admin_concierge import record_onboarding_consent
-
-        record_onboarding_consent(db, admin_user, user.id, payload.business_name)
-    db.commit()
-
-    # ── 3. Create team + invite staff ────────────────────────────
-    team_created = False
-    invites_sent = 0
-
-    if payload.staff_emails:
-        from app.models.team_models import InvitationStatus, Team, TeamInvitation
-
-        # Create team if user doesn't have one
-        team = db.query(Team).filter(Team.admin_user_id == user.id).first()
-        if not team:
-            team = Team(
-                name=payload.business_name or f"{payload.name}'s Team",
-                admin_user_id=user.id,
-                max_members=max(3, len(payload.staff_emails)),
-            )
-            db.add(team)
-            db.commit()
-            db.refresh(team)
-            team_created = True
-
-        # Send invites (skip duplicates)
-        for email in payload.staff_emails[:5]:  # cap at 5
-            email = email.strip().lower()
-            if not email:
-                continue
-            # Skip if already invited
-            existing = (
-                db.query(TeamInvitation)
-                .filter(
-                    TeamInvitation.team_id == team.id,
-                    TeamInvitation.email == email,
-                    TeamInvitation.status == InvitationStatus.PENDING,
-                )
-                .first()
-            )
-            if existing:
-                continue
-
-            import secrets
-
-            invitation = TeamInvitation(
-                team_id=team.id,
-                email=email,
-                token=secrets.token_urlsafe(32),
-                invited_by_user_id=user.id,
-                expires_at=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=7),
-            )
-            db.add(invitation)
-            db.commit()
-            db.refresh(invitation)
-
-            # Send invite email
-            try:
-                from app.utils.smtp import send_smtp_email
-
-                invite_url = f"https://support.suoops.com/admin/accept-invite?token={invitation.token}"
-                subject = f"You're invited to join {payload.business_name} on SuoOps"
-                body = (
-                    f"Hi,\n\n"
-                    f"{payload.name} has invited you to join *{payload.business_name}* on SuoOps.\n\n"
-                    f"SuoOps helps your team create professional invoices, "
-                    f"track payments, and manage expenses — all from WhatsApp.\n\n"
-                    f"Join the team: {invite_url}\n\n"
-                    f"This link expires in 7 days.\n\n"
-                    f"— The SuoOps Team"
-                )
-                send_smtp_email(email, subject, None, body)
-                invites_sent += 1
-            except Exception as e:
-                logger.warning("Failed to send invite to %s: %s", email, e)
-
-    # ── 4. Send tailored WhatsApp onboarding message ─────────────
-    wa_sent = False
-    try:
-        from app.core.config import settings
-        from app.core.whatsapp import get_whatsapp_client
-
-        client = get_whatsapp_client()
-
-        # Send welcome template first (works outside 24h window)
-        tpl = settings.WHATSAPP_TEMPLATE_ACTIVATION_WELCOME
-        if tpl:
-            first_name = payload.name.split()[0]
-            lang = settings.WHATSAPP_TEMPLATE_LANGUAGE or "en"
-            components = [{"type": "body", "parameters": [{"type": "text", "text": first_name}]}]
-            client.send_template(phone, tpl, lang, components)
-
-        # Then send the tailored business-type message
-        import time
-
-        time.sleep(2)
-        biz_type = payload.business_type if payload.business_type in _SME_MESSAGES else "general"
-        msg = _SME_MESSAGES[biz_type].format(
-            name=payload.name.split()[0],
-            business=payload.business_name,
-        )
-        if client.send_text(phone, msg):
-            wa_sent = True
-    except Exception as e:
-        logger.warning("SME onboard WhatsApp failed for %s: %s", phone, e)
-
-    summary_parts = []
-    if is_new:
-        summary_parts.append("account created")
-    if wallet_credited:
-        summary_parts.append("wallet credited")
-    if team_created:
-        summary_parts.append("team created")
-    if invites_sent:
-        summary_parts.append(f"{invites_sent} invites sent")
-    if wa_sent:
-        summary_parts.append("WhatsApp sent")
-
-    return SMEOnboardResult(
-        user_id=user.id,
-        is_new_user=is_new,
-        wallet_credited=wallet_credited,
-        team_created=team_created,
-        invites_sent=invites_sent,
-        whatsapp_sent=wa_sent,
-        message=", ".join(summary_parts) or "User already onboarded",
-    )
+@router.get("/sme-onboard/recent", response_model=sme_onboarding.RecentOnboardings)
+def recent_sme_onboards(
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    admin_user=Depends(get_current_admin),
+) -> Any:
+    """Concierge-onboarded businesses with activation (first invoice) status."""
+    return sme_onboarding.recent(db, limit)
 
 
 # ============================================================================
