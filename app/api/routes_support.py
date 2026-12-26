@@ -464,7 +464,12 @@ def get_dashboard_stats(
 
     # User stats
     total_users = db.query(models.User).count()
-    verified_users = db.query(models.User).filter(models.User.phone_verified.is_(True)).count()
+    verified_users = db.query(models.User).filter(models.User.account_verified).count()
+    whatsapp_connected = (
+        db.query(models.User)
+        .filter(models.User.phone_verified.is_(True), models.User.phone.isnot(None))
+        .count()
+    )
     users_today = db.query(models.User).filter(models.User.created_at >= today_start).count()
     users_this_week = db.query(models.User).filter(models.User.created_at >= week_start).count()
     active_users = db.query(models.User).filter(models.User.last_login >= thirty_days_ago).count()
@@ -572,6 +577,7 @@ def get_dashboard_stats(
         users={
             "total": total_users,
             "verified": verified_users,
+            "whatsapp_connected": whatsapp_connected,
             "registered_today": users_today,
             "registered_this_week": users_this_week,
             "active_last_30_days": active_users,

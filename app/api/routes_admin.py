@@ -207,6 +207,7 @@ class UserListItem(BaseModel):
     phone: str | None
     plan: str
     phone_verified: bool
+    account_verified: bool = False
     created_at: dt.datetime
     last_login: dt.datetime | None
     invoices_this_month: int
@@ -265,7 +266,7 @@ def get_user_stats(db: Session = Depends(get_db), admin_user=Depends(get_current
 
     stats_row = db.query(
         func.count(models.User.id).label("total"),
-        func.count(sa_case((models.User.phone_verified.is_(True), 1))).label("verified"),
+        func.count(sa_case((models.User.account_verified, 1))).label("verified"),
         func.count(sa_case((models.User.created_at >= today_start, 1))).label("today"),
         func.count(sa_case((models.User.created_at >= week_start, 1))).label("this_week"),
         func.count(sa_case((models.User.created_at >= month_start, 1))).label("this_month"),
@@ -321,7 +322,7 @@ def list_users(
             pass  # Invalid plan, ignore filter
 
     if verified_only:
-        query = query.filter(models.User.phone_verified.is_(True))
+        query = query.filter(models.User.account_verified)
 
     if search:
         search_pattern = f"%{search}%"
@@ -345,6 +346,7 @@ def list_users(
             phone=user.phone,
             plan=user.plan.value,
             phone_verified=user.phone_verified,
+            account_verified=user.account_verified,
             created_at=user.created_at,
             last_login=user.last_login,
             invoices_this_month=user.invoices_this_month,
@@ -433,6 +435,7 @@ def get_user_detail(user_id: int, db: Session = Depends(get_db), admin_user=Depe
             phone=user.phone,
             plan=user.plan.value,
             phone_verified=user.phone_verified,
+            account_verified=user.account_verified,
             created_at=user.created_at,
             last_login=user.last_login,
             invoices_this_month=user.invoices_this_month,
