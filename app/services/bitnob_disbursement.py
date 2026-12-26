@@ -99,7 +99,8 @@ def submit_approved_bank_transfer(
             now = datetime.now(timezone.utc)
             if (
                 seller is None or payout_fingerprint(seller) != destination_fingerprint
-                or not merchant_verified(seller) or (seller.payout_frozen_until and utc(seller.payout_frozen_until) > now)
+                or not merchant_verified(seller)
+                or (seller.payout_frozen_until and utc(seller.payout_frozen_until) > now)
                 or escrow.status != "held" or escrow.held_for_review or not escrow.settle_at
                 or utc(escrow.settle_at) > now or not payout_window_cleared(escrow, now)
             ):

@@ -135,13 +135,13 @@ GET_PATHS = [
     "/admin/metrics",
     "/admin/metrics/growth",
     "/admin/metrics/summary",
+    "/admin/metrics/summary?period=day",
     "/admin/metrics/summary?period=week",
     "/admin/metrics/summary?period=year",
     "/admin/metrics/summary?period=all",
     "/admin/metrics/zero-invoice-diagnostic",
-    # NOTE: /admin/metrics/activity relies on func.date() returning a date
-    # (Postgres); under SQLite it returns a str, breaking a Python-side
-    # comparison. Exercised only in prod, so omitted here.
+    "/admin/metrics/activity",
+    "/admin/businesses?risk_filter=churned&sort_by=last_activity",
     "/admin/businesses",
     "/admin/users/segments/inactive",
     "/admin/users/segments/low-balance",

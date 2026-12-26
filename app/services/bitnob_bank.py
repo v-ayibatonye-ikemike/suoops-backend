@@ -30,7 +30,8 @@ def _id(value: object) -> str:
 
 def _beneficiary_digest(beneficiary: dict[str, object]) -> str:
     fields = ("destination_type", "country", "bank_code", "account_number", "account_name")
-    return hashlib.sha256(json.dumps({key: beneficiary.get(key) for key in fields}, sort_keys=True).encode()).hexdigest()
+    payload = json.dumps({key: beneficiary.get(key) for key in fields}, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 class BitnobBank:
@@ -46,7 +47,8 @@ class BitnobBank:
         banks = data.get("banks")
         codes = {
             entry["bank_code"] for entry in banks if isinstance(entry, dict)
-            and isinstance(entry.get("bank_name"), str) and entry["bank_name"].strip().casefold() == bank_name.strip().casefold()
+            and isinstance(entry.get("bank_name"), str)
+            and entry["bank_name"].strip().casefold() == bank_name.strip().casefold()
             and isinstance(entry.get("bank_code"), str) and re.fullmatch(r"[0-9]{6}", entry["bank_code"])
         } if isinstance(banks, list) else set()
         if len(codes) != 1:

@@ -376,7 +376,9 @@ def send_email_with_fallback(
             return False
 
     if email_api_enabled():
-        if provider_configs is not None and any(config[0].lower() != "smtp-relay.brevo.com" for config in provider_configs):
+        if provider_configs is not None and any(
+            config[0].lower() != "smtp-relay.brevo.com" for config in provider_configs
+        ):
             logger.error("Brevo API cannot deliver an explicit non-Brevo provider configuration")
             return False
         msg = MIMEMultipart("alternative")
