@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 
-from sqlalchemy import delete
+from sqlalchemy import delete, or_, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import log_audit_event
@@ -139,18 +139,21 @@ class AccountDeletionService:
                 # Expense table might not exist in some environments
                 logger.debug("Expense table deletion skipped: %s", e)
 
-            # 7. The following are cascade deleted via User relationships:
+            # 7. Tables whose FK to user has no ON DELETE CASCADE and no ORM cascade.
+            self._delete_unlinked_rows(user_id, deletion_summary["deleted_items"])
+
+            # 8. The following are cascade deleted via User relationships:
             # - OAuth tokens
             # - Payment transactions
             # - Products, categories, stock movements
             # - Suppliers, purchase orders
             # - Tax profile, VAT returns
 
-            # 8. Delete the user (cascades remaining relationships)
+            # 9. Delete the user (cascades remaining relationships)
             self.db.delete(user)
             self.db.commit()
 
-            # 9. Remove from Brevo contact lists (async-safe, fire and forget)
+            # 10. Remove from Brevo contact lists (async-safe, fire and forget)
             if user_info.get("email"):
                 try:
                     self._remove_from_brevo(user_info["email"])
@@ -188,6 +191,66 @@ class AccountDeletionService:
                 extra={"target_user_id": user_id, "error": str(e)},
             )
             raise
+
+    def _delete_unlinked_rows(self, user_id: int, summary: dict) -> None:
+        """Remove or detach rows that would otherwise block ``DELETE FROM user``."""
+        from app.models.ai_models import (
+            AICollectionDraft,
+            AICopilotBriefing,
+            AIFeedback,
+            AIProposedAction,
+            AITenantPreference,
+            AIUsageEvent,
+        )
+        from app.models.models import (
+            OrderMessage,
+            SocialPost,
+            StorefrontReview,
+            StorefrontStockNotification,
+            Testimonial,
+        )
+        from app.models.tax_models import MonthlyTaxReport
+
+        # Nullable "who did it" columns on other owners' records: keep the record.
+        for column in (
+            Invoice.created_by_user_id,
+            Invoice.status_updated_by_user_id,
+            OrderMessage.sender_user_id,
+            AIUsageEvent.actor_user_id,
+            AIProposedAction.decided_by_user_id,
+        ):
+            self.db.execute(update(column.class_).where(column == user_id).values({column.key: None}))
+
+        # A team member may have last edited another owner's AI preferences.
+        self.db.execute(
+            update(AITenantPreference)
+            .where(AITenantPreference.updated_by_user_id == user_id)
+            .values(updated_by_user_id=AITenantPreference.data_owner_id)
+        )
+
+        deletions = (
+            (
+                "ai_collection_drafts",
+                AICollectionDraft,
+                (AICollectionDraft.data_owner_id, AICollectionDraft.created_by_user_id),
+            ),
+            (
+                "ai_proposed_actions",
+                AIProposedAction,
+                (AIProposedAction.data_owner_id, AIProposedAction.proposed_by_user_id),
+            ),
+            ("ai_copilot_briefings", AICopilotBriefing, (AICopilotBriefing.data_owner_id,)),
+            ("ai_feedback", AIFeedback, (AIFeedback.data_owner_id, AIFeedback.actor_user_id)),
+            ("ai_tenant_preferences", AITenantPreference, (AITenantPreference.data_owner_id,)),
+            ("ai_usage_events", AIUsageEvent, (AIUsageEvent.data_owner_id,)),
+            ("monthly_tax_reports", MonthlyTaxReport, (MonthlyTaxReport.user_id,)),
+            ("storefront_reviews", StorefrontReview, (StorefrontReview.user_id,)),
+            ("storefront_stock_notifications", StorefrontStockNotification, (StorefrontStockNotification.user_id,)),
+            ("social_posts", SocialPost, (SocialPost.user_id,)),
+            ("testimonials", Testimonial, (Testimonial.user_id,)),
+        )
+        for key, model, columns in deletions:
+            summary[key] = self.db.execute(delete(model).where(or_(*(c == user_id for c in columns)))).rowcount
 
     def can_delete_account(self, requester_id: int, target_user_id: int) -> tuple[bool, str]:
         """
