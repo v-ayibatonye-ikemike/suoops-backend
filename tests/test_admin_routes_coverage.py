@@ -285,3 +285,30 @@ def test_brevo_sync_segment_unconfigured(admin_client, seeded):
     # No BREVO_CONTACTS_API_KEY -> handler returns a "not configured" result.
     r = admin_client.post("/admin/brevo/sync/inactive")
     assert r.status_code < 500
+
+
+def test_account_verified_counts_email_or_whatsapp(db_session):
+    """A verified email (signup OTP) is enough; WhatsApp is an optional extra."""
+    cases = {
+        "email_only": dict(email="emailonly@example.com", phone_verified=False),
+        "whatsapp_only": dict(email=None, phone_verified=True),
+        "both": dict(email="both@example.com", phone_verified=True),
+        "neither": dict(email=None, phone_verified=False),
+        "blank_email": dict(email="", phone_verified=False),
+    }
+    ids = {}
+    for i, (key, attrs) in enumerate(cases.items()):
+        u = models.User(name=key, phone=f"+2349077700{i:02d}", **attrs)
+        db_session.add(u)
+        db_session.commit()
+        ids[key] = u.id
+
+    verified_ids = {
+        uid
+        for (uid,) in db_session.query(models.User.id)
+        .filter(models.User.id.in_(ids.values()), models.User.account_verified)
+        .all()
+    }
+    assert verified_ids == {ids["email_only"], ids["whatsapp_only"], ids["both"]}
+    for key, uid in ids.items():
+        assert db_session.get(models.User, uid).account_verified is (uid in verified_ids), key

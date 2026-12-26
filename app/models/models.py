@@ -501,6 +501,20 @@ class User(Base):
         return self.plan
 
     @hybrid_property
+    def account_verified(self) -> bool:
+        """True when the user proved ownership of their email (signup OTP) or WhatsApp number.
+
+        WhatsApp is an encouraged extra channel, not a requirement — use
+        ``phone_verified`` when you specifically need a reachable WhatsApp number.
+        """
+        return bool(self.email) or bool(self.phone_verified)
+
+    @account_verified.inplace.expression
+    @classmethod
+    def _account_verified_expression(cls) -> ColumnElement[bool]:
+        return or_(and_(cls.email.isnot(None), cls.email != ""), cls.phone_verified.is_(True))
+
+    @hybrid_property
     def online_payments_active(self) -> bool:
         """True when the business has opted into online merchant payments.
 
