@@ -78,3 +78,64 @@ def test_delete_not_blocked_when_escrow_released(db_session):
         AccountDeletionService(db_session).delete_account(seller.id)
     except AccountDeletionBlockedError:  # pragma: no cover
         pytest.fail("Deletion should not be blocked for a released order")
+
+
+def test_delete_clears_rows_without_db_cascade(db_session):
+    """Regression: AI briefings and similar rows blocked ``DELETE FROM user``
+    in production (Postgres enforces FKs; plain SQLite tests don't)."""
+    import datetime as dt
+
+    from sqlalchemy import text
+
+    from app.models.ai_models import AICopilotBriefing, AIProposedAction, AIUsageEvent
+
+    owner = models.User(name="Owner", phone="+2349011110001")
+    member = models.User(name="Member", phone="+2349011110002")
+    db_session.add_all([owner, member])
+    db_session.commit()
+
+    db_session.add_all(
+        [
+            AICopilotBriefing(
+                data_owner_id=member.id,
+                briefing_date=dt.date.today(),
+                facts_hash="x" * 64,
+                headline="h",
+                summary="s",
+            ),
+            AIUsageEvent(
+                operation_id="op-del-1",
+                data_owner_id=owner.id,
+                actor_user_id=member.id,
+                feature="copilot",
+                provider="p",
+                model="m",
+                prompt_version="v1",
+                status="ok",
+                input_hash="y" * 64,
+            ),
+            AIProposedAction(
+                public_id="act-del-1",
+                data_owner_id=owner.id,
+                proposed_by_user_id=member.id,
+                action_type="t",
+                title="t",
+                reason="r",
+                action_url="/",
+                dedupe_key="d",
+            ),
+        ]
+    )
+    db_session.commit()
+
+    db_session.execute(text("PRAGMA foreign_keys=ON"))
+    try:
+        AccountDeletionService(db_session).delete_account(member.id)
+    finally:
+        db_session.execute(text("PRAGMA foreign_keys=OFF"))
+
+    assert db_session.get(models.User, member.id) is None
+    assert db_session.query(AICopilotBriefing).count() == 0
+    assert db_session.query(AIProposedAction).count() == 0
+    event = db_session.query(AIUsageEvent).one()
+    assert event.data_owner_id == owner.id and event.actor_user_id is None
