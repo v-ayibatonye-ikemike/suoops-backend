@@ -253,3 +253,81 @@ def test_payment_review_requires_super_admin():
     finally:
         app.dependency_overrides.pop(get_current_admin, None)
         db.close()
+
+
+def test_summary_day_period_and_top_invoicers_exclude_flagged():
+    db = next(get_db())
+    admin = _admin(db)
+    busy = _seller(db, created_days=30, login_days=0)
+    flagged = _seller(db, flagged=True, created_days=30, login_days=0)
+    for _ in range(50):
+        _invoice(db, busy, amount=1000, status="paid")
+    _invoice(db, busy, amount=500, status="pending")
+    for _ in range(60):
+        _invoice(db, flagged, amount=1000, status="paid")
+
+    client = TestClient(app)
+    app.dependency_overrides[get_current_admin] = lambda: admin
+    try:
+        body = client.get("/admin/metrics/summary?period=day").json()
+        assert body["period"] == "day" and body["label"] == "Today"
+        assert body["previous"]["label"] == "yesterday at this time"
+        assert flagged.id not in [t["id"] for t in body["top_invoicers"]]
+        top = body["top_invoicers"][0]
+        assert top["id"] == busy.id
+        assert top["invoices"] == 51
+        assert top["invoiced_amount"] == 50500
+        assert top["paid_amount"] == 50000
+        assert client.get("/admin/metrics/summary?period=all").json()["previous"] is None
+    finally:
+        app.dependency_overrides.pop(get_current_admin, None)
+        db.close()
+
+
+def test_activity_counts_revenue_only_and_excludes_flagged():
+    db = next(get_db())
+    admin = _admin(db)
+    seller = _seller(db, created_days=30)
+    flagged = _seller(db, flagged=True, created_days=30)
+
+    client = TestClient(app)
+    app.dependency_overrides[get_current_admin] = lambda: admin
+    try:
+        before = client.get("/admin/metrics/activity").json()
+        _invoice(db, flagged, amount=1000, status="paid")
+        _invoice(db, seller, amount=1000, status="paid", itype="expense")
+        _invoice(db, seller, amount=1000, status="pending")
+        after = client.get("/admin/metrics/activity").json()
+
+        assert after["today"]["total"] == before["today"]["total"] + 1
+        assert after["active_users_today"] == before["active_users_today"] + 1
+        assert len(after["daily_trend"]) == 30
+        assert after["daily_trend"][-1]["total"] == before["daily_trend"][-1]["total"] + 1
+    finally:
+        app.dependency_overrides.pop(get_current_admin, None)
+        db.close()
+
+
+def test_businesses_churned_means_previously_active_now_silent():
+    db = next(get_db())
+    admin = _admin(db)
+    churned = _seller(db, created_days=200)
+    old = _invoice(db, churned, amount=1000, status="paid")
+    old.created_at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=90)
+    db.commit()
+    never = _seller(db, created_days=200)
+
+    client = TestClient(app)
+    app.dependency_overrides[get_current_admin] = lambda: admin
+    try:
+        body = client.get("/admin/businesses?risk_filter=churned&page_size=100").json()
+        ids = [b["id"] for b in body["businesses"]]
+        assert churned.id in ids and never.id not in ids
+        assert body["summary"]["churned"] >= 1
+
+        body = client.get("/admin/businesses?risk_filter=never_invoiced&page_size=100").json()
+        ids = [b["id"] for b in body["businesses"]]
+        assert never.id in ids and churned.id not in ids
+    finally:
+        app.dependency_overrides.pop(get_current_admin, None)
+        db.close()

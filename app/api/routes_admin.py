@@ -7,6 +7,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, case, desc, func, or_
 from sqlalchemy.orm import Session, joinedload, selectinload
+from zoneinfo import ZoneInfo
 
 from app.api.rate_limit import limiter
 from app.api.routes_admin_auth import get_current_admin
@@ -1821,12 +1822,68 @@ def get_platform_metrics(db: Session = Depends(get_db), admin_user=Depends(get_c
 
 
 # =============================================================================
-# FILTERABLE METRICS SUMMARY — single source of truth (week/month/year/all)
+# FILTERABLE METRICS SUMMARY — single source of truth (day/week/month/year/all)
 # =============================================================================
+
+LAGOS_TZ = ZoneInfo("Africa/Lagos")
+SummaryPeriod = Literal["day", "week", "month", "year", "all"]
+
+
+def _lagos_period_window(
+    period: str, now: dt.datetime
+) -> tuple[dt.datetime | None, str, tuple[dt.datetime, dt.datetime] | None, str | None]:
+    """(start, label, previous window, previous label) for a summary period.
+
+    Periods begin at Lagos (WAT) midnight. The previous window covers the same
+    elapsed time in the prior period (e.g. yesterday up to this hour), so partial
+    periods are compared like-for-like instead of against a full prior period.
+    Bounds are returned in UTC, matching how timestamps are stored."""
+    local = now.astimezone(LAGOS_TZ)
+    today = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    utc = dt.timezone.utc
+    if period == "all":
+        return None, "All time", None, None
+    if period == "day":
+        start, label = today, "Today"
+        prev_start, prev_label = today - dt.timedelta(days=1), "yesterday at this time"
+    elif period == "week":
+        start, label = today - dt.timedelta(days=today.weekday()), "This week"
+        prev_start, prev_label = start - dt.timedelta(days=7), "same point last week"
+    elif period == "year":
+        start, label = today.replace(month=1, day=1), "This year"
+        prev_start, prev_label = start.replace(year=start.year - 1), "same point last year"
+    else:
+        start, label = today.replace(day=1), "This month"
+        prev_start, prev_label = (start - dt.timedelta(days=1)).replace(day=1), "same point last month"
+    prev_end = min(prev_start + (local - start), start)
+    return start.astimezone(utc), label, (prev_start.astimezone(utc), prev_end.astimezone(utc)), prev_label
+
+
+class TopInvoicer(BaseModel):
+    id: int
+    name: str | None
+    business_name: str | None
+    phone: str | None
+    email: str | None
+    invoices: int  # revenue invoices created in the window
+    invoiced_amount: float  # total value of those invoices (Naira)
+    paid_amount: float  # portion of those invoices that is paid (Naira)
+
+
+class MetricsComparison(BaseModel):
+    """Headline numbers for the like-for-like previous window."""
+
+    label: str
+    commission: float
+    gmv: float
+    invoices: int
+    new_users: int
+    active_users: int
+    expense_amount: float
 
 
 class MetricsSummary(BaseModel):
-    period: str  # week | month | year | all
+    period: str  # day | week | month | year | all
     label: str
     commission: float  # Suoops earnings in the window (Naira)
     commission_storefront: float = 0.0  # storefront/online 3% earnings
@@ -1843,39 +1900,23 @@ class MetricsSummary(BaseModel):
     expense_users: int  # distinct businesses recording expenses in the window
     new_users: int  # signups in the window
     active_users: int  # distinct businesses that invoiced in the window
+    previous: MetricsComparison | None = None  # None for "all"
+    top_invoicers: list[TopInvoicer] = []  # top businesses by invoices created in the window
 
 
-@router.get("/metrics/summary", response_model=MetricsSummary)
-def get_metrics_summary(
-    period: str = Query("month", pattern="^(week|month|year|all)$"),
-    db: Session = Depends(get_db),
-    admin_user=Depends(get_current_admin),
-) -> Any:
-    """Filterable headline numbers over a chosen window. This is the SINGLE source
-    of truth used by both the Platform Metrics page and the Dashboard, so the two
-    always agree (no duplicated computation) — and supports week/month/year/all.
-    Applies the same test-account exclusion + invoice ceiling as the rest of the
-    metrics."""
+def _summary_window(
+    db: Session, start: dt.datetime | None, end: dt.datetime | None, excluded_ids: list[int]
+) -> dict[str, Any]:
+    """Headline money/activity numbers for [start, end). Either bound may be None."""
     from app.models.models import Invoice, User
     from app.utils.feature_gate import legacy_manual_fee_kobo, platform_fee_kobo
 
-    log_audit_event("admin.metrics.summary", user_id=admin_user.id, period=period)
-
-    now = dt.datetime.now(dt.timezone.utc)
-    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    if period == "week":
-        start, label = today - dt.timedelta(days=today.weekday()), "This week"
-    elif period == "year":
-        start, label = today.replace(month=1, day=1), "This year"
-    elif period == "all":
-        start, label = None, "All time"
-    else:
-        start, label = today.replace(day=1), "This month"
-
-    excluded_ids = _money_excluded_user_ids(db)
-
     def _win(q, col):
-        return q.filter(col >= start) if start is not None else q
+        if start is not None:
+            q = q.filter(col >= start)
+        if end is not None:
+            q = q.filter(col < end)
+        return q
 
     # Commission = wallet (revenue created in window) + online (storefront paid in window).
     # Sum the per-invoice fee ledger; recompute only for legacy (NULL) rows.
@@ -1912,7 +1953,6 @@ def get_metrics_summary(
         sum(f if f is not None else legacy_manual_fee_kobo(a) for (f, a) in wallet_q.all()) / 100
     )
     commission_storefront = sum(f if f is not None else platform_fee_kobo(a) for (f, a) in online_q.all()) / 100
-    commission = commission_manual + commission_storefront
 
     # GMV = paid revenue volume in window (by paid_at), split by channel so
     # storefront goods sales and manual invoice revenue are never mixed together.
@@ -1936,7 +1976,6 @@ def get_metrics_summary(
 
     gmv_storefront = _gmv(True)
     gmv_manual = _gmv(False)
-    gmv = gmv_storefront + gmv_manual
 
     invoices = (
         _win(
@@ -1950,27 +1989,15 @@ def get_metrics_summary(
         Invoice.invoice_type == "expense",
         Invoice.status == "paid",
     ]
-    expense_amount = (
-        _cap_amount(
-            _exclude_users(
-                _win(
-                    db.query(func.coalesce(func.sum(Invoice.reporting_amount()), 0)).filter(*expense_base),
-                    expense_date,
-                ),
-                Invoice.issuer_id,
-                excluded_ids,
-            ),
-            Invoice.amount,
-        ).scalar()
-        or 0
-    )
 
-    def _expense_quality_amount(*quality_filters):
+    def _expense_amount(*quality_filters):
         return (
             _cap_amount(
                 _exclude_users(
                     _win(
-                        db.query(func.coalesce(func.sum(Invoice.reporting_amount()), 0)).filter(*expense_base, *quality_filters),
+                        db.query(func.coalesce(func.sum(Invoice.reporting_amount()), 0)).filter(
+                            *expense_base, *quality_filters
+                        ),
                         expense_date,
                     ),
                     Invoice.issuer_id,
@@ -1982,9 +2009,6 @@ def get_metrics_summary(
         )
 
     unflagged_expense = Invoice.expense_flag_reason.is_(None)
-    documented_expense_amount = _expense_quality_amount(unflagged_expense, Invoice.receipt_url.is_not(None))
-    self_reported_expense_amount = _expense_quality_amount(unflagged_expense, Invoice.receipt_url.is_(None))
-    flagged_expense_amount = _expense_quality_amount(Invoice.expense_flag_reason.is_not(None))
     expense_entries = (
         _exclude_users(
             _win(db.query(func.count(Invoice.id)).filter(*expense_base), expense_date),
@@ -2016,25 +2040,103 @@ def get_metrics_summary(
         ).scalar()
         or 0
     )
+    return {
+        "commission": float(commission_manual + commission_storefront),
+        "commission_storefront": float(commission_storefront),
+        "commission_manual": float(commission_manual),
+        "gmv": float(gmv_storefront + gmv_manual),
+        "gmv_storefront": float(gmv_storefront),
+        "gmv_manual": float(gmv_manual),
+        "invoices": int(invoices),
+        "expense_amount": float(_expense_amount()),
+        "documented_expense_amount": float(_expense_amount(unflagged_expense, Invoice.receipt_url.is_not(None))),
+        "self_reported_expense_amount": float(_expense_amount(unflagged_expense, Invoice.receipt_url.is_(None))),
+        "flagged_expense_amount": float(_expense_amount(Invoice.expense_flag_reason.is_not(None))),
+        "expense_entries": int(expense_entries),
+        "expense_users": int(expense_users),
+        "new_users": int(new_users),
+        "active_users": int(active_users),
+    }
+
+
+def _top_invoicers(
+    db: Session, start: dt.datetime | None, excluded_ids: list[int], limit: int = 10
+) -> list[TopInvoicer]:
+    """Businesses ranked by revenue invoices created since ``start``, with the
+    same test/flagged-account exclusion and per-invoice ceiling as GMV."""
+    from app.models.models import Invoice, User
+
+    amount = Invoice.reporting_amount()
+    invoice_count = func.count(Invoice.id).label("invoices")
+    q = (
+        db.query(
+            User.id,
+            User.name,
+            User.business_name,
+            User.phone,
+            User.email,
+            invoice_count,
+            func.coalesce(func.sum(amount), 0).label("invoiced_amount"),
+            func.coalesce(func.sum(case((Invoice.status == "paid", amount), else_=0)), 0).label("paid_amount"),
+        )
+        .join(User, User.id == Invoice.issuer_id)
+        .filter(Invoice.invoice_type == "revenue")
+    )
+    if start is not None:
+        q = q.filter(Invoice.created_at >= start)
+    rows = (
+        _cap_amount(_exclude_users(q, Invoice.issuer_id, excluded_ids), Invoice.amount)
+        .group_by(User.id, User.name, User.business_name, User.phone, User.email)
+        .order_by(desc(invoice_count), desc("invoiced_amount"), User.id)
+        .limit(limit)
+        .all()
+    )
+    return [
+        TopInvoicer(
+            id=r.id,
+            name=r.name,
+            business_name=r.business_name,
+            phone=r.phone,
+            email=r.email,
+            invoices=int(r.invoices),
+            invoiced_amount=float(r.invoiced_amount or 0),
+            paid_amount=float(r.paid_amount or 0),
+        )
+        for r in rows
+    ]
+
+
+@router.get("/metrics/summary", response_model=MetricsSummary)
+def get_metrics_summary(
+    period: SummaryPeriod = Query("month"),
+    db: Session = Depends(get_db),
+    admin_user=Depends(get_current_admin),
+) -> Any:
+    """Filterable headline numbers over a chosen window. This is the SINGLE source
+    of truth used by both the Platform Metrics page and the Dashboard, so the two
+    always agree (no duplicated computation). Periods start at Lagos midnight and
+    are compared with the same elapsed time in the previous period. Applies the
+    same test-account exclusion + invoice ceiling as the rest of the metrics."""
+    log_audit_event("admin.metrics.summary", user_id=admin_user.id, period=period)
+
+    now = dt.datetime.now(dt.timezone.utc)
+    start, label, prev_window, prev_label = _lagos_period_window(period, now)
+    excluded_ids = _money_excluded_user_ids(db)
+
+    current = _summary_window(db, start, None, excluded_ids)
+    previous = None
+    if prev_window is not None and prev_label is not None:
+        p = _summary_window(db, prev_window[0], prev_window[1], excluded_ids)
+        previous = MetricsComparison(
+            label=prev_label, **{k: p[k] for k in MetricsComparison.model_fields if k != "label"}
+        )
 
     return MetricsSummary(
         period=period,
         label=label,
-        commission=float(commission),
-        commission_storefront=float(commission_storefront),
-        commission_manual=float(commission_manual),
-        gmv=float(gmv),
-        gmv_storefront=float(gmv_storefront),
-        gmv_manual=float(gmv_manual),
-        invoices=int(invoices),
-        expense_amount=float(expense_amount),
-        documented_expense_amount=float(documented_expense_amount),
-        self_reported_expense_amount=float(self_reported_expense_amount),
-        flagged_expense_amount=float(flagged_expense_amount),
-        expense_entries=int(expense_entries),
-        expense_users=int(expense_users),
-        new_users=int(new_users),
-        active_users=int(active_users),
+        **current,
+        previous=previous,
+        top_invoicers=_top_invoicers(db, start, excluded_ids),
     )
 
 
@@ -2718,6 +2820,9 @@ class BusinessSummary(BaseModel):
     at_risk: int  # health_score < 40
     inactive: int  # never_invoiced OR inactive_30d
     never_invoiced: int
+    churned: int = 0  # invoiced before, silent for 60+ days (win-back list)
+    power_users: int = 0  # 10+ invoices this month
+    expense_review: int = 0  # expense records needing a review
     upgrade_candidates: int
     # Accounts hidden from these counts because they're configured internal/test
     # accounts (METRICS_EXCLUDED_EMAILS). total + excluded = the raw user count,
@@ -2790,35 +2895,42 @@ def get_activity_analytics(
     admin_user=Depends(get_current_admin),
 ) -> Any:
     """
-    User activity analytics — daily/weekly/monthly invoice creation
+    User activity analytics — daily/weekly/monthly revenue-invoice creation
     broken down by channel (WhatsApp vs dashboard vs email).
     """
-    from sqlalchemy import case, distinct, func
+    from sqlalchemy import distinct
 
     from app.models.models import Invoice
 
     log_audit_event("admin.metrics.activity", user_id=admin_user.id)
 
-    now = dt.datetime.now(dt.timezone.utc)
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    yesterday_start = today_start - dt.timedelta(days=1)
-    week_start = today_start - dt.timedelta(days=today_start.weekday())
-    last_week_start = week_start - dt.timedelta(days=7)
-    month_start = today_start.replace(day=1)
-    last_month_start = (month_start - dt.timedelta(days=1)).replace(day=1)
-    year_start = today_start.replace(month=1, day=1)
+    # Same conventions as /metrics/summary so the tabs agree: Lagos-midnight
+    # boundaries, revenue invoices only, test/flagged accounts excluded.
+    utc = dt.timezone.utc
+    now = dt.datetime.now(utc)
+    local_today = now.astimezone(LAGOS_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    local_week = local_today - dt.timedelta(days=local_today.weekday())
+    local_month = local_today.replace(day=1)
+    today_start = local_today.astimezone(utc)
+    yesterday_start = (local_today - dt.timedelta(days=1)).astimezone(utc)
+    week_start = local_week.astimezone(utc)
+    last_week_start = (local_week - dt.timedelta(days=7)).astimezone(utc)
+    month_start = local_month.astimezone(utc)
+    last_month_start = (local_month - dt.timedelta(days=1)).replace(day=1).astimezone(utc)
+    year_start = local_today.replace(month=1, day=1).astimezone(utc)
     seven_days_ago = now - dt.timedelta(days=7)
+    excluded_ids = _money_excluded_user_ids(db)
 
     # Channel tracking was added June 14 2026; historical data is inaccurate.
     # Only surface channel breakdown for invoices created from that date onward.
-    channel_cutoff = dt.datetime(2026, 6, 14, tzinfo=dt.timezone.utc)
+    channel_cutoff = dt.datetime(2026, 6, 14, tzinfo=utc)
+
+    def _revenue(q):
+        return _exclude_users(q.filter(Invoice.invoice_type == "revenue"), Invoice.issuer_id, excluded_ids)
 
     def _count_period(start: dt.datetime, end: dt.datetime) -> PeriodActivity:
         rows = (
-            db.query(
-                Invoice.channel,
-                func.count(Invoice.id),
-            )
+            _revenue(db.query(Invoice.channel, func.count(Invoice.id)))
             .filter(Invoice.created_at >= start, Invoice.created_at < end)
             .group_by(Invoice.channel)
             .all()
@@ -2846,7 +2958,7 @@ def get_activity_analytics(
     # Active unique users per period
     def _active_users(start: dt.datetime, end: dt.datetime) -> int:
         return (
-            db.query(func.count(distinct(Invoice.issuer_id)))
+            _revenue(db.query(func.count(distinct(Invoice.issuer_id))))
             .filter(Invoice.created_at >= start, Invoice.created_at < end)
             .scalar()
         ) or 0
@@ -2856,56 +2968,51 @@ def get_activity_analytics(
     active_month = _active_users(month_start, now)
 
     def _active_users_by_signup_age(start: dt.datetime, end: dt.datetime) -> tuple[int, int]:
-        new_count = (
-            db.query(func.count(distinct(Invoice.issuer_id)))
-            .join(models.User, models.User.id == Invoice.issuer_id)
-            .filter(
-                Invoice.created_at >= start,
-                Invoice.created_at < end,
-                models.User.created_at >= seven_days_ago,
-            )
-            .scalar()
-        ) or 0
-        returning_count = (
-            db.query(func.count(distinct(Invoice.issuer_id)))
-            .join(models.User, models.User.id == Invoice.issuer_id)
-            .filter(
-                Invoice.created_at >= start,
-                Invoice.created_at < end,
-                models.User.created_at < seven_days_ago,
-            )
-            .scalar()
-        ) or 0
-        return new_count, returning_count
+        def _count(*age_filter) -> int:
+            return (
+                _revenue(
+                    db.query(func.count(distinct(Invoice.issuer_id))).join(
+                        models.User, models.User.id == Invoice.issuer_id
+                    )
+                )
+                .filter(Invoice.created_at >= start, Invoice.created_at < end, *age_filter)
+                .scalar()
+            ) or 0
+
+        return _count(models.User.created_at >= seven_days_ago), _count(models.User.created_at < seven_days_ago)
 
     new_today, returning_today = _active_users_by_signup_age(today_start, now)
     new_week, returning_week = _active_users_by_signup_age(week_start, now)
     new_month, returning_month = _active_users_by_signup_age(month_start, now)
 
-    # Daily trend — last 30 days
-    thirty_days_ago = today_start - dt.timedelta(days=30)
-    daily_rows = (
-        db.query(
-            func.date(Invoice.created_at).label("day"),
-            func.count(Invoice.id).label("total"),
-            func.sum(case((Invoice.channel == "whatsapp", 1), else_=0)).label("wa"),
-            func.sum(case((Invoice.channel == "dashboard", 1), else_=0)).label("dash"),
+    # Daily trend — last 30 Lagos days. Bucketed in Python so the WAT day
+    # boundary is exact and the query stays portable (no DB-specific tz SQL).
+    trend_start_local = local_today - dt.timedelta(days=29)
+    buckets: dict[dt.date, DailyPoint] = {
+        (trend_start_local + dt.timedelta(days=i)).date(): DailyPoint(
+            date=(trend_start_local + dt.timedelta(days=i)).date().isoformat()
         )
-        .filter(Invoice.created_at >= thirty_days_ago)
-        .group_by(func.date(Invoice.created_at))
-        .order_by(func.date(Invoice.created_at))
+        for i in range(30)
+    }
+    trend_rows = (
+        _revenue(db.query(Invoice.created_at, Invoice.channel))
+        .filter(Invoice.created_at >= trend_start_local.astimezone(utc))
         .all()
     )
-    daily_trend = [
-        DailyPoint(
-            date=str(r.day),
-            total=r.total,
-            # Only show channel split for days on/after the tracking cutoff
-            whatsapp=(r.wa or 0) if r.day >= channel_cutoff.date() else 0,
-            dashboard=(r.dash or 0) if r.day >= channel_cutoff.date() else 0,
-        )
-        for r in daily_rows
-    ]
+    for created_at, channel in trend_rows:
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=utc)
+        point = buckets.get(created_at.astimezone(LAGOS_TZ).date())
+        if point is None:
+            continue
+        point.total += 1
+        # Only show channel split for invoices on/after the tracking cutoff
+        if created_at >= channel_cutoff:
+            if channel == "whatsapp":
+                point.whatsapp += 1
+            else:
+                point.dashboard += 1
+    daily_trend = list(buckets.values())
 
     # Logins (approximate via last_login timestamps)
     logins_today = (db.query(func.count(models.User.id)).filter(models.User.last_login >= today_start).scalar()) or 0
@@ -2942,10 +3049,12 @@ def get_business_intelligence(
     page_size: int = Query(25, ge=5, le=100),
     sort_by: str = Query(
         "health_score",
-        pattern="^(health_score|total_revenue|invoices_total|created_at|last_login|name|collection_rate)$",
+        pattern="^(health_score|total_revenue|invoices_total|created_at|last_login|last_activity|name|collection_rate)$",
     ),
     sort_order: str = Query("asc", pattern="^(asc|desc)$"),
-    risk_filter: str | None = Query(None, pattern="^(at_risk|healthy|inactive|churned|expense_review)$"),
+    risk_filter: str | None = Query(
+        None, pattern="^(at_risk|healthy|inactive|churned|never_invoiced|power_user|expense_review)$"
+    ),
     search: str | None = Query(None, max_length=100),
     _admin: Any = Depends(get_current_admin),
     db: Session = Depends(get_db),
@@ -3186,6 +3295,9 @@ def get_business_intelligence(
         at_risk=sum(1 for i in items if i.health_score < 40),
         inactive=sum(1 for i in items if "never_invoiced" in i.risk_flags or "inactive_30d" in i.risk_flags),
         never_invoiced=sum(1 for i in items if "never_invoiced" in i.risk_flags),
+        churned=sum(1 for i in items if "inactive_60d" in i.risk_flags),
+        power_users=sum(1 for i in items if "power_user" in i.risk_flags),
+        expense_review=sum(1 for i in items if "expense_review" in i.risk_flags),
         upgrade_candidates=0,  # retired: no plans/upgrades under commission model
         excluded_count=len(excluded_ids),
     )
@@ -3200,7 +3312,13 @@ def get_business_intelligence(
     elif risk_filter == "inactive":
         items = [i for i in items if "inactive_30d" in i.risk_flags or "never_invoiced" in i.risk_flags]
     elif risk_filter == "churned":
-        items = [i for i in items if "subscription_expired" in i.risk_flags]
+        # Plans/subscriptions are retired, so churn = a business that used to
+        # invoice but has gone quiet for 60+ days.
+        items = [i for i in items if "inactive_60d" in i.risk_flags]
+    elif risk_filter == "never_invoiced":
+        items = [i for i in items if "never_invoiced" in i.risk_flags]
+    elif risk_filter == "power_user":
+        items = [i for i in items if "power_user" in i.risk_flags]
 
     # ── Sort ──
     reverse = sort_order == "desc"
@@ -3210,6 +3328,7 @@ def get_business_intelligence(
         "invoices_total": lambda x: x.invoices_total,
         "created_at": lambda x: x.created_at,
         "last_login": lambda x: x.last_login or "",
+        "last_activity": lambda x: x.last_invoice_date or "",
         "name": lambda x: x.name.lower(),
         "collection_rate": lambda x: x.collection_rate,
     }
