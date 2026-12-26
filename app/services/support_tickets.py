@@ -74,7 +74,9 @@ def _notify(
         if message is not None:
             body += f"\n{summary}\n\nYour message:\n{message}\n"
         body += "\nThe SuoOps Support Team\n\nFor help, visit https://support.suoops.com\n"
-        _send_creation_email(ticket_id, "customer confirmation", from_email, requester, f"[Ticket {reference}] {title}", body)
+        _send_creation_email(
+            ticket_id, "customer confirmation", from_email, requester, f"[Ticket {reference}] {title}", body
+        )
 
 
 def _valid_email(email: str) -> str | None:

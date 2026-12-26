@@ -52,7 +52,10 @@ def invoice_amount_ngn(db: Session, user_id: int) -> ColumnElement[Decimal]:
     rate = get_conversion_rate("USD") if has_usd else Decimal("1")
     if not rate.is_finite() or rate <= 0:
         raise ValueError("A valid exchange rate is required to calculate this business snapshot")
-    return case((models.Invoice.currency == "USD", models.Invoice.reporting_amount() * rate), else_=models.Invoice.reporting_amount())
+    return case(
+        (models.Invoice.currency == "USD", models.Invoice.reporting_amount() * rate),
+        else_=models.Invoice.reporting_amount(),
+    )
 
 
 def calculate_revenue_metrics(

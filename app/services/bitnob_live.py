@@ -101,7 +101,12 @@ def parse_confirmed_deposit(
 ) -> EthereumUsdtDeposit | None:
     """Return None only for an authenticated dashboard test ping."""
     secret = config.BITNOB_LIVE_WEBHOOK_SECRET.get_secret_value()
-    if config.ENV != "prod" or not secret or len(raw_body) > 262_144 or not re.fullmatch(r"[a-fA-F0-9]{128}", signature):
+    if (
+        config.ENV != "prod"
+        or not secret
+        or len(raw_body) > 262_144
+        or not re.fullmatch(r"[a-fA-F0-9]{128}", signature)
+    ):
         raise BitnobLiveError("Missing or invalid Bitnob webhook authentication.")
     expected = hmac.new(secret.encode(), raw_body, hashlib.sha512).hexdigest()
     if not hmac.compare_digest(expected, signature.lower()):
