@@ -98,6 +98,10 @@ def _create_celery() -> Celery:
                 "task": "feedback.collect_user_feedback",
                 "schedule": crontab(minute=0, hour=12, day_of_week=3),  # Wed 12:00 UTC = 13:00 WAT
             },
+            "monthly-power-user-feedback": {
+                "task": "feedback.request_power_user_feedback",
+                "schedule": crontab(minute=0, hour=9, day_of_month=1),  # 1st, 09:00 UTC = 10:00 WAT
+            },
             "daily-subscription-expiry": {
                 "task": "maintenance.downgrade_expired_subscriptions",
                 "schedule": crontab(minute=0, hour=1),  # 01:00 UTC = 02:00 WAT
