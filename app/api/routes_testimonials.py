@@ -3,6 +3,7 @@
 Public (no auth):
 - GET  /public/testimonials       — approved testimonials for landing page
 - GET  /public/top-users          — showcase top active businesses
+- GET  /public/stats              — verifiable social-proof counts
 - POST /public/feedback           — submit feedback via email token link
 
 Authenticated:
@@ -10,6 +11,7 @@ Authenticated:
 """
 
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -23,8 +25,23 @@ from app.api.rate_limit import limiter
 from app.core.config import settings
 from app.db.session import get_db
 from app.models.models import Invoice, Testimonial, User
+from app.storage.s3_client import s3_client
 
 logger = logging.getLogger(__name__)
+
+# Stored logo URLs are presigned with a ~1h TTL, so they must be re-signed per response.
+_PUBLIC_LOGO_TTL = 24 * 3600
+_STATS_CACHE_TTL = 600
+_stats_cache: dict[str, tuple[float, int]] = {}
+
+
+def _public_logo_url(stored: str | None) -> str | None:
+    try:
+        return s3_client.refresh_presigned_url(stored, expires_in=_PUBLIC_LOGO_TTL)
+    except Exception:  # noqa: BLE001 - a broken logo must never break the landing page
+        logger.warning("Could not re-sign public logo URL", exc_info=True)
+        return None
+
 
 _FEEDBACK_TOKEN_ALG = "HS256"
 _FEEDBACK_TOKEN_EXPIRY_DAYS = 14
@@ -66,6 +83,10 @@ class TestimonialOut(BaseModel):
     created_at: datetime
 
 
+class PublicStatsOut(BaseModel):
+    businesses_invoicing: int
+
+
 class TopUserOut(BaseModel):
     business_name: str
     logo_url: str | None
@@ -91,11 +112,28 @@ def get_public_testimonials(db: Session = Depends(get_db)):
             rating=t.rating,
             user_name=t.user.name.split()[0] if t.user.name else "User",
             business_name=t.user.business_name,
-            logo_url=t.user.logo_url,
+            logo_url=_public_logo_url(t.user.logo_url),
             created_at=t.created_at,
         )
         for t in testimonials
     ]
+
+
+@public_router.get("/stats", response_model=PublicStatsOut)
+def get_public_stats(db: Session = Depends(get_db)):
+    """Verifiable social-proof numbers for marketing pages.
+
+    ``businesses_invoicing`` counts distinct businesses that have issued at
+    least one sales invoice — not raw sign-ups.
+    """
+    cached = _stats_cache.get("businesses_invoicing")
+    if cached and time.monotonic() - cached[0] < _STATS_CACHE_TTL:
+        return PublicStatsOut(businesses_invoicing=cached[1])
+    count = (
+        db.query(func.count(func.distinct(Invoice.issuer_id))).filter(Invoice.invoice_type == "revenue").scalar() or 0
+    )
+    _stats_cache["businesses_invoicing"] = (time.monotonic(), int(count))
+    return PublicStatsOut(businesses_invoicing=int(count))
 
 
 @public_router.get("/top-users", response_model=list[TopUserOut])
@@ -157,7 +195,7 @@ def get_top_users(db: Session = Depends(get_db)):
         top_users.append(
             TopUserOut(
                 business_name=row.business_name,
-                logo_url=row.logo_url,
+                logo_url=_public_logo_url(row.logo_url),
                 what_they_sell=what_they_sell,
                 invoices_sent=row.invoice_count,
                 member_since=row.created_at.strftime("%b %Y"),
