@@ -83,3 +83,27 @@ def test_signup_and_login_with_otp():
     login_payload = login_verify.json()
     assert login_payload["token_type"] == "bearer"
     assert "access_expires_at" in login_payload
+
+
+def test_signup_can_skip_bank_details():
+    """Ad sign-ups can finish without bank details; the dashboard asks for them later."""
+    client = TestClient(app)
+    phone = "+234" + secrets.token_hex(4)
+    reg = client.post(
+        "/auth/signup/request",
+        json={
+            "phone": phone,
+            "email": f"{phone.lstrip('+')}@example.com",
+            "name": "NoBank",
+            "business_name": "No Bank Biz",
+            "accept_terms": True,
+        },
+    )
+    assert reg.status_code == 200, reg.text
+    otp = _extract_otp(phone, "signup")
+
+    partial = client.post("/auth/signup/verify", json={"phone": phone, "otp": otp, "bank_name": "Test Bank"})
+    assert partial.status_code == 422, partial.text
+
+    verify = client.post("/auth/signup/verify", json={"phone": phone, "otp": otp})
+    assert verify.status_code == 200, verify.text

@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class OTPPhoneRequest(BaseModel):
@@ -60,13 +60,20 @@ class SignupStart(BaseModel):
 
 
 class SignupVerify(BaseModel):
-    """Verify signup OTP and provide bank details to complete registration."""
+    """Verify signup OTP; bank details are optional and can be added later in settings."""
 
     phone: str
     otp: str = Field(..., min_length=6, max_length=6)
-    bank_name: str = Field(..., min_length=2, max_length=100)
-    account_number: str = Field(..., min_length=10, max_length=10)
-    account_name: str = Field(..., min_length=2, max_length=255)
+    bank_name: str | None = Field(None, min_length=2, max_length=100)
+    account_number: str | None = Field(None, min_length=10, max_length=10)
+    account_name: str | None = Field(None, min_length=2, max_length=255)
+
+    @model_validator(mode="after")
+    def _bank_details_all_or_none(self) -> SignupVerify:
+        provided = [self.bank_name, self.account_number, self.account_name]
+        if any(provided) and not all(provided):
+            raise ValueError("Provide bank name, account number and account name together, or skip bank details.")
+        return self
 
 
 class LoginVerify(BaseModel):
