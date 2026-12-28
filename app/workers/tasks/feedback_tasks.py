@@ -229,19 +229,29 @@ def collect_user_feedback() -> dict[str, Any]:
         raise
 
 
-def _send_feedback_email(email: str, name: str, invoice_count: int, token: str) -> bool:
-    """Send a feedback request email with a link to the feedback form."""
+def _send_feedback_email(
+    email: str, name: str, invoice_count: int, token: str, period: str | None = None
+) -> bool:
+    """Send a feedback request email with a link to the feedback form.
+
+    ``period`` (e.g. "November 2026") frames the count as that month's activity
+    for the monthly power-user request instead of an all-time milestone.
+    """
     from email.mime.multipart import MIMEMultipart
     from email.mime.text import MIMEText
 
     feedback_url = f"{settings.FRONTEND_URL}/feedback?token={token}"
+    when = f" in {period}" if period else ""
 
-    subject = f"🎉 {name}, you've sent {invoice_count} invoices! How's SuoOps working for you?"
+    if period:
+        subject = f"🏆 {name}, you were one of SuoOps' top businesses in {period}. Can we ask you something?"
+    else:
+        subject = f"🎉 {name}, you've sent {invoice_count} invoices! How's SuoOps working for you?"
     html = f"""
     <div style="font-family: sans-serif; max-width: 500px; margin: 0 auto; \
 padding: 20px;">
         <h2 style="color: #0B3318;">Hey {name}! 🎉</h2>
-        <p>You've created <strong>{invoice_count} invoices</strong> with SuoOps — \
+        <p>You've created <strong>{invoice_count} invoices</strong> with SuoOps{when} — \
 that's amazing!</p>
         <p>We'd love to hear how SuoOps is helping your business. A quick sentence \
 or two would mean the world to us.</p>
@@ -258,7 +268,7 @@ Team</p>
     """
     plain = (
         f"Hey {name}! 🎉\n\n"
-        f"You've created {invoice_count} invoices with SuoOps — that's amazing!\n\n"
+        f"You've created {invoice_count} invoices with SuoOps{when} — that's amazing!\n\n"
         "We'd love to hear how SuoOps is helping your business.\n\n"
         f"Share your feedback here: {feedback_url}\n\n"
         "Takes less than 30 seconds.\n\n"
@@ -286,3 +296,70 @@ Team</p>
     except Exception as e:
         logger.warning("Feedback email failed to %s: %s", email, e)
         return False
+
+
+POWER_USER_LIMIT = 10
+POWER_USER_MIN_INVOICES = 5
+
+
+def _previous_month_window(now: datetime) -> tuple[datetime, datetime]:
+    """Return [start, end) of the calendar month before ``now`` as naive UTC."""
+    this_month = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0, tzinfo=None)
+    last_month = (this_month - timedelta(days=1)).replace(day=1)
+    return last_month, this_month
+
+
+@celery_app.task(name="feedback.request_power_user_feedback", soft_time_limit=300, time_limit=360)
+def request_power_user_feedback() -> dict[str, Any]:
+    """Email last month's top invoicers a one-click feedback link.
+
+    Runs on the 1st of each month. Picks up to ``POWER_USER_LIMIT`` businesses with
+    the most revenue invoices last month (at least ``POWER_USER_MIN_INVOICES``) that
+    have an email, no testimonial yet, haven't opted out of email and weren't asked
+    in the last 90 days. Replies land in Admin → Testimonials for approval.
+    """
+    from app.api.routes_testimonials import create_feedback_token
+    from app.models.models import Invoice, Testimonial, User
+    from app.models.retention_models import MerchantLifecycle
+
+    start, end = _previous_month_window(datetime.now(tz=timezone.utc))
+    period = start.strftime("%B %Y")
+    stats = {"email_sent": 0, "skipped": 0, "failed": 0}
+
+    with session_scope() as db:
+        invoice_count = func.count(Invoice.id)
+        candidates = (
+            db.query(User, invoice_count.label("invoice_count"))
+            .join(Invoice, Invoice.issuer_id == User.id)
+            .outerjoin(Testimonial, Testimonial.user_id == User.id)
+            .outerjoin(MerchantLifecycle, MerchantLifecycle.user_id == User.id)
+            .filter(
+                Invoice.invoice_type == "revenue",
+                Invoice.created_at >= start,
+                Invoice.created_at < end,
+                Testimonial.id.is_(None),
+                User.email.isnot(None),
+                User.email != "",
+                MerchantLifecycle.email_opted_out.isnot(True),
+            )
+            .group_by(User.id)
+            .having(invoice_count >= POWER_USER_MIN_INVOICES)
+            .order_by(invoice_count.desc(), User.id)
+            .all()
+        )
+
+        for user, count in candidates:
+            if stats["email_sent"] >= POWER_USER_LIMIT:
+                break
+            if _was_recently_asked(user.id):
+                stats["skipped"] += 1
+                continue
+            name = user.name.split()[0] if user.name and user.name.strip() else "there"
+            if _send_feedback_email(user.email, name, count, create_feedback_token(user.id), period=period):
+                _mark_asked(user.id)
+                stats["email_sent"] += 1
+            else:
+                stats["failed"] += 1
+
+    logger.info("Power-user feedback request for %s: %s", period, stats)
+    return {"success": True, "period": period, **stats}
