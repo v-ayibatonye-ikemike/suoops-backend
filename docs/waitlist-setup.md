@@ -565,7 +565,7 @@ Welcome to the SuoOps waitlist! You're one step closer to transforming how you c
 3. Special launch pricing (50% off first 3 months)
 
 💡 While you wait:
-• Follow updates: twitter.com/suoops
+• Follow updates: twitter.com/suoops4
 • Watch demo videos: youtube.com/@suoops
 • Questions? Reply to this email
 
