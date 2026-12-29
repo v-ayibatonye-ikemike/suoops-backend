@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.bot.draft_store import delete_draft, encode_draft, load_draft, save_draft
@@ -1203,6 +1204,10 @@ class InvoiceIntentProcessor:
             )
             return True
 
+        except HTTPException as exc:
+            self.db.rollback()
+            self.client.send_text(customer_phone, f"❌ {exc.detail}")
+            return True
         except Exception as exc:
             logger.error("[PAID] Failed to confirm transfer: %s", exc)
             self.client.send_text(
@@ -1591,28 +1596,47 @@ class InvoiceIntentProcessor:
             logger.info("Resolved WhatsApp %s → User ID %s", mask_phone(sender_phone), user.id)
             return user.id
 
-        # Auto-verify: user saved this phone recently and is now messaging from it —
-        # WhatsApp guarantees the sender's number, so this proves ownership. A number
-        # parked on an account long ago is not bound (it must be re-saved first).
-        unverified_user = (
+        # Auto-verify: an account claimed this number recently and it is now messaging
+        # from it — WhatsApp guarantees the sender's number, so this proves ownership.
+        # A number claimed long ago is not bound (it must be re-saved first), and when
+        # several accounts claim it we can't tell whose it is, so none is bound: the
+        # owner proves it with a code from the dashboard instead.
+        from app.services.phone_claims import confirm_phone, recent_claimants
+
+        claimants = {u.id: u for u in recent_claimants(self.db, candidates)}
+        legacy = (
             self.db.query(models.User)
             .filter(
                 models.User.phone.in_(list(candidates)),
                 models.User.phone_verified.is_(False),
             )
-            .first()
+            .all()
         )
-        if unverified_user and self._phone_set_recently(unverified_user):
-            unverified_user.phone_verified = True
-            self.db.commit()
+        for unverified_user in legacy:
+            if self._phone_set_recently(unverified_user):
+                claimants.setdefault(unverified_user.id, unverified_user)
+            else:
+                logger.info("Not auto-verifying stale phone claim for user %s", unverified_user.id)
+        if len(claimants) == 1:
+            (claimant,) = claimants.values()
+            phone = claimant.pending_phone if claimant.pending_phone in candidates else claimant.phone
+            try:
+                confirm_phone(self.db, claimant, phone)
+                self.db.commit()
+            except Exception:  # noqa: BLE001 - e.g. a concurrent verification took the number
+                self.db.rollback()
+                logger.exception("Could not auto-verify phone for user %s", claimant.id)
+                return None
             logger.info(
                 "Auto-verified phone for user %s (sender: %s)",
-                unverified_user.id,
+                claimant.id,
                 mask_phone(sender_phone),
             )
-            return unverified_user.id
-        if unverified_user:
-            logger.info("Not auto-verifying stale phone claim for user %s", unverified_user.id)
+            return claimant.id
+        if claimants:
+            logger.warning(
+                "Not auto-verifying %s: claimed by %d accounts", mask_phone(sender_phone), len(claimants),
+            )
 
         logger.warning("No user found for WhatsApp number: %s", mask_phone(sender_phone))
         return None

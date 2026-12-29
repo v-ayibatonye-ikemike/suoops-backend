@@ -58,7 +58,7 @@ def _signup_and_get_token(phone: str) -> str:
 
     s = SessionLocal()
     try:
-        u = s.query(_m.User).filter(_m.User.phone == phone).first()
+        u = s.query(_m.User).filter(_m.User.pending_phone == phone).first()
         if u is not None:
             u.wallet_balance_kobo = 10_000_000
             s.commit()
@@ -171,7 +171,7 @@ def test_whatsapp_style_expense_shows_on_dashboard():
 
     s = SessionLocal()
     try:
-        user = s.query(_m.User).filter(_m.User.phone == phone).first()
+        user = s.query(_m.User).filter(_m.User.pending_phone == phone).first()
         assert user is not None
         record_expense_invoice(
             s,

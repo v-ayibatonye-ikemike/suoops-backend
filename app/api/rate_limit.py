@@ -23,15 +23,12 @@ def get_rate_limit_ip(request: Request) -> str:
     """Real client IP for rate-limit keys.
 
     Behind Cloudflare + Caddy ``request.client.host`` is the proxy, which would
-    put every user in one bucket. Cloudflare sets ``CF-Connecting-IP`` to the
-    true client (overwriting any client-supplied value), so prefer it, then the
-    trusted-hop X-Forwarded-For logic shared with the admin allowlist.
+    put every user in one bucket. Shares ``get_client_ip`` with the admin
+    allowlist: ``CF-Connecting-IP`` is honoured only when the request actually
+    came through a Cloudflare edge, else trusted-hop X-Forwarded-For is used.
     """
     from app.core.admin_security import get_client_ip
 
-    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
-    if cf_ip:
-        return cf_ip
     return get_client_ip(request) or "127.0.0.1"
 
 

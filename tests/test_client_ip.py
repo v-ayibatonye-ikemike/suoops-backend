@@ -62,3 +62,33 @@ def test_rate_limit_key_uses_xff_then_peer(monkeypatch):
     monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1, raising=False)
     assert get_rate_limit_ip(_req(xff="203.0.113.9, 41.58.1.2", peer="10.0.0.5")) == "41.58.1.2"
     assert get_rate_limit_ip(_req(peer="8.8.8.8")) == "8.8.8.8"
+
+
+def _cf_req(cf_ip: str, xff: str | None, peer: str) -> Request:
+    headers = [(b"cf-connecting-ip", cf_ip.encode())]
+    if xff is not None:
+        headers.append((b"x-forwarded-for", xff.encode()))
+    return Request({"type": "http", "headers": headers, "client": (peer, 5555)})
+
+
+def test_spoofed_cf_header_from_non_cloudflare_peer_is_ignored(monkeypatch):
+    from app.api.rate_limit import get_rate_limit_ip
+
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1, raising=False)
+    # Attacker hits the origin directly: Caddy appends the attacker's own IP.
+    req = _cf_req("1.2.3.4", "41.58.1.2", peer="10.0.0.5")
+    assert get_client_ip(req) == "41.58.1.2"
+    assert get_rate_limit_ip(req) == "41.58.1.2"
+    # No proxy at all, direct socket from a non-Cloudflare address.
+    assert get_client_ip(_cf_req("1.2.3.4", None, peer="8.8.8.8")) == "8.8.8.8"
+
+
+def test_cloudflare_peer_uses_cf_connecting_ip(monkeypatch):
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1, raising=False)
+    # Cloudflare edge (IPv4 and IPv6) appended by Caddy as the rightmost entry.
+    assert get_client_ip(_cf_req("41.58.1.2", "203.0.113.9, 162.158.1.1", peer="10.0.0.5")) == "41.58.1.2"
+    assert get_client_ip(_cf_req("2001:db8::1", "2606:4700::1", peer="10.0.0.5")) == "2001:db8::1"
+    # Direct Cloudflare socket peer, no XFF.
+    assert get_client_ip(_cf_req("41.58.1.2", None, peer="104.16.0.1")) == "41.58.1.2"
+    # A garbage CF header falls back to hop counting.
+    assert get_client_ip(_cf_req("not-an-ip", "162.158.1.1", peer="10.0.0.5")) == "162.158.1.1"

@@ -301,6 +301,8 @@ def _initialize_crypto(response: Response, invoice_id: str, db: Session, asset: 
         if existing and existing.reference == invoice.bitnob_checkout_reference:
             return {"state": "paused", "reference": existing.reference, "amount_kobo": existing.amount_kobo}
         raise HTTPException(404, "This coin is unavailable.")
+    if not invoice.bitnob_checkout_reference:
+        tickets.hold_for_payment(db, invoice)
     try:
         return public_status(prepare_checkout(db, invoice, issuer, asset=asset))
     except PaymentInitError as exc:
@@ -365,6 +367,7 @@ async def initialize_invoice_payment(
             + int(getattr(held_escrow, "delivery_fee_kobo", 0) or 0)
         )
 
+    tickets.hold_for_payment(db, invoice)
     try:
         return await start_invoice_payment(
             db, invoice, issuer, hold=held, charge_amount_kobo=charge_kobo,

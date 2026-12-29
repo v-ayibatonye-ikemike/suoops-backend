@@ -421,7 +421,9 @@ class BaseAppSettings(BaseSettings):
     # real client IP is read this many entries from the RIGHT of X-Forwarded-For,
     # since a client can only PREPEND fake entries on the left. Prevents XFF
     # spoofing of the admin IP allowlist and buyer-IP fraud signals. Set 0 for
-    # local dev with no proxy; raise it if you add another proxy (e.g. Cloudflare).
+    # local dev with no proxy; raise it if you add another proxy. Cloudflare is
+    # handled separately: CF-Connecting-IP is trusted only from Cloudflare's
+    # published edge ranges (see app.core.admin_security).
     TRUSTED_PROXY_HOPS: int = 1
 
     # Operational

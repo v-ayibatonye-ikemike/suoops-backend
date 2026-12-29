@@ -233,6 +233,8 @@ class Invoice(Base):
     pdf_url: Mapped[str | None]
     # When customer payment is confirmed and invoice marked paid
     paid_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # When the buyer last started paying; event seats stay held for tickets.SEAT_HOLD after it.
+    seats_held_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Separate receipt PDF (with PAID watermark)
     receipt_pdf_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
@@ -337,6 +339,10 @@ class User(Base):
     email_enc: Mapped[str | None] = mapped_column(String(512), nullable=True, index=True)
     name: Mapped[str] = mapped_column(String(120))
     phone_verified: Mapped[bool] = mapped_column(default=False, server_default="false")
+    # A number this account asked for but hasn't proven yet (see services.phone_claims).
+    # Not unique: several accounts may claim one number; whoever proves it gets ``phone``.
+    pending_phone: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    pending_phone_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # OTP for phone verification (temporary, cleared after verification)
     phone_otp: Mapped[str | None] = mapped_column(String(6), nullable=True)
     last_login: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

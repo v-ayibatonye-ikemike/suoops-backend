@@ -442,6 +442,10 @@ class InvoiceStatusMixin:
 
         if invoice.legacy_bank_hidden or invoice.online_fee_kobo is not None or invoice.issuer.online_payments_active:
             raise ValueError("Only a verified online payment can settle this invoice.")
+        from app.services import tickets
+
+        # Raises 409 if the event sold out after this order's seat hold lapsed.
+        tickets.hold_for_payment(self.db, invoice, commit=False, message=tickets.SOLD_OUT_BEFORE_TRANSFER)
         previous_status = invoice.status
         invoice.status = "awaiting_confirmation"
         self.db.commit()

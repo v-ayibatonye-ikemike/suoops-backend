@@ -51,7 +51,10 @@ def test_bank_change_requires_step_up_otp(monkeypatch):
     monkeypatch.setattr(PaystackSubaccountService, "resolve_bank_code", AsyncMock(return_value="999"))
     monkeypatch.setattr(PaystackSubaccountService, "resolve_account", AsyncMock(return_value="Bank User"))
 
+    # The signup phone isn't proven yet, so the step-up code goes to the email.
+    monkeypatch.setattr(OTPService, "_send_email_otp", lambda self, email, otp, purpose: None)
     phone = "+234" + secrets.token_hex(4)
+    email = f"{phone.lstrip('+')}@example.com"
     headers = {"Authorization": f"Bearer {_signup_with_bank(phone)}"}
     new_acct = {
         "bank_name": "Access Bank",
@@ -68,7 +71,7 @@ def test_bank_change_requires_step_up_otp(monkeypatch):
     assert ro.status_code == 200, ro.text
     r2 = client.patch(
         "/users/me/bank-details",
-        json={**new_acct, "otp": _otp(phone, "bank_change")},
+        json={**new_acct, "otp": _otp(email, "bank_change")},
         headers=headers,
     )
     assert r2.status_code == 200, r2.text
@@ -92,7 +95,10 @@ def test_bank_update_syncs_payout_account(monkeypatch):
         AsyncMock(return_value="VERIFIED HOLDER"),
     )
 
+    # The signup phone isn't proven yet, so the step-up code goes to the email.
+    monkeypatch.setattr(OTPService, "_send_email_otp", lambda self, email, otp, purpose: None)
     phone = "+234" + secrets.token_hex(4)
+    email = f"{phone.lstrip('+')}@example.com"
     headers = {"Authorization": f"Bearer {_signup_with_bank(phone)}"}
 
     # Change to a new account (with step-up OTP).
@@ -103,7 +109,7 @@ def test_bank_update_syncs_payout_account(monkeypatch):
             "bank_name": "Kuda Bank",
             "account_number": "3003182519",
             "account_name": "Client Supplied Name",
-            "otp": _otp(phone, "bank_change"),
+            "otp": _otp(email, "bank_change"),
         },
         headers=headers,
     )
@@ -111,7 +117,7 @@ def test_bank_update_syncs_payout_account(monkeypatch):
 
     db = next(get_db())
     try:
-        user = db.query(models.User).filter(models.User.phone == phone).one()
+        user = db.query(models.User).filter(models.User.pending_phone == phone).one()
         # Payout fields now mirror the visible bank details.
         assert user.payout_bank_name == "Kuda Bank"
         assert user.payout_account_number == "3003182519"
