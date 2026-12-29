@@ -1242,4 +1242,4 @@ class SocialPost(Base):
 
 
 # Registers the wallet ledger, integrity alerts and their flush listener with every model import.
-from app.models import integrity_models  # noqa: E402,F401
+from app.models import integrity_models, ticket_models  # noqa: E402,F401

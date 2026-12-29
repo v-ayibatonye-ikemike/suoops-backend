@@ -491,6 +491,11 @@ class InvoiceStatusMixin:
         # Process inventory deduction for revenue invoices when paid
         self._process_inventory_on_payment(invoice)
 
+        # Event tickets: issued once per paid unit (idempotent; never blocks the payment).
+        from app.services import tickets
+
+        tickets.issue_safely(self.db, invoice)
+
         # Generate the receipt PDF up front. The WhatsApp receipt/invoice
         # templates have a REQUIRED document (PDF) header, so if the PDF link is
         # missing Meta rejects the template and the free-form fallback is blocked

@@ -1096,6 +1096,12 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         .all()
     )
 
+    from app.services import tickets
+
+    events = tickets.events_for_products(db, (p.id for p in products))
+    # Past events drop off the store; started or sold-out ones stay visible but can't be bought.
+    products = [p for p in products if p.id not in events or tickets.sale_state(events[p.id], p) != "ended"]
+
     is_open, open_from, open_to = _open_now(owner.storefront_hours)
 
     reviews = (
@@ -1167,7 +1173,9 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
                 "category": p.category.name if p.category else None,
                 "category_id": p.category_id,
                 "image_url": _presign(p.image_url, expires_in=_PUBLIC_ASSET_TTL),
-                "in_stock": (not p.track_stock) or (p.quantity_in_stock > 0),
+                "in_stock": ((not p.track_stock) or (p.quantity_in_stock > 0))
+                and (p.id not in events or tickets.sale_state(events[p.id], p) == "on_sale"),
+                "event": tickets.public_event(events.get(p.id), p),
                 "fulfilment_type": getattr(p, "fulfilment_type", "physical"),
                 "duration_minutes": (getattr(p, "duration_minutes", None) or 60)
                 if getattr(p, "fulfilment_type", "physical") == "service" else None,
@@ -1509,6 +1517,9 @@ def _price_cart(
         .all()
     )
     pmap = {p.id: p for p in products}
+    from app.services import tickets
+
+    tickets.check_cart(db, pmap)
 
     lines: list[dict] = []
     total = Decimal("0")
