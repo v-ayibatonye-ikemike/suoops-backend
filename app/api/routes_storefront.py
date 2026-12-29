@@ -38,6 +38,7 @@ from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
 from app.services.merchant_payment_policy import merchant_verified, public_verification
 from app.services.merchant_settlements import international_fees, seller_settlements, settlement_item
+from app.services.storefront_links import LinkError, StorefrontLinksIn, clean_links, public_links, stored_links
 from app.utils.invoice_assets import checkout_assets
 
 logger = logging.getLogger(__name__)
@@ -153,6 +154,8 @@ class StorefrontUpdateIn(BaseModel):
     # default — see User.social_promotion_opt_in.
     social_promotion_opt_in: bool | None = None
     booking_capacity: int | None = Field(default=None, ge=1, le=50)
+    # Link-in-bio social/contact links; replaces the saved set when provided.
+    links: StorefrontLinksIn | None = None
 
 
 class StorefrontOut(BaseModel):
@@ -178,6 +181,7 @@ class StorefrontOut(BaseModel):
     suggestions: list[str] = Field(default_factory=list)
     social_promotion_opt_in: bool = False
     booking_capacity: int = 1
+    links: dict = Field(default_factory=dict)
 
 
 def _storefront_out(db: Session, user) -> StorefrontOut:
@@ -205,6 +209,7 @@ def _storefront_out(db: Session, user) -> StorefrontOut:
         suggestions=_storefront_suggestions(db, user),
         social_promotion_opt_in=bool(user.social_promotion_opt_in),
         booking_capacity=user.booking_capacity or 1,
+        links=stored_links(user.storefront_links),
     )
 
 
@@ -426,6 +431,11 @@ def _apply_storefront_profile(db: Session, user, payload: StorefrontUpdateIn) ->
         user.social_promotion_opt_in = payload.social_promotion_opt_in
     if payload.booking_capacity is not None:
         user.booking_capacity = payload.booking_capacity
+    if payload.links is not None:
+        try:
+            user.storefront_links = clean_links(payload.links.model_dump())
+        except LinkError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.patch("/storefront", response_model=StorefrontOut)
@@ -1126,6 +1136,7 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         ),
         "whatsapp_url": _wa_url(owner),
         "announcement": owner.storefront_announcement,
+        "links": public_links(owner.storefront_links),
         "location": {
             "address": full_address,
             "city": owner.storefront_city,
