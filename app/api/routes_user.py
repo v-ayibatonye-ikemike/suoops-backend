@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import DataOwnerDep
 from app.api.rate_limit import limiter
 from app.api.routes_admin_auth import get_current_admin
 from app.api.routes_auth import get_current_user_id
@@ -73,6 +74,50 @@ class ActivationStateOut(BaseModel):
             "are recommendations and never block 100%."
         ),
     )
+
+
+class FeatureUsageOut(BaseModel):
+    """Which features the current business already uses; drives the "What's next" suggestions.
+
+    Team members get their team owner's business usage.
+    """
+
+    invoices_count: int = Field(description="Revenue invoices, including quick sales.")
+    paid_invoices_count: int = Field(description="Revenue invoices whose status is paid.")
+    unpaid_invoices_count: int = Field(description="Revenue invoices awaiting payment or confirmation.")
+    overdue_invoices_count: int = Field(description="Unpaid revenue invoices past their due date.")
+    has_quick_sale: bool = Field(description="At least one paid sale was recorded with Record a paid sale.")
+    expenses_count: int = Field(description="Recorded expenses.")
+    has_order_costs: bool = Field(description="At least one expense is linked to a sale/order to show its profit.")
+    products_count: int = Field(description="Active products and services.")
+    products_with_photo_count: int = Field(description="Active products and services that have a photo.")
+    has_bookable_services: bool = Field(description="At least one active service item customers can book.")
+    has_store: bool = Field(description="The public storefront is enabled and active.")
+    storefront_orders_count: int = Field(description="Storefront order and booking requests, including logged orders.")
+    has_logged_order: bool = Field(description="The seller has logged an order from chat or a call.")
+    has_rider_link: bool = Field(description="A rider link has been created for a delivery.")
+    has_group_order: bool = Field(description="At least one group order exists.")
+    has_ticket_event: bool = Field(description="At least one ticketed event exists.")
+    has_part_payment: bool = Field(description="A part payment has been recorded by hand.")
+    has_bank_match: bool = Field(description="A payment was recorded by matching a bank alert.")
+    has_reviews: bool = Field(description="The store has at least one customer review.")
+    has_sent_reminder: bool = Field(description="A reviewed payment reminder has been sent from Collections.")
+    online_payments_enabled: bool = Field(description="Online payments are active.")
+    has_logo: bool = Field(description="A business logo is saved.")
+    bank_details_set: bool = Field(description="Bank name, account number and account name are saved.")
+    tax_profile_set: bool = Field(description="The tax profile has a TIN, turnover or VAT registration saved.")
+    team_members_count: int = Field(description="Members in the business owner's team (excluding the owner).")
+
+
+@router.get("/me/feature-usage", response_model=FeatureUsageOut)
+def get_feature_usage(data_owner_id: DataOwnerDep, db: Annotated[Session, Depends(get_db)]) -> FeatureUsageOut:
+    """Return cheap usage facts for the current business (team members see the owner's business)."""
+    from app.services.feature_usage import get_feature_usage as compute_feature_usage
+
+    usage = compute_feature_usage(db, data_owner_id)
+    if usage is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return FeatureUsageOut(**usage)
 
 
 def _check_is_influencer(db: Session, user_id: int) -> bool:
