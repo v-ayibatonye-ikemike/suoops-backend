@@ -18,6 +18,7 @@ FEATURE_REGISTRY: dict[str, str] = {
     "storefront_product_copy": "Storefront product copy",
     "buyer_shopping_assistant": "Buyer shopping ranking",
     "dispute_evidence_summary": "Dispute evidence summaries",
+    "order_chat_draft": "Order drafts from pasted chats",
 }
 
 

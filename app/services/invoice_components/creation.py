@@ -172,14 +172,16 @@ class InvoiceCreationMixin:
             owner = self.db.query(models.User).filter_by(id=issuer_id).populate_existing().with_for_update().one()
             online = owner.online_payments_active
             if request_id is not None:
-                if online:
-                    raise ValueError("Online payments are enabled. Ask the buyer to check out online.")
                 balance = bool(data.get("request_balance"))
                 pending = self.db.query(models.StorefrontRequest).filter_by(
                     id=request_id, user_id=issuer_id, status="invoiced" if balance else "pending",
                 ).with_for_update().one_or_none()
                 if not pending:
                     raise ValueError("This order request is no longer available. Refresh your orders.")
+                # Orders the business logged from a DM or call can't go through online checkout,
+                # so they get an invoice with a payment link instead.
+                if online and pending.source != "seller":
+                    raise ValueError("Online payments are enabled. Ask the buyer to check out online.")
                 # Consume the request in the same transaction as the wallet debit.
                 data = _request_invoice_terms(pending, data, balance)
                 delivery_address = pending.delivery_address

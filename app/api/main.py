@@ -33,6 +33,8 @@ from app.api.routes_merchant_verification import router as merchant_verification
 from app.api.routes_metrics import router as metrics_router
 from app.api.routes_oauth import router as oauth_router
 from app.api.routes_ocr import router as ocr_router
+from app.api.routes_order_ops import public_router as order_ops_public_router
+from app.api.routes_order_ops import router as order_ops_router
 from app.api.routes_order_costs import router as order_costs_router
 from app.api.routes_records import router as records_router
 from app.api.routes_referral import router as referral_router
@@ -266,6 +268,8 @@ def create_app() -> FastAPI:
     app.include_router(inventory_router, prefix="/inventory", tags=["inventory"])
     app.include_router(storefront_router, prefix="/inventory", tags=["storefront"])
     app.include_router(storefront_public_router, prefix="/public", tags=["storefront"])
+    app.include_router(order_ops_router, prefix="/inventory", tags=["orders"])
+    app.include_router(order_ops_public_router, prefix="/public", tags=["orders"])
     app.include_router(team_router, tags=["team"])
     app.include_router(support_router, tags=["support"])
     app.include_router(testimonial_public_router, prefix="/public", tags=["public"])
