@@ -362,6 +362,8 @@ class BaseAppSettings(BaseSettings):
     AI_BUYER_DAILY_OPERATIONS_PER_STORE: int = 5
     AI_DISPUTE_ASSISTANT_ENABLED: bool = True
     AI_ORDER_DRAFT_ENABLED: bool = True
+    # SuoOps WhatsApp Business number (digits) riders can send their location pin to.
+    SUOOPS_WHATSAPP_NUMBER: str = "2348106865807"
     # Update these configurable estimates when provider pricing changes.
     AI_INPUT_COST_PER_MILLION_USD: float = 0.15
     AI_OUTPUT_COST_PER_MILLION_USD: float = 0.60

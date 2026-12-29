@@ -1,5 +1,5 @@
 import datetime as dt
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -197,3 +197,87 @@ def test_draft_from_chat_endpoint_falls_back_without_ai(client, db_session, manu
     assert body["ai_generated"] is False and body["draft"]["customer_phone"] == "08031234567"
     assert body["draft"]["fulfilment_method"] == "pickup" and body["draft"]["items"][0]["quantity"] == 2
     assert not db_session.query(models.StorefrontRequest).count()
+
+
+RIDER = "2348051112222"
+
+
+def _wa(kind: str, sender: str = RIDER, **body) -> dict:
+    message = {"from": sender, "id": f"wamid.{kind}.{sender}", "type": kind, **body}
+    return {"entry": [{"changes": [{"value": {"messages": [message]}}]}]}
+
+
+def _pin(lat: float, lng: float, sender: str = RIDER) -> dict:
+    return _wa("location", sender, location={"latitude": lat, "longitude": lng, "name": "Lekki Phase 1"})
+
+
+async def _deliver(db_session, payload: dict) -> Mock:
+    from app.bot.whatsapp_adapter import WhatsAppHandler
+
+    bot = Mock()
+    await WhatsAppHandler(bot, Mock(), db_session).handle_incoming(payload)
+    return bot.send_text
+
+
+def _job(client, product_id, customer: str, needed_by: str | None = None) -> dict:
+    logged = client.post(LOG, json=_order(
+        product_id, customer_name=customer, rider_name="Musa Bello", rider_phone="0805 111 2222", needed_by=needed_by,
+    )).json()
+    _invoice(client, client.get(INBOX).json()["items"][0])
+    return logged
+
+
+async def test_rider_whatsapp_pin_starts_the_next_job_then_updates_every_job_on_the_way(
+    client, db_session, manual_store,  # noqa: F811
+):
+    _, product, _, _ = manual_store
+    soon = dt.datetime.now(dt.UTC) + dt.timedelta(days=2)
+    later = _job(client, product.id, "Ada Obi", (soon + dt.timedelta(hours=3)).isoformat())
+    sooner = _job(client, product.id, "Bola Ade", soon.isoformat())
+    req = models.StorefrontRequest
+
+    # Not on the way yet: the pin starts only the job needed soonest.
+    send = await _deliver(db_session, _pin(6.4281, 3.4219))
+    assert send.call_args.args == (f"+{RIDER}", "Location updated for Bola's delivery. "
+                                   "Send your current location again anytime to update it.")
+    db_session.expire_all()
+    first, second = db_session.get(req, sooner["id"]), db_session.get(req, later["id"])
+    assert first.fulfilment_status == "out_for_delivery" and first.rider_lat == 6.4281
+    assert second.fulfilment_status is None and second.rider_lat is None
+    tracked = _track(client, sooner["tracking_url"]).json()["delivery"]
+    assert tracked["location"]["lat"] == 6.4281 and tracked["location"]["updated_at"]
+
+    # Both on the way: one rider, one position, so a new pin moves both (no 10s throttle for pins).
+    db_session.get(req, later["id"]).fulfilment_status = "out_for_delivery"
+    db_session.commit()
+    send = await _deliver(db_session, _pin(6.44, 3.43))
+    assert "for Bola and Ada's deliveries" in send.call_args.args[1]
+    db_session.expire_all()
+    assert {db_session.get(req, i).rider_lat for i in (sooner["id"], later["id"])} == {6.44}
+
+    send = await _deliver(db_session, _wa("unsupported", errors=[{"code": 131051}]))
+    assert send.call_args.args[1].startswith("Live location can't be read by SuoOps")
+
+
+async def test_whatsapp_location_from_someone_who_is_not_an_active_rider_changes_nothing(
+    client, db_session, manual_store,  # noqa: F811
+):
+    _, product, _, _ = manual_store
+    logged = client.post(LOG, json=_order(product.id, rider_name="Musa", rider_phone=RIDER)).json()  # not invoiced
+    send = await _deliver(db_session, _pin(6.5, 3.3))
+    send_stranger = await _deliver(db_session, _pin(6.5, 3.3, sender="2348090000000"))
+    unsupported = await _deliver(db_session, _wa("unsupported", sender="2348090000000"))
+    for reply in (send, send_stranger, unsupported):
+        assert "Location updated" not in reply.call_args.args[1] and "Live location" not in reply.call_args.args[1]
+    db_session.expire_all()
+    row = db_session.get(models.StorefrontRequest, logged["id"])
+    assert row.rider_lat is None and row.fulfilment_status is None
+
+
+def test_rider_link_message_and_page_mention_whatsapp_location(client, manual_store):  # noqa: F811
+    _, product, _, _ = manual_store
+    logged = client.post(LOG, json=_order(product.id, rider_phone="08051112222")).json()
+    link = client.post(f"{INBOX}/{logged['id']}/rider-link", json={}).json()
+    assert "send%20your%20current%20location%20to%20SuoOps%20on%20WhatsApp" in link["share_url"]
+    view = client.get("/public/ride/" + link["rider_url"].rsplit("/", 1)[1]).json()
+    assert view["suoops_whatsapp"] == "2348106865807"

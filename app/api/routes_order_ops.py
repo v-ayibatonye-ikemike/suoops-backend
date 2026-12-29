@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from app.api.dependencies import get_data_owner_id
 from app.api.rate_limit import limiter
 from app.api.routes_auth import get_current_user_id
+from app.core.config import settings
 from app.db.session import get_db
 from app.models import models
 from app.models.inventory_models import Product
@@ -310,6 +311,7 @@ def rider_view(request: Request, token: str, response: Response, db: Annotated[S
         "is_job": bool(row.pickup_address),
         "needed_by": _iso(row.needed_by),
         "lines": [{"description": line["description"], "quantity": line["quantity"]} for line in row.lines],
+        "suoops_whatsapp": re.sub(r"\D", "", settings.SUOOPS_WHATSAPP_NUMBER or "") or None,
     }
 
 

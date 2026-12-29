@@ -9,12 +9,15 @@ is completed.
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import re
 from urllib.parse import quote
 
 from app.core.config import settings
 from app.models.models import Invoice, StorefrontRequest, User, utcnow
 from app.services import storefront_orders as orders
+
+logger = logging.getLogger(__name__)
 
 # A rider page posts about every 15-20 seconds; closer updates are ignored.
 MIN_LOCATION_INTERVAL = dt.timedelta(seconds=10)
@@ -65,10 +68,24 @@ def rider_share_url(row: StorefrontRequest, owner: User | None) -> str | None:
         f"Pick up: {pickup}" if pickup else None,
         f"Drop off: {row.delivery_address}" if row.delivery_address else None,
         f"Open this link to start the delivery, share your location and mark it delivered: {url}",
+        whatsapp_location_hint(),
     ]
     text = quote("\n".join(line for line in lines if line))
     digits = phone_digits(row.rider_phone)
     return f"https://wa.me/{digits}?text={text}" if digits else f"https://wa.me/?text={text}"
+
+
+def suoops_whatsapp_display() -> str:
+    digits = re.sub(r"\D", "", settings.SUOOPS_WHATSAPP_NUMBER or "")
+    if len(digits) == 13 and digits.startswith("234"):
+        return f"+234 {digits[3:6]} {digits[6:9]} {digits[9:]}"
+    return f"+{digits}" if digits else ""
+
+
+def whatsapp_location_hint() -> str:
+    number = suoops_whatsapp_display()
+    where = f"SuoOps on WhatsApp ({number})" if number else "SuoOps on WhatsApp"
+    return f"Or send your current location to {where} to update the customer's map."
 
 
 def clear_location(row: StorefrontRequest) -> None:
@@ -86,11 +103,13 @@ def can_share_location(row: StorefrontRequest) -> bool:
     return row.status == "invoiced" and row.fulfilment_status == "out_for_delivery"
 
 
-def save_location(row: StorefrontRequest, lat: float, lng: float, now: dt.datetime | None = None) -> bool:
+def save_location(
+    row: StorefrontRequest, lat: float, lng: float, now: dt.datetime | None = None, *, force: bool = False,
+) -> bool:
     """Keep only the newest position; returns False when it was too soon after the last one."""
     now = now or utcnow()
     last = row.rider_located_at
-    if last is not None:
+    if last is not None and not force:
         last = last if last.tzinfo else last.replace(tzinfo=dt.UTC)
         if now - last < MIN_LOCATION_INTERVAL:
             return False
@@ -148,7 +167,7 @@ def advance(db, row: StorefrontRequest, invoice: Invoice | None, status: str, ba
     owner = db.get(UserModel, row.user_id)
     name = store_name(owner)
     message = f"Update from {name}: {orders.label(status, row.fulfilment_method)}."
-    if status == "out_for_delivery" and row.rider_token:
+    if status == "out_for_delivery" and (row.rider_token or row.rider_located_at):
         message += " Follow the rider on your tracking page while they share their location."
     if status == "completed" and owner is not None and owner.storefront_slug and row.tracking_token:
         message += (
@@ -159,3 +178,92 @@ def advance(db, row: StorefrontRequest, invoice: Invoice | None, status: str, ba
         orders.notify_buyer, row.customer_email, name, message, orders.tracking_url(row.tracking_token),
         orders.buyer_phones(row),
     )
+
+
+class _AfterCommit:
+    """BackgroundTasks stand-in for the WhatsApp worker: runs buyer notifications once the change is saved."""
+
+    def __init__(self) -> None:
+        self.tasks: list = []
+
+    def add_task(self, func, *args, **kwargs) -> None:
+        self.tasks.append((func, args, kwargs))
+
+    def run(self) -> None:
+        for func, args, kwargs in self.tasks:
+            try:
+                func(*args, **kwargs)
+            except Exception:  # noqa: BLE001 - a buyer message must never undo the rider's update
+                logger.exception("Rider WhatsApp buyer notification failed")
+
+
+WHATSAPP_JOB_WINDOW = dt.timedelta(days=30)
+LIVE_LOCATION_REPLY = "Live location can't be read by SuoOps. Please tap 📎 → Location → Send your current location."
+
+
+def rider_jobs(db, sender: str) -> tuple[list[StorefrontRequest], list[StorefrontRequest]]:
+    """(on the way, ready to start) delivery orders whose rider phone matches this WhatsApp sender."""
+    from app.utils.phone import get_phone_variants
+
+    variants = get_phone_variants(sender)
+    if not variants:
+        return [], []
+    rows = (
+        db.query(StorefrontRequest)
+        .filter(
+            StorefrontRequest.rider_phone.in_(variants),
+            StorefrontRequest.status == "invoiced",
+            StorefrontRequest.fulfilment_method == "delivery",
+            StorefrontRequest.created_at >= utcnow() - WHATSAPP_JOB_WINDOW,
+        )
+        .order_by(StorefrontRequest.id.desc())
+        .with_for_update()
+        .limit(20)
+        .all()
+    )
+    moving = [row for row in rows if can_share_location(row) and orders.stage(row, row.invoice) == "out_for_delivery"]
+    ready = [row for row in rows if "out_for_delivery" in orders.next_statuses(row, row.invoice)]
+    return moving, ready
+
+
+def rider_whatsapp_location(db, sender: str, message: dict) -> str | None:
+    """Handle a location pin (or an unreadable live location) from a rider; None when the sender isn't one.
+
+    One rider has one position: a pin updates every delivery they already have on the way. When none
+    is on the way yet, the pin starts only their next job (earliest needed-by time, then the newest),
+    so queued customers aren't told their order left before it did.
+    """
+    moving, ready = rider_jobs(db, sender)
+    if not moving and not ready:
+        return None
+    if message.get("type") == "unsupported":
+        return LIVE_LOCATION_REPLY
+    try:
+        lat, lng = float(message.get("latitude")), float(message.get("longitude"))
+    except (TypeError, ValueError):
+        return LIVE_LOCATION_REPLY
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        return LIVE_LOCATION_REPLY
+    notify = _AfterCommit()
+    targets = moving
+    if not targets:
+        far = dt.datetime.max.replace(tzinfo=dt.UTC)
+        nxt = min(ready, key=lambda row: (_aware(row.needed_by) or far, -row.id))
+        save_location(nxt, lat, lng, force=True)
+        advance(db, nxt, nxt.invoice, "out_for_delivery", notify)
+        targets = [nxt]
+    else:
+        for row in targets:
+            save_location(row, lat, lng, force=True)
+    db.commit()
+    notify.run()
+    names = list(dict.fromkeys((row.customer_name or "the customer").split(" ")[0] for row in targets))
+    who = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+    plural = "delivery" if len(targets) == 1 else "deliveries"
+    return f"Location updated for {who}'s {plural}. Send your current location again anytime to update it."
+
+
+def _aware(value: dt.datetime | None) -> dt.datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=dt.UTC)

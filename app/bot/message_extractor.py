@@ -96,6 +96,11 @@ def extract_message(payload: dict[str, Any]) -> dict[str, Any] | None:
             extracted["caption"] = message.get("image", {}).get("caption", "")
         elif msg_type == "audio":
             extracted["audio_id"] = message.get("audio", {}).get("id")
+        elif msg_type == "location":
+            # A "Send your current location" pin. Live location arrives as "unsupported" instead.
+            location = message.get("location") or {}
+            extracted["latitude"] = location.get("latitude")
+            extracted["longitude"] = location.get("longitude")
         elif msg_type == "interactive":
             # Handle interactive button replies and list selections
             interactive = message.get("interactive", {})

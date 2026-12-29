@@ -28,9 +28,12 @@ def upgrade() -> None:
     op.add_column("storefront_request", sa.Column("rider_lng", sa.Float()))
     op.add_column("storefront_request", sa.Column("rider_located_at", sa.DateTime(timezone=True)))
     op.create_unique_constraint("uq_storefront_request_rider_token", "storefront_request", ["rider_token"])
+    # Inbound WhatsApp location pins are matched to orders by the rider's phone.
+    op.create_index("ix_storefront_request_rider_phone", "storefront_request", ["rider_phone"])
 
 
 def downgrade() -> None:
+    op.drop_index("ix_storefront_request_rider_phone", table_name="storefront_request")
     op.drop_constraint("uq_storefront_request_rider_token", "storefront_request", type_="unique")
     for column in _COLUMNS:
         op.drop_column("storefront_request", column)

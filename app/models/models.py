@@ -848,7 +848,7 @@ class StorefrontRequest(Base):
     # Delivery jobs collect from ``pickup_address`` and drop off at ``delivery_address``.
     pickup_address: Mapped[str | None] = mapped_column(String(200))
     rider_name: Mapped[str | None] = mapped_column(String(100))
-    rider_phone: Mapped[str | None] = mapped_column(String(20))
+    rider_phone: Mapped[str | None] = mapped_column(String(20), index=True)
     # Capability link for the rider; revocable. Only the latest position is kept.
     rider_token: Mapped[str | None] = mapped_column(String(64), unique=True)
     rider_lat: Mapped[float | None] = mapped_column(Float)

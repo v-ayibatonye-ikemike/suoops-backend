@@ -336,6 +336,14 @@ class WhatsAppHandler:
                 except Exception:
                     logger.debug("mark_read failed", exc_info=True)
 
+            if msg_type in ("location", "unsupported"):
+                from app.services.order_ops import rider_whatsapp_location
+
+                reply = rider_whatsapp_location(self.db, sender, message)
+                if reply:
+                    self.client.send_text(sender, reply)
+                    return
+
             if msg_type == "text":
                 await self._handle_text_message(sender, message)
                 return
