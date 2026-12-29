@@ -93,6 +93,8 @@ class BaseAppSettings(BaseSettings):
     WHATSAPP_TEMPLATE_FEATURE_ANNOUNCEMENT: str | None = None  # One-off product announcement (params: name)
     # Stays guest update (params: store name, one-line update, tracking link). Never carries the address.
     WHATSAPP_TEMPLATE_STAY_UPDATE: str | None = None
+    # Appointment reminder / rebooking nudge (params: store name, one-line update, booking link).
+    WHATSAPP_TEMPLATE_APPOINTMENT_REMINDER: str | None = None
     WHATSAPP_TEMPLATE_LANGUAGE: str = "en"
 
     @field_validator("ENV", mode="before")

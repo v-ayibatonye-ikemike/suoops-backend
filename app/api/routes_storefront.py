@@ -21,7 +21,7 @@ from urllib.parse import quote_plus
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_data_owner_id
@@ -33,7 +33,7 @@ from app.models import models
 from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
-from app.services import order_ops
+from app.services import appointments, order_ops
 from app.services import storefront_orders as orders
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
@@ -155,6 +155,12 @@ class StorefrontUpdateIn(BaseModel):
     # default — see User.social_promotion_opt_in.
     social_promotion_opt_in: bool | None = None
     booking_capacity: int | None = Field(default=None, ge=1, le=50)
+    # Appointment policy for time-slot bookings (see app.services.appointments).
+    appt_reminders_enabled: bool | None = None
+    reschedule_cutoff_hours: int | None = Field(default=None, ge=0, le=168)
+    max_reschedules: int | None = Field(default=None, ge=0, le=5)
+    cancellation_policy: str | None = Field(default=None, max_length=500)
+    cancel_keeps_deposit: bool | None = None
     # Link-in-bio social/contact links; replaces the saved set when provided.
     links: StorefrontLinksIn | None = None
 
@@ -183,6 +189,11 @@ class StorefrontOut(BaseModel):
     social_promotion_opt_in: bool = False
     booking_capacity: int = 1
     links: dict = Field(default_factory=dict)
+    appt_reminders_enabled: bool = True
+    reschedule_cutoff_hours: int = 24
+    max_reschedules: int = 1
+    cancellation_policy: str | None = None
+    cancel_keeps_deposit: bool = True
 
 
 def _storefront_out(db: Session, user) -> StorefrontOut:
@@ -211,6 +222,11 @@ def _storefront_out(db: Session, user) -> StorefrontOut:
         social_promotion_opt_in=bool(user.social_promotion_opt_in),
         booking_capacity=user.booking_capacity or 1,
         links=stored_links(user.storefront_links),
+        appt_reminders_enabled=bool(user.appt_reminders_enabled),
+        reschedule_cutoff_hours=user.reschedule_cutoff_hours,
+        max_reschedules=user.max_reschedules,
+        cancellation_policy=user.cancellation_policy,
+        cancel_keeps_deposit=bool(user.cancel_keeps_deposit),
     )
 
 
@@ -437,6 +453,11 @@ def _apply_storefront_profile(db: Session, user, payload: StorefrontUpdateIn) ->
         user.social_promotion_opt_in = payload.social_promotion_opt_in
     if payload.booking_capacity is not None:
         user.booking_capacity = payload.booking_capacity
+    for field in ("appt_reminders_enabled", "reschedule_cutoff_hours", "max_reschedules", "cancel_keeps_deposit"):
+        if getattr(payload, field) is not None:
+            setattr(user, field, getattr(payload, field))
+    if payload.cancellation_policy is not None:
+        user.cancellation_policy = payload.cancellation_policy.strip() or None
     if payload.links is not None:
         try:
             user.storefront_links = clean_links(payload.links.model_dump())
@@ -1164,6 +1185,8 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
             ),
         },
         "hours": owner.storefront_hours,
+        # Booking terms shown before a customer books a time slot (FCCPC: state charges upfront).
+        "booking_policy": appointments.policy(owner),
         "open_now": is_open,
         "open_from": open_from,
         "open_to": open_to,
@@ -1891,6 +1914,8 @@ def _active_orders(db: Session, owner_id: int):
         .filter(
             req.user_id == owner_id, req.status == "invoiced", models.Invoice.status != "cancelled",
             func.coalesce(req.fulfilment_status, "") != "completed",
+            # A booking the customer cancelled stays listed (marked cancelled) until its time passes.
+            or_(func.coalesce(req.fulfilment_status, "") != "cancelled", req.needed_by > models.utcnow()),
         )
     )
 
@@ -1918,6 +1943,7 @@ def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
             for status in orders.next_statuses(row, invoice)
         ],
         **order_ops.seller_extras(row),
+        "appointment": appointments.seller_view(row, invoice),
     }
 
 
@@ -1948,6 +1974,8 @@ def order_schedule(
     req = models.StorefrontRequest
     days: dict = {}
     for row, _invoice in _active_orders(db, data_owner_id).filter(req.needed_by.isnot(None)).limit(500):
+        if row.fulfilment_status == "cancelled":
+            continue
         due = row.needed_by if row.needed_by.tzinfo else row.needed_by.replace(tzinfo=timezone.utc)
         day = due.astimezone(lagos).date()
         if (day - today).days > 14:
@@ -2186,6 +2214,8 @@ def track_order(
         "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}" if due else None,
         "payment_confirmation": payment_confirmation(settled, db) if settled else None,
         "stay": _tracking_stay(db, row, invoice),
+        "appointment": appointments.customer_view(row, invoice, owner, datetime.now(timezone.utc)),
+        "rebook_opt_out": bool(row.rebook_opt_out),
         **order_ops.tracking_extras(row),
     }
 

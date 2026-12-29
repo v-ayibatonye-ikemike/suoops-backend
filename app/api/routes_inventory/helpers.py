@@ -24,6 +24,7 @@ def product_to_out(product) -> schemas.ProductOut:
         track_stock=product.track_stock,
         fulfilment_type=getattr(product, "fulfilment_type", "physical"),
         duration_minutes=getattr(product, "duration_minutes", None),
+        rebook_after_weeks=getattr(product, "rebook_after_weeks", None),
         **(
             {field: getattr(product, field, None) for field in schemas.STAY_FIELDS}
             if getattr(product, "fulfilment_type", None) == "stay" else {}

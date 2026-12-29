@@ -66,7 +66,9 @@ def can_send_balance(request: StorefrontRequest, invoice: Invoice | None) -> boo
 
 
 def payable(request: StorefrontRequest, invoice: Invoice | None) -> Invoice | None:
-    """The invoice the buyer should pay next, if any."""
+    """The invoice the buyer should pay next, if any (none once the buyer cancelled)."""
+    if request.status == "cancelled" or request.fulfilment_status == "cancelled":
+        return None
     for candidate in (balance_invoice(request), invoice):
         if candidate is not None and candidate.status in ("pending", "awaiting_confirmation"):
             return candidate
@@ -76,6 +78,8 @@ def payable(request: StorefrontRequest, invoice: Invoice | None) -> Invoice | No
 def stage(request: StorefrontRequest, invoice: Invoice | None) -> str:
     if request.status == "declined":
         return "declined"
+    if request.status == "cancelled":
+        return "cancelled"
     if request.status == "pending":
         return "received"
     if invoice is None or invoice.status == "cancelled":
@@ -90,7 +94,10 @@ def stage(request: StorefrontRequest, invoice: Invoice | None) -> str:
 
 
 def next_statuses(request: StorefrontRequest, invoice: Invoice | None) -> list[str]:
-    if request.status != "invoiced" or invoice is None or invoice.status == "cancelled":
+    if (
+        request.status != "invoiced" or invoice is None or invoice.status == "cancelled"
+        or request.fulfilment_status == "cancelled"
+    ):
         return []
     handover = "out_for_delivery" if request.fulfilment_method == "delivery" else "ready"
     current = RANK[request.fulfilment_status]
@@ -185,6 +192,10 @@ def handle_buyer_message(db, sender: str, text: str) -> str | None:
     digits = WhatsAppClient._clean_recipient(sender)
     if not digits:
         return None
+    from app.services.appointments import handle_confirm_reply
+
+    if (confirmed := handle_confirm_reply(db, digits, text)) is not None:
+        return confirmed
     match = TRACK_CODE.search(text)
     if match:
         request = db.query(StorefrontRequest).filter_by(tracking_token=match.group(1)).one_or_none()
@@ -262,8 +273,10 @@ def send_reminders(db, now: dt.datetime) -> dict[str, int]:
     ).limit(200).all()
     for row in due_soon:
         row.reminder_sent_at = now
-        if row.invoice is None or row.invoice.status == "cancelled":
+        if row.invoice is None or row.invoice.status == "cancelled" or row.fulfilment_status == "cancelled":
             continue
+        if row.duration_minutes and getattr(db.get(User, row.user_id), "appt_reminders_enabled", False):
+            continue  # Slot bookings get the appointment reminders instead.
         when = _aware(row.needed_by).astimezone(_lagos()).strftime("%a %d %b, %I:%M %p")
         notify_buyer(row.customer_email, store_name(row.user_id),
                      f"Reminder: your order with {store_name(row.user_id)} is due {when} (Lagos time).",

@@ -97,6 +97,10 @@ class FeatureUsageOut(BaseModel):
     business_niche: str | None = Field(default=None, description="The business niche, if set.")
     business_niche_set: bool = Field(default=False, description="The owner confirmed the business niche.")
     has_bookable_services: bool = Field(description="At least one active service item customers can book.")
+    has_rebook_nudges: bool = Field(
+        default=False, description="At least one active service reminds customers to rebook after some weeks.",
+    )
+    has_booking_policy: bool = Field(default=False, description="A written cancellation policy is saved for bookings.")
     has_store: bool = Field(description="The public storefront is enabled and active.")
     storefront_orders_count: int = Field(description="Storefront order and booking requests, including logged orders.")
     has_logged_order: bool = Field(description="The seller has logged an order from chat or a call.")
