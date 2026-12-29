@@ -31,10 +31,14 @@ def _exists(model: Any, *conditions: Any):
     return exists().select_from(model).where(*conditions)
 
 
-def get_feature_usage(db: Session, owner_id: int) -> dict[str, Any] | None:
-    """Return usage facts for the business owned by ``owner_id`` (None if the user is missing)."""
+def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) -> dict[str, Any] | None:
+    """Return usage facts for the business owned by ``owner_id`` (None if the user is missing).
+
+    ``viewer_id`` is the signed-in user; WhatsApp is linked per person, so team members get their own status.
+    """
     user = db.get(User, owner_id)
-    if user is None:
+    viewer = user if viewer_id in (None, owner_id) else db.get(User, viewer_id)
+    if user is None or viewer is None:
         return None
 
     revenue = (Invoice.issuer_id == owner_id, Invoice.invoice_type == "revenue")
@@ -53,6 +57,7 @@ def get_feature_usage(db: Session, owner_id: int) -> dict[str, Any] | None:
                 "overdue_invoices_count"
             ),
             _exists(Invoice, *revenue, Invoice.channel == "quick_sale").label("has_quick_sale"),
+            _exists(Invoice, *revenue, Invoice.channel == "whatsapp").label("has_whatsapp_invoice"),
             _count(Invoice, Invoice.issuer_id == owner_id, Invoice.invoice_type == "expense").label("expenses_count"),
             _exists(
                 Invoice,
@@ -101,6 +106,7 @@ def get_feature_usage(db: Session, owner_id: int) -> dict[str, Any] | None:
         has_store=bool(user.storefront_visible),
         online_payments_enabled=bool(user.online_payments_active),
         has_logo=bool(user.logo_url),
+        whatsapp_connected=bool(viewer.phone_verified and viewer.phone),
         bank_details_set=bool(user.bank_name and user.account_number and user.account_name),
     )
     return usage

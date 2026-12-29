@@ -45,6 +45,8 @@ def test_usage_reflects_records_and_team_members_see_owner_business(client, db_s
         bank_name="Bank",
         account_number="0123456789",
         account_name="Ada",
+        phone="+2348000000001",
+        phone_verified=True,
         logo_url="https://assets.example/logo.png",
         storefront_enabled=True,
         storefront_slug="ada-usage",
@@ -60,7 +62,7 @@ def test_usage_reflects_records_and_team_members_see_owner_business(client, db_s
         [
             paid,
             _invoice(owner, customer, "FU-OVERDUE", due_date=past),
-            _invoice(owner, customer, "FU-AWAIT", status="awaiting_confirmation"),
+            _invoice(owner, customer, "FU-AWAIT", status="awaiting_confirmation", channel="whatsapp"),
             _invoice(owner, customer, "FU-CANCEL", status="cancelled"),
             _invoice(stranger, customer, "FU-STRANGER"),
             Product(user_id=owner.id, sku="P1", name="Rice", selling_price=Decimal("100"), image_url="https://x/p.png"),
@@ -105,13 +107,15 @@ def test_usage_reflects_records_and_team_members_see_owner_business(client, db_s
     member_response = _get_usage(client, member.id)
 
     assert member_response.status_code == 200
-    assert member_response.json() == owner_body
+    # Business data is the owner's; WhatsApp is linked per person.
+    assert member_response.json() == owner_body | {"whatsapp_connected": False}
     assert owner_body == {
         "invoices_count": 4,
         "paid_invoices_count": 1,
         "unpaid_invoices_count": 2,
         "overdue_invoices_count": 1,
         "has_quick_sale": True,
+        "has_whatsapp_invoice": True,
         "expenses_count": 1,
         "has_order_costs": True,
         "products_count": 2,
@@ -129,6 +133,7 @@ def test_usage_reflects_records_and_team_members_see_owner_business(client, db_s
         "has_sent_reminder": False,
         "online_payments_enabled": False,
         "has_logo": True,
+        "whatsapp_connected": True,
         "bank_details_set": True,
         "tax_profile_set": True,
         "team_members_count": 1,

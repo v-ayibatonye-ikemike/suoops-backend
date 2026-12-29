@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import DataOwnerDep
+from app.api.dependencies import CurrentUserDep, DataOwnerDep
 from app.api.rate_limit import limiter
 from app.api.routes_admin_auth import get_current_admin
 from app.api.routes_auth import get_current_user_id
@@ -87,6 +87,7 @@ class FeatureUsageOut(BaseModel):
     unpaid_invoices_count: int = Field(description="Revenue invoices awaiting payment or confirmation.")
     overdue_invoices_count: int = Field(description="Unpaid revenue invoices past their due date.")
     has_quick_sale: bool = Field(description="At least one paid sale was recorded with Record a paid sale.")
+    has_whatsapp_invoice: bool = Field(description="An invoice was created by chatting with SuoOps on WhatsApp.")
     expenses_count: int = Field(description="Recorded expenses.")
     has_order_costs: bool = Field(description="At least one expense is linked to a sale/order to show its profit.")
     products_count: int = Field(description="Active products and services.")
@@ -104,17 +105,20 @@ class FeatureUsageOut(BaseModel):
     has_sent_reminder: bool = Field(description="A reviewed payment reminder has been sent from Collections.")
     online_payments_enabled: bool = Field(description="Online payments are active.")
     has_logo: bool = Field(description="A business logo is saved.")
+    whatsapp_connected: bool = Field(description="The signed-in user's own WhatsApp number is verified.")
     bank_details_set: bool = Field(description="Bank name, account number and account name are saved.")
     tax_profile_set: bool = Field(description="The tax profile has a TIN, turnover or VAT registration saved.")
     team_members_count: int = Field(description="Members in the business owner's team (excluding the owner).")
 
 
 @router.get("/me/feature-usage", response_model=FeatureUsageOut)
-def get_feature_usage(data_owner_id: DataOwnerDep, db: Annotated[Session, Depends(get_db)]) -> FeatureUsageOut:
+def get_feature_usage(
+    current_user_id: CurrentUserDep, data_owner_id: DataOwnerDep, db: Annotated[Session, Depends(get_db)]
+) -> FeatureUsageOut:
     """Return cheap usage facts for the current business (team members see the owner's business)."""
     from app.services.feature_usage import get_feature_usage as compute_feature_usage
 
-    usage = compute_feature_usage(db, data_owner_id)
+    usage = compute_feature_usage(db, data_owner_id, current_user_id)
     if usage is None:
         raise HTTPException(status_code=404, detail="User not found")
     return FeatureUsageOut(**usage)
