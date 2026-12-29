@@ -418,7 +418,7 @@ def no_show_messages(row: StorefrontRequest, invoice: Invoice | None, owner: Use
     elif invoice is not None and invoice.status in ("pending", "awaiting_confirmation"):
         seller += (
             f" Their unpaid invoice {invoice.invoice_id} can no longer be paid online;"
-            " cancel it in Invoices if you won't collect."
+            " cancel it in Invoices if you won't collect (the invoice fee isn't refunded)."
         )
     customer += " Contact them to book another time."
     return seller, customer
@@ -437,7 +437,10 @@ def cancel_messages(row: StorefrontRequest, invoice: Invoice | None, owner: User
             else f" Your policy says the deposit (₦{row.deposit_amount:,.2f}) is refunded. Please send it back."
         )
     elif invoice is not None and invoice.status in ("pending", "awaiting_confirmation"):
-        seller += f" You can cancel their unpaid invoice {invoice.invoice_id} in Invoices."
+        seller += (
+            f" You can cancel their unpaid invoice {invoice.invoice_id} in Invoices"
+            " (the invoice fee isn't refunded)."
+        )
     customer = f"Your booking with {store_name(owner)} for {when} is cancelled."
     if deposit:
         customer += (

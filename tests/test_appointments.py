@@ -321,6 +321,7 @@ def test_no_show_keeps_the_invoice_and_follows_the_deposit_policy(client, db_ses
     db_session.commit()
     other = client.post(f"{INBOX}/{unpaid_row.id}/no-show").json()["message"]
     assert "can no longer be paid online" in other
+    assert "invoice fee isn't refunded" in other
     db_session.refresh(unpaid_row)
     assert unpaid_row.invoice.status == "pending"  # Kept as the sale record; the seller decides.
     assert _track(client, f"/track/{unpaid}").json()["pay_url"] is None
