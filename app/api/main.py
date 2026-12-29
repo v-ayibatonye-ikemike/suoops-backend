@@ -24,6 +24,8 @@ from app.api.routes_analytics import router as analytics_router
 from app.api.routes_auth import router as auth_router
 from app.api.routes_expense import router as expense_router
 from app.api.routes_expense_verification import router as expense_verification_router
+from app.api.routes_group_orders import public_router as group_orders_public_router
+from app.api.routes_group_orders import router as group_orders_router
 from app.api.routes_health import router as health_router
 from app.api.routes_inventory import router as inventory_router
 from app.api.routes_invoice import router as invoice_router
@@ -275,6 +277,8 @@ def create_app() -> FastAPI:
     app.include_router(team_router, tags=["team"])
     app.include_router(tickets_router)
     app.include_router(tickets_public_router)
+    app.include_router(group_orders_router)
+    app.include_router(group_orders_public_router)
     app.include_router(support_router, tags=["support"])
     app.include_router(testimonial_public_router, prefix="/public", tags=["public"])
     app.include_router(testimonial_router, tags=["testimonials"])
