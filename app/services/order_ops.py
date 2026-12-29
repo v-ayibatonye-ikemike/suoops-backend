@@ -200,25 +200,12 @@ def delivered_message(row: StorefrontRequest) -> str:
     )
 
 
-class _AfterCommit:
-    """BackgroundTasks stand-in for the WhatsApp worker: runs buyer notifications once the change is saved."""
-
-    def __init__(self) -> None:
-        self.tasks: list = []
-
-    def add_task(self, func, *args, **kwargs) -> None:
-        self.tasks.append((func, args, kwargs))
-
-    def run(self) -> None:
-        for func, args, kwargs in self.tasks:
-            try:
-                func(*args, **kwargs)
-            except Exception:  # noqa: BLE001 - a buyer message must never undo the rider's update
-                logger.exception("Rider WhatsApp buyer notification failed")
-
-
 WHATSAPP_JOB_WINDOW = dt.timedelta(days=30)
 LIVE_LOCATION_REPLY = "Live location can't be read by SuoOps. Please tap 📎 → Location → Send your current location."
+START_ON_LINK_REPLY = (
+    "None of your deliveries is on the way yet. Open your rider link and tap \"Out for delivery\" first, "
+    "then send your current location again."
+)
 
 
 def rider_jobs(db, sender: str) -> tuple[list[StorefrontRequest], list[StorefrontRequest]]:
@@ -249,9 +236,9 @@ def rider_jobs(db, sender: str) -> tuple[list[StorefrontRequest], list[Storefron
 def rider_whatsapp_location(db, sender: str, message: dict) -> str | None:
     """Handle a location pin (or an unreadable live location) from a rider; None when the sender isn't one.
 
-    One rider has one position: a pin updates every delivery they already have on the way. When none
-    is on the way yet, the pin starts only their next job (earliest needed-by time, then the newest),
-    so queued customers aren't told their order left before it did.
+    One rider has one position: a pin updates every delivery they already have on the way. A pin
+    never starts a job: anyone can send a pin from a phone number, so moving an order to "out for
+    delivery" stays on the rider link. With nothing on the way yet, the rider is told to start there.
     """
     moving, ready = rider_jobs(db, sender)
     if not moving and not ready:
@@ -264,26 +251,14 @@ def rider_whatsapp_location(db, sender: str, message: dict) -> str | None:
         return LIVE_LOCATION_REPLY
     if not (-90 <= lat <= 90 and -180 <= lng <= 180):
         return LIVE_LOCATION_REPLY
-    notify = _AfterCommit()
+    if not moving:
+        return START_ON_LINK_REPLY
     targets = moving
-    if not targets:
-        far = dt.datetime.max.replace(tzinfo=dt.UTC)
-        nxt = min(ready, key=lambda row: (_aware(row.needed_by) or far, -row.id))
-        save_location(nxt, lat, lng, force=True)
-        advance(db, nxt, nxt.invoice, "out_for_delivery", notify)
-        targets = [nxt]
-    else:
-        for row in targets:
-            save_location(row, lat, lng, force=True)
+    for row in targets:
+        save_location(row, lat, lng, force=True)
     db.commit()
-    notify.run()
     names = list(dict.fromkeys((row.customer_name or "the customer").split(" ")[0] for row in targets))
     who = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
     plural = "delivery" if len(targets) == 1 else "deliveries"
     return f"Location updated for {who}'s {plural}. Send your current location again anytime to update it."
 
-
-def _aware(value: dt.datetime | None) -> dt.datetime | None:
-    if value is None:
-        return None
-    return value if value.tzinfo else value.replace(tzinfo=dt.UTC)

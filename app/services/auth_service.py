@@ -19,6 +19,7 @@ from app.core.security import (
 from app.db.session import get_db
 from app.models import models, schemas
 from app.services.otp_service import OTPService
+from app.utils.pii import mask_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -63,9 +64,11 @@ class AuthService:
         # accepted before we send an OTP or create anything.
         if not payload.accept_terms:
             raise ValueError("Please accept the Terms & Conditions to create your account.")
-        # Check if phone already registered
+        # A VERIFIED phone belongs to its account. An unverified one (never proven
+        # from WhatsApp) must not let someone squat a number: it is released when
+        # this signup completes.
         existing = self.db.query(models.User).filter(models.User.phone == identifier).one_or_none()
-        if existing:
+        if existing and existing.phone_verified:
             raise ValueError("An account with this identifier already exists")
 
         # ── Anti-fraud gate ──
@@ -87,7 +90,7 @@ class AuthService:
         if assessment.block:
             logger.warning(
                 "Blocked signup attempt phone=%s ip=%s reason=%s signals=%s",
-                identifier,
+                mask_identifier(identifier),
                 ip,
                 assessment.block_reason,
                 assessment.signals,
@@ -98,7 +101,9 @@ class AuthService:
             )
 
         data = payload.model_dump()
-        logger.info(f"start_signup: payload data keys={list(data.keys())}, referral_code={data.get('referral_code')}")
+        logger.info(
+            "start_signup: payload keys=%s has_referral=%s", list(data.keys()), bool(data.get("referral_code")),
+        )
         data["phone"] = identifier
         # Email is required and used as the OTP delivery target.
         email = (payload.email or "").lower().strip()
@@ -118,13 +123,18 @@ class AuthService:
 
         stored_data = self.otp.complete_signup(identifier, payload.otp)
 
-        # Guard against race-condition: if user already created after OTP issuance
         existing = self.db.query(models.User).filter(models.User.phone == identifier).one_or_none()
-
         if existing:
-            # Race: account already created. Leave its verification state as-is
-            # (the WhatsApp gate will prompt verification if still unverified).
-            return self._issue_tokens(existing)
+            signup_email = (stored_data.get("email") or "").lower().strip()
+            if signup_email and (existing.email or "").lower() == signup_email:
+                # Race: this signup already created the account (same verified email).
+                return self._issue_tokens(existing)
+            if existing.phone_verified:
+                raise ValueError("An account with this identifier already exists")
+            # Another account parked this number without ever proving it: release it.
+            logger.info("Releasing unverified phone %s from user %s", mask_identifier(identifier), existing.id)
+            existing.phone = None
+            self.db.flush()
 
         # Create new user — signup is always phone-based (WhatsApp)
 
@@ -174,12 +184,12 @@ class AuthService:
             if assessment.flagged:
                 logger.warning(
                     "Signup flagged for review phone=%s score=%d signals=%s",
-                    identifier,
+                    mask_identifier(identifier),
                     assessment.score,
                     assessment.signals,
                 )
         except Exception as e:  # noqa: BLE001 — risk scoring must never block signup
-            logger.warning("Risk evaluation failed for %s: %s", identifier, e)
+            logger.warning("Risk evaluation failed for %s: %s", mask_identifier(identifier), e)
 
         # Store email if provided (optional profile data)
         email_value = stored_data.get("email")
@@ -273,8 +283,8 @@ class AuthService:
         # Verify OTP (do NOT log the OTP code itself)
         otp_valid = self.otp.verify_otp(identifier, payload.otp, "login")
         logger.info(
-            "OTP verification | identifier=%s... purpose=login valid=%s",
-            identifier[:10],
+            "OTP verification | identifier=%s purpose=login valid=%s",
+            mask_identifier(identifier),
             otp_valid,
         )
         if not otp_valid:
@@ -296,14 +306,18 @@ class AuthService:
 
     def refresh(self, refresh_token: str) -> TokenBundle:
         payload = decode_token(refresh_token, expected_type=TokenType.REFRESH)
-        user_id = int(payload["sub"])  # type: ignore
+        try:
+            user_id = int(str(payload.get("sub")))
+        except (TypeError, ValueError):
+            raise ValueError("Invalid refresh token") from None
         user = self.get_user(user_id)
         if not user:
             raise ValueError("User no longer exists")
-        access = create_access_token(str(user.id))
-        new_refresh = create_refresh_token(str(user.id))
-        expires_at = self._extract_expiry(access, TokenType.ACCESS)
-        return TokenBundle(access, new_refresh, expires_at, user.id)
+        # Deleted accounts are removed outright; also honour any soft-disable
+        # flag so a disabled account can't keep minting tokens via refresh.
+        if getattr(user, "is_active", True) is False or getattr(user, "deleted_at", None) is not None:
+            raise ValueError("Account is disabled")
+        return self._issue_tokens(user)
 
     def resend_otp(self, payload: schemas.OTPResend) -> str:
         """Resend OTP for phone OR email. Returns the delivery channel used."""

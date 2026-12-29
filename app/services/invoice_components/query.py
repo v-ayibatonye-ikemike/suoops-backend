@@ -24,6 +24,7 @@ class InvoiceQueryMixin:
         start_date: dt.date | None,
         end_date: dt.date | None,
         search: str | None,
+        channel: str | None = None,
     ):
         """Shared invoice filter (issuer + storefront-hidden + type + date +
         search). Used by both the list page and the per-status counts so they
@@ -48,6 +49,8 @@ class InvoiceQueryMixin:
 
         if invoice_type:
             query = query.filter(models.Invoice.invoice_type == invoice_type)
+        if channel:
+            query = query.filter(models.Invoice.channel == channel)
 
         # Date filters applied at SQL level so pagination counts are accurate.
         date_col = sa_func.coalesce(models.Invoice.due_date, models.Invoice.created_at)
@@ -82,12 +85,13 @@ class InvoiceQueryMixin:
         start_date: dt.date | None = None,
         end_date: dt.date | None = None,
         search: str | None = None,
+        channel: str | None = None,
     ) -> dict[str, int]:
         """Per-status counts (respecting type/date/search but NOT status) plus an
         ``all`` total — powers the filter chips accurately across every page."""
         from sqlalchemy import func as sa_func
 
-        base = self._base_invoice_query(issuer_id, invoice_type, start_date, end_date, search)
+        base = self._base_invoice_query(issuer_id, invoice_type, start_date, end_date, search, channel)
         rows = base.with_entities(models.Invoice.status, sa_func.count()).group_by(models.Invoice.status).all()
         counts: dict[str, int] = {str(status): int(n) for status, n in rows}
         counts["all"] = sum(counts.values())
@@ -103,9 +107,10 @@ class InvoiceQueryMixin:
         end_date: dt.date | None = None,
         status: str | None = None,
         search: str | None = None,
+        channel: str | None = None,
     ) -> tuple[list[models.Invoice], int]:
         """Return a page of invoices and the total count matching the filters."""
-        query = self._base_invoice_query(issuer_id, invoice_type, start_date, end_date, search)
+        query = self._base_invoice_query(issuer_id, invoice_type, start_date, end_date, search, channel)
 
         if status == "unpaid":
             query = query.filter(models.Invoice.status.in_(("pending", "awaiting_confirmation")))

@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.db.session import get_db
 from app.storage.s3_client import s3_client
 from app.workers.celery_app import celery_app
@@ -118,7 +119,9 @@ def ready(db: Annotated[Session, Depends(get_db)]) -> dict[str, object]:
 
 @router.get("/sentry-debug")
 def trigger_error():
-    """Test endpoint to verify Sentry integration."""
+    """Test endpoint to verify Sentry integration (not exposed in production)."""
+    if settings.ENV.lower() == "prod":
+        raise HTTPException(status_code=404, detail="Not Found")
     raise ZeroDivisionError("Sentry test error")
 
 

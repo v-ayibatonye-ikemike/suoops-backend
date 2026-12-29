@@ -218,3 +218,33 @@ def test_a_mistaken_check_in_can_be_undone(client, db_session, manual_store):  #
     assert client.post(f"{url}/undo", json={"code": ticket.code}).json()["result"] == "undone"
     assert client.post(url, json={"code": ticket.code}).json()["result"] == "valid"
     assert client.post(f"{url}/undo", json={"code": "NOPE"}).json() == {"result": "not_found"}
+
+
+def test_paying_after_the_event_sells_out_issues_only_the_seats_left(client, db_session, manual_store, monkeypatch):  # noqa: F811
+    _, product, payload, _ = manual_store
+    _make_event(client, product.id, capacity=5)
+    alerts = []
+    monkeypatch.setattr(
+        "app.services.storefront_orders.notify_seller", lambda *args: alerts.append(args) or True,
+    )
+    assert client.post(REQUESTS, json=payload).status_code == 201
+    row = client.get(INBOX).json()["items"][0]
+    invoice = client.post("/invoices/", json={
+        "customer_name": "Ada Obi", "customer_email": row["customer_email"],
+        "amount": row["amount"], "lines": row["lines"], "storefront_request_id": row["id"],
+    })
+    invoice_id = invoice.json()["invoice_id"]
+    db_session.refresh(product)
+    product.quantity_in_stock = 1  # other buyers paid first; one seat left for this order of two
+    db_session.commit()
+
+    assert client.patch(f"/invoices/{invoice_id}", json={"status": "paid"}).status_code == 200
+    assert [t.seq for t in db_session.query(EventTicket).all()] == [1]
+    db_session.refresh(product)
+    assert product.quantity_in_stock == 0
+    sold_out = [a for a in alerts if "sold out" in a[2]]
+    assert len(sold_out) == 1 and invoice_id in sold_out[0][-1] and "refund" in sold_out[0][-1]
+
+    paid = db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).one()
+    assert tickets.issue_for_invoice(db_session, paid) == []
+    assert db_session.query(EventTicket).count() == 1

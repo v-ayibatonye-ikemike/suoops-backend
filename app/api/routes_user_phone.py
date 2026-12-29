@@ -20,6 +20,7 @@ from app.api.routes_auth import get_current_user_id
 from app.db.session import get_db
 from app.models import models, schemas
 from app.utils.phone import normalize_phone as _normalize_phone
+from app.utils.pii import mask_phone
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["users"])
@@ -40,10 +41,12 @@ def request_phone_change_otp(
     identifier = user.phone or user.email
     if not identifier:
         raise HTTPException(status_code=400, detail="No phone or email on file to send a code to.")
-    from app.services.otp_service import OTPService
+    from app.services.otp_service import OTPRateLimitError, OTPService
 
     try:
         OTPService().send_code(identifier, purpose="phone_change")
+    except OTPRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to send phone-change OTP for user %s", current_user_id)
         raise HTTPException(status_code=502, detail="Could not send your confirmation code. Please try again.") from exc
@@ -83,7 +86,8 @@ def save_phone_number(
         )
         .first()
     )
-    if existing:
+    # Only a number proven from WhatsApp is taken; an unverified one is released below.
+    if existing and existing.phone_verified:
         raise HTTPException(
             status_code=400,
             detail="This phone number is already linked to another account",
@@ -108,10 +112,17 @@ def save_phone_number(
                 detail="A valid confirmation code is required to change your phone number.",
             )
 
+    if existing:
+        logger.info("Releasing unverified phone %s from user %s", mask_phone(normalized_phone), existing.id)
+        existing.phone = None
+        db.flush()
     user.phone = normalized_phone
     user.phone_verified = False  # Verified when user messages the bot from this number
     user.phone_otp = None
     db.commit()
+    from app.services.otp_service import remember_phone_claim
+
+    remember_phone_claim(user.id, normalized_phone)
 
     # Security alert to the OLD number (best-effort): make a takeover attempt
     # visible to the previous owner.
@@ -131,7 +142,7 @@ def save_phone_number(
         "Phone saved (change=%s, pending verification) for user %s: %s",
         is_change,
         current_user_id,
-        normalized_phone,
+        mask_phone(normalized_phone),
     )
     return schemas.PhoneVerificationResponse(
         detail="Phone number saved! Now message our WhatsApp bot to activate it.",

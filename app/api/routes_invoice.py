@@ -486,6 +486,7 @@ def list_invoices(
     end_date: str | None = None,  # Optional date filter (YYYY-MM-DD)
     status: str | None = None,  # Optional status filter (server-side, spans all pages)
     search: str | None = None,  # Optional free-text search (id / amount / customer)
+    channel: str | None = Query(default=None, max_length=20),  # e.g. "storefront"
     skip: int = 0,
     limit: int = 50,
 ):
@@ -522,6 +523,7 @@ def list_invoices(
         end_date=parsed_end,
         status=status,
         search=search,
+        channel=channel,
     )
     # Per-status counts (across all pages) so the filter chips stay accurate even
     # when the current view is filtered/paginated.
@@ -531,6 +533,7 @@ def list_invoices(
         start_date=parsed_start,
         end_date=parsed_end,
         search=search,
+        channel=channel,
     )
 
     return schemas.PaginatedResponse[schemas.InvoiceOut](

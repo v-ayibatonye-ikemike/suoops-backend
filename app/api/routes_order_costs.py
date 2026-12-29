@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_data_owner_id
+from app.api.dependencies import get_data_owner_id, require_admin_role
 from app.api.rate_limit import limiter
 from app.api.routes_auth import get_current_user_id
 from app.db.session import get_db
@@ -66,7 +66,9 @@ def get_order_profit(invoice_id: str, current_user_id: CurrentUserDep, data_owne
     return order_costs.order_profit(db, data_owner_id, invoice)
 
 
-@router.post("/{invoice_id}", response_model=OrderProfitOut, status_code=201)
+@router.post(
+    "/{invoice_id}", response_model=OrderProfitOut, status_code=201, dependencies=[Depends(require_admin_role)]
+)
 @limiter.limit("30/minute")
 def add_order_cost(
     request: Request,

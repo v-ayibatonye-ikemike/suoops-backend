@@ -980,7 +980,7 @@ class InvoiceIntentProcessor:
         # Normalize phone number for lookup - handle all Nigerian formats
         candidates = get_phone_variants(customer_phone)
 
-        logger.info("[OPTIN] Looking up customer with phone candidates: %s", candidates)
+        logger.info("[OPTIN] Looking up customer with phone %s", mask_phone(customer_phone))
 
         # Find ALL customers matching any phone format (might have duplicates from before normalization)
         customers = self.db.query(models.Customer).filter(models.Customer.phone.in_(list(candidates))).all()
@@ -1121,7 +1121,7 @@ class InvoiceIntentProcessor:
         # Normalize phone number for lookup - build all possible formats
         candidates = get_phone_variants(customer_phone)
 
-        logger.info("[PAID] Looking for customer with phone variants: %s", candidates)
+        logger.info("[PAID] Looking for customer with phone %s", mask_phone(customer_phone))
 
         # Find ALL customers matching any phone format (might have duplicates)
         customers = self.db.query(models.Customer).filter(models.Customer.phone.in_(list(candidates))).all()
@@ -1550,6 +1550,20 @@ class InvoiceIntentProcessor:
 
         return None
 
+    @staticmethod
+    def _phone_set_recently(user) -> bool:
+        """Whether the account's phone was saved (or the account created) in the last 24h."""
+        from app.services.otp_service import PHONE_CLAIM_WINDOW_SECONDS, phone_claimed_recently
+
+        if phone_claimed_recently(user.id, user.phone):
+            return True
+        created = user.created_at
+        if created is None:
+            return False
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=dt.UTC)
+        return dt.datetime.now(dt.UTC) - created <= dt.timedelta(seconds=PHONE_CLAIM_WINDOW_SECONDS)
+
     def _resolve_issuer_id(self, sender_phone: str | None) -> int | None:
         from app.models import models
         from app.utils.phone import get_phone_variants
@@ -1561,7 +1575,7 @@ class InvoiceIntentProcessor:
         if not candidates:
             return None
 
-        logger.info("[RESOLVE_ISSUER] Looking for user with phone candidates: %s", candidates)
+        logger.info("[RESOLVE_ISSUER] Looking for user with phone %s", mask_phone(sender_phone))
 
         # First try verified phones
         user = (
@@ -1574,17 +1588,12 @@ class InvoiceIntentProcessor:
         )
 
         if user:
-            user_identifier = getattr(user, "email", None) or user.phone
-            logger.info(
-                "Resolved WhatsApp %s → User ID %s (%s)",
-                sender_phone,
-                user.id,
-                user_identifier,
-            )
+            logger.info("Resolved WhatsApp %s → User ID %s", mask_phone(sender_phone), user.id)
             return user.id
 
-        # Auto-verify: user saved this phone in settings and is now messaging
-        # from it — WhatsApp guarantees the sender's number, so this proves ownership
+        # Auto-verify: user saved this phone recently and is now messaging from it —
+        # WhatsApp guarantees the sender's number, so this proves ownership. A number
+        # parked on an account long ago is not bound (it must be re-saved first).
         unverified_user = (
             self.db.query(models.User)
             .filter(
@@ -1593,15 +1602,17 @@ class InvoiceIntentProcessor:
             )
             .first()
         )
-        if unverified_user:
+        if unverified_user and self._phone_set_recently(unverified_user):
             unverified_user.phone_verified = True
             self.db.commit()
             logger.info(
                 "Auto-verified phone for user %s (sender: %s)",
                 unverified_user.id,
-                sender_phone,
+                mask_phone(sender_phone),
             )
             return unverified_user.id
+        if unverified_user:
+            logger.info("Not auto-verifying stale phone claim for user %s", unverified_user.id)
 
-        logger.warning("No user found for WhatsApp number: %s", sender_phone)
+        logger.warning("No user found for WhatsApp number: %s", mask_phone(sender_phone))
         return None

@@ -14,6 +14,7 @@ from app.core.csrf import get_csrf_token, set_csrf_cookie
 from app.core.security import TokenExpiredError, TokenValidationError, decode_token
 from app.models import schemas
 from app.services.auth_service import AuthService, TokenBundle, get_auth_service
+from app.services.otp_service import OTPRateLimitError
 
 router = APIRouter()
 
@@ -22,6 +23,13 @@ AuthServiceDep = Annotated[AuthService, Depends(get_auth_service)]
 
 # Allow more generous registration throughput outside prod to keep tests/dev smooth.
 REGISTER_RATE_LIMIT = "5/minute" if settings.ENV.lower() == "prod" else "50/minute"
+
+
+def _otp_error(exc: ValueError, status_code: int) -> HTTPException:
+    """Map service ValueErrors to HTTP, using 429 for OTP abuse caps."""
+    if isinstance(exc, OTPRateLimitError):
+        return HTTPException(status_code=429, detail=str(exc))
+    return HTTPException(status_code=status_code, detail=str(exc))
 
 
 @router.post("/signup/request", response_model=schemas.MessageOut)
@@ -46,7 +54,7 @@ def request_signup(request: Request, payload: schemas.SignupStart, svc: AuthServ
         return schemas.MessageOut(detail="OTP sent to WhatsApp")
 
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise _otp_error(exc, 400) from exc
 
 
 def _bundle_to_response(
@@ -110,7 +118,7 @@ def verify_signup(request: Request, payload: schemas.SignupVerify, svc: AuthServ
         return _bundle_to_response(bundle, request=request)
     except ValueError as exc:
         log_failure("auth.signup.verify", user_id=None, error=str(exc))
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise _otp_error(exc, 400) from exc
 
 
 @router.post("/login/request", response_model=schemas.MessageOut)
@@ -127,7 +135,7 @@ def request_login(request: Request, payload: schemas.OTPPhoneRequest | schemas.O
         return schemas.MessageOut(detail="OTP sent to WhatsApp")
 
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise _otp_error(exc, 400) from exc
 
 
 @router.post("/login/verify", response_model=schemas.TokenOut)
@@ -140,7 +148,7 @@ def verify_login(request: Request, payload: schemas.LoginVerify, svc: AuthServic
         return _bundle_to_response(bundle, request=request)
     except ValueError as exc:
         log_failure("auth.login.verify", user_id=None, error=str(exc))
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
+        raise _otp_error(exc, 401) from exc
 
 
 @router.post("/otp/resend", response_model=schemas.MessageOut)
@@ -191,7 +199,7 @@ def otp_delivery_status(
         try:
             identifier = svc._normalize_phone(phone)  # noqa: SLF001 - intentional reuse
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise _otp_error(exc, 400) from exc
     else:
         identifier = (email or "").strip().lower()
         if not identifier:
@@ -250,7 +258,7 @@ def refresh_token(request: Request, svc: AuthServiceDep, payload: schemas.Refres
         return _bundle_to_response(bundle, request=request)
     except ValueError as exc:
         log_failure("auth.refresh", user_id=None, error=str(exc))
-        raise HTTPException(status_code=401, detail=str(exc)) from exc
+        raise _otp_error(exc, 401) from exc
 
 
 @router.post("/logout", response_model=schemas.MessageOut)
@@ -289,7 +297,13 @@ def get_current_user_id(authorization: str = Header(None)) -> int:
     token = authorization.split(" ", 1)[1]
     try:
         payload = decode_token(token)
-        user_id = int(payload["sub"])  # type: ignore
+        sub = payload.get("sub")
+        # Admin tokens carry "admin:<id>" subjects; they are not user identities.
+        try:
+            user_id = int(str(sub))
+        except (TypeError, ValueError):
+            log_failure("auth.token.invalid", user_id=None, error="non_user_subject")
+            raise HTTPException(status_code=401, detail="Invalid token") from None
 
         # Set Sentry user context for better error tracking
         sentry_sdk.set_user({"id": user_id})

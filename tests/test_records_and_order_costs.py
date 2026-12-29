@@ -130,3 +130,11 @@ def test_safe_cell_keeps_numbers():
     assert safe_cell(Decimal("-5")) == Decimal("-5")
     assert safe_cell("-5") == "'-5"
     assert safe_cell("Cake") == "Cake"
+    assert safe_cell(" \n=HYPERLINK(1)") == "' \n=HYPERLINK(1)"
+
+
+def test_ticket_csv_cell_blocks_formulas_behind_whitespace():
+    from app.api.routes_tickets import _csv_cell
+
+    assert _csv_cell("\n @SUM(1)") == "'\n @SUM(1)"
+    assert _csv_cell("  Ada") == "  Ada"

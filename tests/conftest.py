@@ -175,6 +175,20 @@ def _reset_rate_limiter():
     yield
 
 
+@pytest.fixture(autouse=True)
+def _reset_otp_abuse_counters():
+    """Per-identifier OTP caps live in the shared in-memory store; tests reuse
+    the same phones/emails, so clear the counters between tests."""
+    from app.services import otp_service
+
+    store = getattr(otp_service, "_SHARED_STORE", None)
+    data = getattr(store, "_data", None)
+    if isinstance(data, dict):
+        for key in [k for k in data if k.startswith(("otp:limit:", "phone:claim:"))]:
+            data.pop(key, None)
+    yield
+
+
 @pytest.fixture
 def db_session():
     """Provide a transactional database session for tests."""

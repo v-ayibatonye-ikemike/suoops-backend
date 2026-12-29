@@ -34,3 +34,22 @@ def test_telemetry_ingestion_missing_type():
     assert r.status_code == 422  # Pydantic validation returns 422
     # Validation errors may be in "detail" key
     assert "detail" in r.json()
+
+
+def test_metrics_requires_token_when_configured(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "METRICS_TOKEN", "s3cret-scrape-token", raising=False)
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    ok = client.get("/metrics", headers={"Authorization": "Bearer s3cret-scrape-token"})
+    assert ok.status_code == 200
+
+
+def test_metrics_and_sentry_debug_hidden_in_prod_without_token(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "METRICS_TOKEN", None, raising=False)
+    monkeypatch.setattr(settings, "ENV", "prod", raising=False)
+    assert client.get("/metrics").status_code == 404
+    assert client.get("/sentry-debug").status_code == 404

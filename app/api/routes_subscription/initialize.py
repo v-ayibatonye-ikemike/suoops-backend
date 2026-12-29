@@ -133,7 +133,7 @@ async def initialize_subscription_payment(
                     "email": user_email,
                     "amount": plan_amount_kobo,  # Amount in kobo (required even with plan)
                     "plan": plan_code,  # This makes it a subscription!
-                    "callback_url": f"{settings.FRONTEND_URL}/dashboard/subscription/success",
+                    "callback_url": f"{settings.FRONTEND_URL}/dashboard/billing/success",
                     "metadata": {
                         "user_id": current_user_id,
                         "plan": plan,

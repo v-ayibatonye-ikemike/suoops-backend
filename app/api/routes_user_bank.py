@@ -99,10 +99,12 @@ def request_bank_change_otp(
     if not identifier:
         raise HTTPException(status_code=400, detail="No phone or email on file to send a code to.")
 
-    from app.services.otp_service import OTPService
+    from app.services.otp_service import OTPRateLimitError, OTPService
 
     try:
         OTPService().send_code(identifier, purpose="bank_change")
+    except OTPRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to send bank-change OTP for user %s", current_user_id)
         raise HTTPException(status_code=502, detail="Could not send your confirmation code. Please try again.") from exc

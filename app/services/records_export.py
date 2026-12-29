@@ -58,7 +58,8 @@ def safe_cell(value: object) -> object:
     if isinstance(value, (int, float, Decimal)):
         return value
     text = str(value)
-    if text.startswith(_FORMULA_PREFIXES):
+    # Spreadsheets ignore leading whitespace/newlines, so " =cmd()" is still a formula.
+    if text.lstrip().startswith(_FORMULA_PREFIXES) or text.startswith(_FORMULA_PREFIXES):
         return "'" + text
     return text
 

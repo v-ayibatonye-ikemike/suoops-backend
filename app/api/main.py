@@ -56,7 +56,7 @@ from app.api.routes_user_bank import router as user_bank_router
 from app.api.routes_user_logo import router as user_logo_router
 from app.api.routes_user_phone import router as user_phone_router
 from app.api.routes_webhooks import router as webhook_router
-from app.core.config import settings
+from app.core.config import hsts_header_value, settings
 from app.core.csrf import CSRFMiddleware
 from app.core.errors import register_error_handlers
 from app.core.exceptions import SuoOpsException
@@ -102,7 +102,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         response.headers.setdefault(
             "Strict-Transport-Security",
-            f"max-age={settings.HSTS_SECONDS}; includeSubDomains; preload",
+            hsts_header_value(settings.HSTS_SECONDS),
         )
         response.headers.setdefault("Referrer-Policy", "same-origin")
         response.headers.setdefault("X-Frame-Options", "DENY")

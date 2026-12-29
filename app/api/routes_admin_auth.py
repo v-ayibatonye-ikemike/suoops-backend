@@ -2,6 +2,7 @@
 
 import logging
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -319,13 +320,18 @@ def send_admin_invite_email(to_email: str, name: str, invite_link: str) -> bool:
 # ============================================================================
 
 ADMIN_OTP_PURPOSE = "admin_login"
+ADMIN_TOKEN_MINUTES = 60 * 2
+# Absolute admin session lifetime from the original login. /me refreshes the
+# token but can never extend the session past this.
+ADMIN_SESSION_MAX_SECONDS = 12 * 60 * 60
 
 
 def _build_login_response(admin: AdminUser) -> JSONResponse:
     """Issue an admin access token + cookie and return the login response."""
     token = create_access_token(
         subject=f"admin:{admin.id}",
-        expires_minutes=60 * 2,  # 2 hours
+        expires_minutes=ADMIN_TOKEN_MINUTES,
+        auth_time=int(time.time()),
     )
     response_data = AdminLoginResponse(
         access_token=token,
@@ -620,17 +626,35 @@ def admin_logout():
 
 @router.get("/me")
 def get_current_admin_user(
+    request: Request,
     current_admin: AdminUser = Depends(get_current_admin),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
 ):
     """Get current admin user info and issue a fresh access token.
 
     On page refresh the frontend loses the in-memory JWT but the httpOnly
     cookie still authenticates. This endpoint returns a fresh token so the
-    frontend can restore its in-memory state.
+    frontend can restore its in-memory state. The fresh token keeps the
+    original login time and never outlives ``ADMIN_SESSION_MAX_SECONDS``.
     """
+    raw_token = credentials.credentials if credentials and credentials.credentials else None
+    raw_token = raw_token or request.cookies.get(ADMIN_COOKIE_NAME)
+    payload = decode_token(raw_token, TokenType.ACCESS) if raw_token else {}
+    auth_time = payload.get("auth_time", payload.get("iat"))
+    try:
+        auth_time = int(auth_time)
+    except (TypeError, ValueError):
+        auth_time = 0
+    remaining = auth_time + ADMIN_SESSION_MAX_SECONDS - int(time.time())
+    if remaining <= 60:
+        response = JSONResponse(status_code=401, content={"detail": "Admin session expired. Please sign in again."})
+        _clear_admin_cookie(response)
+        return response
+
     fresh_token = create_access_token(
         subject=f"admin:{current_admin.id}",
-        expires_minutes=60 * 2,
+        expires_minutes=min(ADMIN_TOKEN_MINUTES, remaining / 60),
+        auth_time=auth_time,
     )
 
     data = jsonable_encoder(AdminUserOut.model_validate(current_admin))

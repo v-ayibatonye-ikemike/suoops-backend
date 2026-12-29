@@ -100,6 +100,44 @@ def _build_redirect_with_params(base_url: str, params: dict[str, str]) -> str:
     return urlunparse(parsed._replace(query=new_query))
 
 
+def _origin_of(url: str) -> str | None:
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    default_port = 443 if parsed.scheme == "https" else 80
+    host = parsed.hostname.lower()
+    return f"{parsed.scheme}://{host}" if port in (None, default_port) else f"{parsed.scheme}://{host}:{port}"
+
+
+def _allowed_redirect_origins() -> set[str]:
+    candidates = [settings.FRONTEND_URL, *(settings.CORS_ALLOW_ORIGINS or [])]
+    return {o for o in (_origin_of(c) for c in candidates if c and c != "*") if o}
+
+
+def _safe_redirect_uri(redirect_uri: str | None) -> str:
+    """Return ``redirect_uri`` only if its origin is a configured frontend origin.
+
+    Anything else (other hosts, ``javascript:``, protocol-relative URLs, userinfo
+    tricks) falls back to the default frontend URL so the OAuth code + state can
+    never be forwarded to an attacker-controlled site.
+    """
+    if redirect_uri:
+        origin = _origin_of(redirect_uri)
+        if origin and origin in _allowed_redirect_origins():
+            return redirect_uri
+        logger.warning("Rejected OAuth redirect_uri with untrusted origin: %s", origin or "<invalid>")
+    return settings.FRONTEND_URL
+
+
 def _get_redirect_uri(state: str, consume: bool = True) -> str | None:
     """
     Validate OAuth state token and return redirect URI from Redis.
@@ -115,13 +153,21 @@ def _get_redirect_uri(state: str, consume: bool = True) -> str | None:
         redis_client = _get_redis_client()
         key = f"oauth:state:{state}"
 
-        redirect_uri = redis_client.get(key)
+        if consume:
+            # Atomic get+delete so two concurrent callbacks can't both use one state.
+            pipe = redis_client.pipeline()
+            pipe.get(key)
+            pipe.delete(key)
+            redirect_uri, _ = pipe.execute()
+        else:
+            redirect_uri = redis_client.get(key)
 
         if redirect_uri is None:
             return None
+        if isinstance(redirect_uri, bytes):
+            redirect_uri = redirect_uri.decode()
 
         if consume:
-            redis_client.delete(key)
             if settings.ENV.lower() != "prod":
                 logger.debug("Consumed OAuth state token (length=%s)", len(state))
         else:
@@ -220,7 +266,7 @@ def oauth_login(
 
     # Generate CSRF protection state and store in Redis
     state = _generate_state()
-    _store_oauth_state(state, redirect_uri or settings.FRONTEND_URL)
+    _store_oauth_state(state, _safe_redirect_uri(redirect_uri))
 
     # Get authorization URL
     auth_url = oauth_provider.get_authorization_url(state)
@@ -284,12 +330,15 @@ async def oauth_callback(
             )
             raise HTTPException(status_code=400, detail="Invalid or expired OAuth state (navigate phase).")
 
-        redirect_with_params = _build_redirect_with_params(redirect_uri, {"code": code, "state": state})
+        redirect_with_params = _build_redirect_with_params(
+            _safe_redirect_uri(redirect_uri), {"code": code, "state": state}
+        )
         logger.info("OAuth navigate phase redirect | provider=%s origin=%s referer=%s", provider, origin, referer)
         return RedirectResponse(url=redirect_with_params)
 
-    # Validate CSRF state and get redirect URI (without consuming yet)
-    redirect_uri = _get_redirect_uri(state, consume=False)
+    # Validate and atomically consume the CSRF state up front so the code/state
+    # pair can only ever be exchanged once (no replay, no concurrent double use).
+    redirect_uri = _get_redirect_uri(state, consume=True)
     if redirect_uri is None:
         logger.warning(
             "Invalid or consumed OAuth state (JSON phase): %s | headers accept=%s mode=%s origin=%s referer=%s",
@@ -311,7 +360,6 @@ async def oauth_callback(
 
         if not access_token or not refresh_token:
             logger.error("OAuth provider response missing tokens")
-            _get_redirect_uri(state, consume=True)  # Consume state to prevent replay
             raise HTTPException(status_code=500, detail="Failed to issue authentication tokens")
 
         access_expires_at = _extract_access_expiry(access_token)
@@ -321,7 +369,7 @@ async def oauth_callback(
             refresh_token=refresh_token,
             access_expires_at=access_expires_at,
             token_type=tokens.get("token_type", "bearer"),
-            redirect_uri=redirect_uri,
+            redirect_uri=_safe_redirect_uri(redirect_uri),
         )
 
         response = JSONResponse(content=jsonable_encoder(payload_model))
@@ -332,16 +380,12 @@ async def oauth_callback(
         secure = settings.ENV.lower() in {"prod", "production"}
         set_csrf_cookie(response, csrf_token, secure=secure)
 
-        # Only consume state after successful authentication
-        _get_redirect_uri(state, consume=True)
-
         logger.info("OAuth callback success | provider=%s", provider)
         oauth_login_success()
         return response
 
     except OAuthProviderError as e:
         logger.error("OAuth authentication failed | provider=%s error=%s", provider, e)
-        _get_redirect_uri(state, consume=True)  # Consume state to prevent replay
         # Pass through the specific error message (e.g. "No account found...")
         raise HTTPException(
             status_code=400,
@@ -349,7 +393,6 @@ async def oauth_callback(
         )
     except Exception:
         logger.exception("OAuth callback unexpected error | provider=%s", provider)
-        _get_redirect_uri(state, consume=True)  # Consume state to prevent replay
         # Return JSON error for unexpected errors
         raise HTTPException(status_code=500, detail="An error occurred during authentication. Please try again.")
 

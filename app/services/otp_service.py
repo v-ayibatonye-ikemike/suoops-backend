@@ -25,6 +25,14 @@ from app.utils.pii import mask_email
 logger = logging.getLogger(__name__)
 
 
+class OTPRateLimitError(ValueError):
+    """Raised when an identifier exceeds the OTP send or failed-verify caps.
+
+    Subclasses ValueError so existing callers keep handling it, while API
+    layers can map it to HTTP 429.
+    """
+
+
 class OTPDeliveryClient(Protocol):
     """Protocol describing the interface required for sending OTP messages."""
 
@@ -101,6 +109,12 @@ class RedisStore(BaseKeyValueStore):
     def delete(self, key: str) -> None:
         self._client.delete(key)
 
+    def incr(self, key: str, ttl_seconds: int) -> int:
+        value = int(self._client.incr(key))
+        if value == 1:
+            self._client.expire(key, ttl_seconds)
+        return value
+
 
 class InMemoryStore(BaseKeyValueStore):
     """Fallback in-memory store used for tests or when Redis is unavailable."""
@@ -124,6 +138,15 @@ class InMemoryStore(BaseKeyValueStore):
 
     def delete(self, key: str) -> None:
         self._data.pop(key, None)
+
+    def incr(self, key: str, ttl_seconds: int) -> int:
+        current = self.get(key)
+        if current is None:
+            self.set(key, "1", ttl_seconds)
+            return 1
+        value = int(current) + 1
+        self._data[key] = (str(value), self._data[key][1])
+        return value
 
 
 _SHARED_STORE: BaseKeyValueStore | None = None
@@ -182,6 +205,35 @@ def _build_store() -> BaseKeyValueStore:
     return _SHARED_STORE
 
 
+# A phone saved on an account is only auto-verified by an inbound WhatsApp message
+# from it within this window, so a number parked on an account long ago can't be
+# silently bound to it later.
+PHONE_CLAIM_WINDOW_SECONDS = 24 * 3600
+
+
+def _phone_claim_key(user_id: int) -> str:
+    return f"phone:claim:{user_id}"
+
+
+def remember_phone_claim(user_id: int, phone: str) -> None:
+    try:
+        _build_store().set(_phone_claim_key(user_id), phone, PHONE_CLAIM_WINDOW_SECONDS)
+    except Exception:  # noqa: BLE001 - without the marker the user just re-saves the number
+        logger.warning("Could not record phone claim for user %s", user_id)
+
+
+def phone_claimed_recently(user_id: int, phone: str | None) -> bool:
+    if not phone:
+        return False
+    try:
+        value = _build_store().get(_phone_claim_key(user_id))
+    except Exception:  # noqa: BLE001
+        return False
+    if isinstance(value, bytes):
+        value = value.decode()
+    return value == phone
+
+
 class OTPService:
     """Generate, send, and validate OTP codes via Email or WhatsApp for signup and login flows."""
 
@@ -190,6 +242,14 @@ class OTPService:
     SIGNUP_SESSION_TTL = 30 * 60  # 30 minutes
     RESEND_COOLDOWN = 60  # 1 minute between resend attempts
     MAX_ATTEMPTS = 3
+    # Per-identifier abuse caps. These persist across new codes, so requesting a
+    # fresh OTP does not reset them (unlike the per-code ``MAX_ATTEMPTS``).
+    MAX_SENDS_PER_HOUR = 5
+    SEND_WINDOW_SECONDS = 60 * 60
+    MAX_FAILED_VERIFICATIONS_PER_DAY = 10
+    FAILED_WINDOW_SECONDS = 24 * 60 * 60
+    SEND_LIMIT_MESSAGE = "Too many codes requested. Please wait an hour before requesting another code."
+    FAILED_LIMIT_MESSAGE = "Too many incorrect codes. For your security, please try again tomorrow."
 
     def __init__(
         self,
@@ -205,6 +265,28 @@ class OTPService:
     def _otp_key(identifier: str, purpose: str) -> str:
         """Generate OTP key for phone or email."""
         return f"otp:{purpose}:{identifier}"
+
+    @staticmethod
+    def _send_count_key(identifier: str) -> str:
+        return f"otp:limit:send:{identifier}"
+
+    @staticmethod
+    def _failed_count_key(identifier: str) -> str:
+        return f"otp:limit:fail:{identifier}"
+
+    def _count(self, key: str) -> int:
+        try:
+            return int(self._store.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _bump(self, key: str, ttl_seconds: int) -> int:
+        incr = getattr(self._store, "incr", None)
+        if callable(incr):
+            return int(incr(key, ttl_seconds))
+        value = self._count(key) + 1
+        self._store.set(key, str(value), ttl_seconds)
+        return value
 
     @staticmethod
     def _signup_key(identifier: str) -> str:
@@ -393,6 +475,11 @@ class OTPService:
         self._send_otp(identifier, purpose=purpose)
 
     def verify_otp(self, identifier: str, otp: str, purpose: str) -> bool:
+        failed_key = self._failed_count_key(identifier)
+        if self._count(failed_key) >= self.MAX_FAILED_VERIFICATIONS_PER_DAY:
+            logger.warning("OTP verify blocked: daily failure cap reached | purpose=%s", purpose)
+            metrics.otp_invalid_attempt()
+            raise OTPRateLimitError(self.FAILED_LIMIT_MESSAGE)
         key = self._otp_key(identifier, purpose)
         raw_record = self._store.get(key)
         logger.info("OTP verify | key=%s found=%s", key, bool(raw_record))
@@ -411,6 +498,7 @@ class OTPService:
             logger.warning("OTP mismatch | key=%s attempt=%d", key, record.attempts + 1)
             record.attempts += 1
             self._store.set(key, record.serialize(), int(self.OTP_TTL))
+            self._bump(failed_key, self.FAILED_WINDOW_SECONDS)
             metrics.otp_invalid_attempt()
             return False
         # Success path: record latency
@@ -426,6 +514,7 @@ class OTPService:
             metrics.otp_resend_success_conversion()
             self._store.delete(resend_flag_key)
         self._store.delete(key)
+        self._store.delete(failed_key)
         return True
 
     def resend_otp(self, identifier: str, purpose: str, deliver_to: str | None = None) -> str:
@@ -471,6 +560,11 @@ class OTPService:
             purpose: 'signup' or 'login'
             deliver_to: Optional delivery address override.
         """
+        send_key = self._send_count_key(identifier)
+        if self._count(send_key) >= self.MAX_SENDS_PER_HOUR:
+            logger.warning("OTP send blocked: hourly cap reached | purpose=%s", purpose)
+            raise OTPRateLimitError(self.SEND_LIMIT_MESSAGE)
+        self._bump(send_key, self.SEND_WINDOW_SECONDS)
         code = self._generate_code()
         now_ts = datetime.now(timezone.utc).timestamp()
         record = OTPRecord(code=code, attempts=0, created_at=now_ts)

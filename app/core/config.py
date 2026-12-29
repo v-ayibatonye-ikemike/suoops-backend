@@ -7,6 +7,8 @@ from typing import Literal
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+MIN_PROD_HSTS_SECONDS = 31_536_000
+
 
 class BaseAppSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
@@ -90,6 +92,16 @@ class BaseAppSettings(BaseSettings):
     WHATSAPP_TEMPLATE_PAYMENT_UPSELL: str | None = None  # Payment-triggered growth nudge (3% model)
     WHATSAPP_TEMPLATE_FEATURE_ANNOUNCEMENT: str | None = None  # One-off product announcement (params: name)
     WHATSAPP_TEMPLATE_LANGUAGE: str = "en"
+
+    @field_validator("ENV", mode="before")
+    @classmethod
+    def normalise_env(cls, v):
+        """Map aliases (e.g. Render's ``ENV=production``) to the canonical names
+        the code compares against ("prod", "dev", "test")."""
+        if v is None:
+            return v
+        value = str(v).strip().lower()
+        return {"production": "prod", "development": "dev", "testing": "test"}.get(value, value)
 
     @field_validator("WHATSAPP_PHONE_NUMBER_ID", mode="before")
     @classmethod
@@ -332,6 +344,8 @@ class BaseAppSettings(BaseSettings):
     LOG_FORMAT: str = "plain"
     SENTRY_DSN: str | None = None
     TELEMETRY_INGEST_KEY: str | None = None  # API key required for telemetry ingestion in prod
+    # Bearer token required to scrape /metrics. Unset in prod => /metrics returns 404.
+    METRICS_TOKEN: str | None = None
 
     # VAT / Tax
     VAT_RATE: float = 7.5  # Nigeria standard VAT rate (percent)
@@ -450,6 +464,10 @@ class BaseAppSettings(BaseSettings):
             "TELEMETRY_INGEST_KEY",  # Require telemetry ingestion key to prevent spoofing
         )
         if self.ENV.lower() == "prod":
+            # A short/zero HSTS max-age in production silently disables HSTS
+            # (and max-age=0 actively un-pins browsers). Enforce at least 1 year.
+            if self.HSTS_SECONDS < MIN_PROD_HSTS_SECONDS:
+                self.HSTS_SECONDS = MIN_PROD_HSTS_SECONDS
             missing = [name for name in required_in_prod if not getattr(self, name)]
             # Detect unchanged insecure defaults
             default_violations: list[str] = []
@@ -517,6 +535,17 @@ _ENV_TO_SETTINGS: dict[str, type[BaseAppSettings]] = {
     "prod": ProdSettings,
     "production": ProdSettings,
 }
+
+
+def hsts_header_value(max_age: int) -> str:
+    """Strict-Transport-Security value; ``preload`` only with a qualifying max-age."""
+    max_age = max(0, int(max_age))
+    if max_age == 0:
+        return "max-age=0"
+    value = f"max-age={max_age}; includeSubDomains"
+    if max_age >= MIN_PROD_HSTS_SECONDS:
+        value += "; preload"
+    return value
 
 
 @lru_cache

@@ -62,3 +62,16 @@ def test_invoice_number_search_preserves_payment_id(db_session):
     rows, total = svc.list_invoices(seller.id, search=f"#{number}", limit=100)
     assert total == 1
     assert rows[0].invoice_id == "INV-NORMAL-PEND"
+
+
+def test_list_can_be_filtered_to_storefront_orders(db_session, client, monkeypatch):
+    from app.api.dependencies import get_data_owner_id
+    from app.api.main import app
+    from app.api.routes_auth import get_current_user_id
+
+    seller = _seed(db_session)
+    for dep in (get_current_user_id, get_data_owner_id):
+        monkeypatch.setitem(app.dependency_overrides, dep, lambda: seller.id)
+    body = client.get("/invoices/", params={"channel": "storefront"}).json()
+    assert [i["invoice_id"] for i in body["items"]] == ["INV-SF-PAID"]
+    assert body["total"] == 1

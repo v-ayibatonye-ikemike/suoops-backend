@@ -220,6 +220,33 @@ def test_me_via_cookie(client, db_session):
     assert r.json()["email"] == "cookie@suoops.com"
 
 
+def test_me_cannot_extend_admin_session_past_absolute_cap(client, db_session):
+    import time
+
+    from app.api.routes_admin_auth import ADMIN_SESSION_MAX_SECONDS
+    from app.core.security import decode_token
+
+    admin = make_admin(db_session, email="capped@suoops.com")
+    stale = int(time.time()) - ADMIN_SESSION_MAX_SECONDS - 60
+    token = create_access_token(subject=f"admin:{admin.id}", expires_minutes=10, auth_time=stale)
+    assert client.get("/admin/auth/me", headers={"Authorization": f"Bearer {token}"}).status_code == 401
+
+    near_end = int(time.time()) - ADMIN_SESSION_MAX_SECONDS + 30 * 60
+    token = create_access_token(subject=f"admin:{admin.id}", expires_minutes=10, auth_time=near_end)
+    r = client.get("/admin/auth/me", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200
+    fresh = decode_token(r.json()["access_token"])
+    assert fresh["auth_time"] == near_end
+    assert fresh["exp"] <= near_end + ADMIN_SESSION_MAX_SECONDS + 1
+
+
+def test_admin_token_on_user_route_is_401_not_500(client, db_session):
+    admin = make_admin(db_session, email="wrongroute@suoops.com")
+    token = create_access_token(subject=f"admin:{admin.id}", expires_minutes=10)
+    r = client.get("/users/me", headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 401
+
+
 # ---------------------------------------------------------------------------
 # Invites
 # ---------------------------------------------------------------------------

@@ -16,7 +16,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_data_owner_id
+from app.api.dependencies import get_data_owner_id, require_admin_role
 from app.api.rate_limit import limiter
 from app.api.routes_auth import get_current_user_id
 from app.core.config import settings
@@ -120,7 +120,7 @@ def _booking_clash(db: Session, owner: models.User, start: datetime, minutes: in
     return len(overlapping) >= (owner.booking_capacity or 1)
 
 
-@router.post("/storefront/requests/log", status_code=201)
+@router.post("/storefront/requests/log", status_code=201, dependencies=[Depends(require_admin_role)])
 def log_order(
     payload: LogOrderIn, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
     db: Annotated[Session, Depends(get_db)],
@@ -226,7 +226,7 @@ def _owned_delivery(db: Session, request_id: int, owner_id: int) -> models.Store
     return row
 
 
-@router.post("/storefront/requests/{request_id}/rider-link")
+@router.post("/storefront/requests/{request_id}/rider-link", dependencies=[Depends(require_admin_role)])
 def create_rider_link(
     request_id: int, payload: RiderLinkIn, response: Response,
     data_owner_id: Annotated[int, Depends(get_data_owner_id)], db: Annotated[Session, Depends(get_db)],
@@ -243,7 +243,9 @@ def create_rider_link(
     return _rider_link_out(row, db.get(models.User, data_owner_id))
 
 
-@router.delete("/storefront/requests/{request_id}/rider-link", status_code=204)
+@router.delete(
+    "/storefront/requests/{request_id}/rider-link", status_code=204, dependencies=[Depends(require_admin_role)]
+)
 def revoke_rider_link(
     request_id: int, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
     db: Annotated[Session, Depends(get_db)],
@@ -329,6 +331,10 @@ def rider_status(
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     if payload.status not in orders.next_statuses(row, invoice):
         raise HTTPException(409, "This delivery can't move to that step. Refresh the page.")
+    # A rider link is a bearer capability; it may start the run but must not close
+    # out an order the buyer hasn't paid for.
+    if payload.status == "completed" and not orders.fully_paid(row, invoice):
+        raise HTTPException(409, "This order isn't paid yet — the seller must confirm payment first.")
     order_ops.advance(db, row, invoice, payload.status, background_tasks, by_rider=True)
     db.commit()
     return {"stage": orders.stage(row, invoice), "sharing": order_ops.can_share_location(row)}
