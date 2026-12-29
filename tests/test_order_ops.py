@@ -125,6 +125,25 @@ def test_rider_link_runs_the_delivery_and_shares_only_the_latest_location(client
     assert client.get(ride).status_code == 404
 
 
+def test_seller_is_told_when_the_rider_marks_the_order_delivered(client, manual_store, monkeypatch):  # noqa: F811
+    from app.services import storefront_orders
+
+    alerts = Mock(return_value=True)
+    monkeypatch.setattr(storefront_orders, "notify_seller", alerts)
+    owner, product, _, _ = manual_store
+    logged = client.post(LOG, json=_order(product.id, rider_name="Musa Bello", rider_phone="08051112222")).json()
+    _invoice(client, client.get(INBOX).json()["items"][0])
+    token = client.post(f"{INBOX}/{logged['id']}/rider-link", json={}).json()["rider_url"].rsplit("/", 1)[1]
+
+    client.post(f"/public/ride/{token}/status", json={"status": "out_for_delivery"})
+    alerts.assert_not_called()
+    client.post(f"/public/ride/{token}/status", json={"status": "completed"})
+    alerts.assert_called_once()
+    email, _phone, subject, message = alerts.call_args.args
+    assert email == owner.email and subject == "Order delivered"
+    assert f"Musa Bello marked order #{logged['id']}" in message and "/dashboard/storefront/orders" in message
+
+
 def test_pickup_orders_cannot_get_a_rider_link(client, manual_store):  # noqa: F811
     _, product, _, _ = manual_store
     body = {**_order(product.id), "fulfilment_method": "pickup"}

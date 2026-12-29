@@ -1519,7 +1519,10 @@ def _price_cart(
     pmap = {p.id: p for p in products}
     from app.services import tickets
 
-    tickets.check_cart(db, pmap)
+    wanted: dict[int, int] = {}
+    for item in payload.items:
+        wanted[item.product_id] = wanted.get(item.product_id, 0) + item.quantity
+    tickets.check_cart(db, pmap, wanted)
 
     lines: list[dict] = []
     total = Decimal("0")
