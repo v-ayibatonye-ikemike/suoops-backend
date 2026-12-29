@@ -164,7 +164,9 @@ class InvoiceCreationMixin:
 
         # A balance invoice's amount is computed from the order below and always meets the minimum.
         below_minimum = Decimal(str(data["amount"])) < MIN_SALE_NAIRA
-        if invoice_type == "revenue" and not data.get("request_balance") and below_minimum:
+        # Job cards and quotes may invoice free or small work; it pays the minimum manual fee from the wallet.
+        small_job = bool(data.get("below_minimum_sale")) and request_id is None and not settle_paid
+        if invoice_type == "revenue" and not data.get("request_balance") and below_minimum and not small_job:
             raise ValueError(f"Minimum sale amount is ₦{MIN_SALE_NAIRA}.")
 
         online = False
@@ -187,6 +189,8 @@ class InvoiceCreationMixin:
                 pending.draft_invoice = None
                 delivery_address = pending.delivery_address
                 reference_photo = None if balance else pending.reference_photo
+            if online and small_job and below_minimum:
+                online = False  # Too small for online checkout: charge the minimum manual fee instead.
             if online:
                 consume_balance = False
         # The fee follows the value invoiced: an amount below the items' total can't shrink it.

@@ -261,7 +261,7 @@ class StoreRequestIn(StoreCart):
     delivery_address: str | None = Field(default=None, min_length=4, max_length=200)
     reference_photo: str | None = Field(default=None, max_length=600_000)
     customer_phone: str | None = Field(default=None, max_length=24)
-    expected_total_kobo: int = Field(gt=0)
+    expected_total_kobo: int = Field(ge=0)  # 0 only for free event registrations
     fulfilment_method: Literal["pickup", "delivery"] | None = None
     needed_by: datetime | None = None
 
@@ -1559,7 +1559,7 @@ def _price_cart(
         )
         total += price * item.quantity
 
-    if total <= 0:
+    if total < 0 or (total == 0 and not free_tickets(db, total, pmap)):
         raise HTTPException(status_code=400, detail="Order total must be greater than zero.")
 
     # Automatic packaging fee: ONE flat pack per order. If the cart contains any
@@ -1680,9 +1680,16 @@ def request_store_invoice(
     from app.utils.feature_gate import MIN_SALE_NAIRA
 
     owner = _lookup_store(db, slug, lock=True)
-    if owner.online_payments_active:
+    # Free registrations are invoiced here even at stores with online checkout.
+    if owner.online_payments_active and payload.expected_total_kobo != 0:
         raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
     lines, total, products = _price_cart(db, owner, payload)
+    if free_tickets(db, total, products):
+        if payload.expected_total_kobo != 0:
+            raise HTTPException(409, "Prices changed. Refresh the store and review your items.")
+        return _register_free(db, owner, payload, lines)
+    if owner.online_payments_active:
+        raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
     is_stay = any(p.fulfilment_type == "stay" for p in products.values())
     if is_stay and payload.needed_by:
         raise HTTPException(422, "Stays use check-in and check-out dates, not a time.")
@@ -1762,6 +1769,83 @@ def request_store_invoice(
         )
     db.commit()
     return {"received": True, "tracking_url": url}
+
+
+def free_tickets(db: Session, total: Decimal, products: dict[int, Product]) -> bool:
+    """A ₦0 cart of event tickets: a free registration, invoiced at ₦0 on the organiser's wallet fee."""
+    from app.services import tickets
+
+    return total == 0 and bool(products) and set(products) <= set(tickets.events_for_products(db, products))
+
+
+FREE_REGISTRATION_PAUSED = (
+    "Registration is paused for now. {store} has been told; please try again later."
+)
+
+
+def _register_free(db: Session, owner: models.User, payload: StoreRequestIn, lines: list[dict]) -> dict:
+    """Free tickets still go through an invoice: a ₦0 invoice to the attendee, settled at once.
+
+    The organiser's wallet pays the minimum invoice fee when it is created; the paid
+    invoice issues the tickets and sends the attendee their receipt and tickets.
+    """
+    from app.core.exceptions import InvoiceBalanceExhaustedError
+    from app.services.invoice_service import build_invoice_service
+
+    store_name = owner.business_name or owner.name or "The organiser"
+    email = (payload.customer_email or "").lower() or None
+    from sqlalchemy import or_
+
+    phones = [c for c in (payload.customer_phone, (payload.customer_phone or "").lstrip("+") or None) if c]
+    same_attendee = [models.Customer.phone.in_(phones)] if phones else []
+    if email:
+        same_attendee.append(func.lower(models.Customer.email) == email)
+    already = (
+        db.query(models.Invoice.invoice_id)
+        .join(models.Customer, models.Customer.id == models.Invoice.customer_id)
+        .join(models.InvoiceLine, models.InvoiceLine.invoice_id == models.Invoice.id)
+        .filter(
+            models.Invoice.issuer_id == owner.id, models.Invoice.invoice_type == "revenue",
+            models.Invoice.status == "paid", models.Invoice.amount == 0,
+            models.InvoiceLine.product_id.in_([line["product_id"] for line in lines]),
+            or_(*same_attendee),
+        )
+        .first()
+    )
+    if already:
+        raise HTTPException(409, "You're already registered. Your tickets were sent with your receipt.")
+    svc = build_invoice_service(db, owner.id)
+    try:
+        invoice = svc.create_invoice(issuer_id=owner.id, data={
+            "invoice_type": "revenue", "customer_name": payload.customer_name,
+            "customer_phone": payload.customer_phone or None, "customer_email": payload.customer_email,
+            "amount": Decimal("0"), "below_minimum_sale": True, "queue_whatsapp_delivery": False,
+            "lines": [{**line, "unit_price": Decimal("0")} for line in lines],
+        })
+    except InvoiceBalanceExhaustedError:
+        db.rollback()
+        _report_paused_registration(owner)
+        raise HTTPException(409, FREE_REGISTRATION_PAUSED.format(store=store_name)) from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    svc.update_status(owner.id, invoice.invoice_id, "paid")
+    return {"received": True, "registered": True, "invoice_id": invoice.invoice_id}
+
+
+def _report_paused_registration(owner: models.User) -> None:
+    """Tell the organiser (at most every 6 hours) that an empty wallet is turning attendees away."""
+    try:
+        from app.db.redis_client import get_redis_client
+
+        if not get_redis_client().set(f"tickets:free-paused:{owner.id}", "1", nx=True, ex=6 * 3600):
+            return
+    except Exception:  # noqa: BLE001 - fail open: telling the organiser matters more than a duplicate
+        pass
+    orders.notify_seller(
+        owner.email, owner.phone if owner.phone_verified else None, "Top up to keep free registrations open",
+        "Someone tried to register for your free event, but your wallet can't cover the ₦50 invoice fee. "
+        f"Top up your wallet so registrations can continue:\n{settings.FRONTEND_URL.rstrip('/')}/dashboard/billing",
+    )
 
 
 @public_router.get("/store/{slug}/slots")
@@ -2355,6 +2439,8 @@ async def create_store_order(
     # inflated by our fee. Buyer's total charge = goods + service fee + delivery.
     from app.utils.feature_gate import MIN_SALE_NAIRA, platform_fee_kobo
 
+    if free_tickets(db, total, pmap):
+        raise HTTPException(409, "These tickets are free. Register for them instead of checking out.")
     if total < MIN_SALE_NAIRA:
         raise HTTPException(status_code=422, detail=f"Minimum order before fees and delivery is ₦{MIN_SALE_NAIRA}.")
     service_fee_kobo = platform_fee_kobo(total)

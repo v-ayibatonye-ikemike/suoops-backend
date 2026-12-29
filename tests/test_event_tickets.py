@@ -294,3 +294,59 @@ def test_stale_order_with_seats_left_is_re_held_when_paying_starts(client, db_se
     blocked = client.post(REQUESTS, json=payload)  # 2 wanted, only 1 left now the order is held again
     assert blocked.status_code == 409 and "only 1 ticket(s) left" in blocked.json()["detail"]
     assert client.post(f"/public/invoices/{stale_id}/confirm-transfer").status_code == 200
+
+
+def test_free_registration_is_a_zero_invoice_paid_by_the_organisers_fee(client, db_session, manual_store):  # noqa: F811
+    owner, product, payload, notify = manual_store
+    product.selling_price = 0
+    db_session.commit()
+    _make_event(client, product.id)
+    free = {**payload, "expected_total_kobo": 0}
+    owner.wallet_balance_kobo = 0
+    db_session.commit()
+    notify.reset_mock()
+    paused = client.post(REQUESTS, json=free)
+    assert paused.status_code == 409 and "Registration is paused" in paused.json()["detail"]
+    assert db_session.query(models.Invoice).count() == 0 and db_session.query(EventTicket).count() == 0
+    assert any("Top up" in str(call) for call in notify.call_args_list)
+
+    owner.wallet_balance_kobo = 20_000
+    db_session.commit()
+    registered = client.post(REQUESTS, json=free)
+    assert registered.status_code == 201, registered.text
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=registered.json()["invoice_id"]).one()
+    assert invoice.amount == 0 and invoice.status == "paid" and invoice.platform_fee_kobo == 5_000
+    db_session.refresh(owner)
+    assert owner.wallet_balance_kobo == 15_000
+    assert db_session.query(EventTicket).filter_by(invoice_id=invoice.id).count() == 2
+    assert any("/ticket/" in str(call) for call in notify.call_args_list)
+    assert db_session.query(models.StorefrontRequest).count() == 0
+
+    again = client.post(REQUESTS, json=free)
+    assert again.status_code == 409 and "already registered" in again.json()["detail"]
+    db_session.refresh(owner)
+    assert owner.wallet_balance_kobo == 15_000
+
+
+def test_free_items_that_are_not_tickets_keep_the_minimum_sale(client, db_session, manual_store):  # noqa: F811
+    _, product, payload, _ = manual_store
+    product.selling_price = 0
+    db_session.commit()
+    response = client.post(REQUESTS, json={**payload, "expected_total_kobo": 0})
+    assert response.status_code == 400 and "greater than zero" in response.json()["detail"]
+
+
+def test_online_store_free_registration_pays_the_wallet_fee_not_checkout(client, db_session, manual_store):  # noqa: F811
+    owner, product, payload, _ = manual_store
+    product.selling_price = 0
+    owner.online_terms_v1_at = models.utcnow()
+    owner.paystack_subaccount_active, owner.paystack_subaccount_code = True, "ACCT_test"
+    db_session.commit()
+    _make_event(client, product.id)
+    assert owner.online_payments_active
+    registered = client.post(REQUESTS, json={**payload, "expected_total_kobo": 0})
+    assert registered.status_code == 201, registered.text
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=registered.json()["invoice_id"]).one()
+    assert invoice.status == "paid" and invoice.platform_fee_kobo == 5_000 and invoice.online_fee_kobo is None
+    db_session.refresh(owner)
+    assert owner.wallet_balance_kobo == 15_000
