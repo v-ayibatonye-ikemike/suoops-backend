@@ -74,6 +74,7 @@ def upgrade() -> None:
         sa.Column("created_at", _TS, server_default=sa.func.now(), nullable=False),
         sa.Column("held_at", _TS, nullable=False),
         sa.Column("secured_at", _TS, nullable=True),
+        sa.Column("overbooked_at", _TS, nullable=True),
         sa.Column("caution_status", sa.String(16), nullable=True),
         sa.Column("caution_deducted", sa.Numeric(18, 2), nullable=True),
         sa.Column("caution_reason", sa.String(300), nullable=True),

@@ -7,6 +7,7 @@ work without an enabled storefront.
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -28,6 +29,7 @@ from app.services import storefront_orders as orders
 
 router = APIRouter()
 public_router = APIRouter()
+logger = logging.getLogger(__name__)
 
 _ONE_LINE = r"^[^\r\n]+$"
 
@@ -205,7 +207,19 @@ def log_order(
             raise HTTPException(exc.status, str(exc)) from exc
         booking.nights_total = Decimal(lines[0]["unit_price"]) * stay_quote.units
     db.commit()
+    if stay_quote and payload.confirmed:
+        _queue_checkin_pack(booking.id)
     return {**_request_out(row), "warnings": warnings}
+
+
+def _queue_checkin_pack(booking_id: int) -> None:
+    """A confirmed host-logged stay is secured now: send the guest's check-in pack."""
+    try:
+        from app.workers.tasks.stay_tasks import send_checkin_pack
+
+        send_checkin_pack.delay(booking_id)
+    except Exception:  # noqa: BLE001 - the automation sweep sends it otherwise
+        logger.warning("Could not queue check-in pack for stay booking %s", booking_id)
 
 
 def _stay_quote(payload: LogOrderIn, products: dict[int, Product]):

@@ -140,10 +140,36 @@ def settle_caution(booking_id: int, payload: CautionIn, owner_id: OwnerId, db: D
 
 @router.post("/bookings/{booking_id}/cancel", dependencies=ADMIN)
 def cancel_booking(booking_id: int, owner_id: OwnerId, db: Db) -> dict:
-    """Release the booking's dates. Refund any payment yourself; cancel its invoice if unpaid."""
+    """Release the dates and cancel its unpaid invoices (and an uninvoiced request). Refund payments yourself."""
     booking = _booking(db, owner_id, booking_id, lock=True)
-    stays.cancel(db, booking)
+    if booking.status == "cancelled":
+        raise HTTPException(409, "This booking is already cancelled.")
+    try:
+        stays.cancel(db, booking)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(409, str(exc)) from exc
     db.commit()
+    request = booking.request
+    return stays.booking_out(booking, request, request.invoice if request else None, booking.product)
+
+
+@router.post("/bookings/{booking_id}/resolve-overbooking", dependencies=ADMIN)
+def resolve_overbooking(booking_id: int, owner_id: OwnerId, db: Db) -> dict:
+    """After freeing the clashing dates, confirm a double-booked stay; the guest then gets the check-in pack."""
+    booking = _booking(db, owner_id, booking_id, lock=True)
+    try:
+        stays.resolve_overbooking(db, booking)
+    except stays.StayError as exc:
+        db.rollback()
+        _raise(exc)
+    db.commit()
+    try:
+        from app.workers.tasks.stay_tasks import send_checkin_pack
+
+        send_checkin_pack.delay(booking.id)
+    except Exception:  # noqa: BLE001 - the automation sweep sends it otherwise
+        pass
     request = booking.request
     return stays.booking_out(booking, request, request.invoice if request else None, booking.product)
 
@@ -356,11 +382,14 @@ def booking_out_public(booking: StayBooking, request: StorefrontRequest, invoice
     """The guest's view on their tracking page; the address appears only once secured."""
     product = booking.product
     state = stays.booking_state(booking, request, invoice)
-    secured = state == "secured"
+    overbooked = booking.overbooked_at is not None
+    secured = state == "secured" and not overbooked
     return {
         "unit_name": product.name if product else None, "check_in": booking.check_in.isoformat(),
         "check_out": booking.check_out.isoformat(), "nights": (booking.check_out - booking.check_in).days,
         "guests": booking.guests, "units": booking.units, "state": state,
+        # Paid after the hold lapsed and the dates were taken: the host is sorting it out.
+        "overbooked": overbooked,
         "hold_expires_at": (
             (stays._aware(booking.held_at) + stays.STAY_HOLD).isoformat() if state == "held" else None
         ),

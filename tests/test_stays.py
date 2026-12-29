@@ -4,6 +4,7 @@ from decimal import Decimal
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from fastapi import HTTPException
 
 from app.api.dependencies import get_data_owner_id
 from app.api.main import app
@@ -14,6 +15,7 @@ from app.models.stay_models import StayBlock, StayBooking, StayCalendarSource
 from app.models.team_models import Team, TeamMember
 from app.services import business_niche, stay_automation, stay_calendar, stays
 from app.services.tax_reporting.computations import compute_revenue_by_date_range
+from app.services.tax_reporting.reporting_service import TaxReportingService
 from tests.test_storefront_checkout_safety import manual_store  # noqa: F401
 
 REQUESTS = "/public/store/teststore/requests"
@@ -333,7 +335,11 @@ def test_team_members_cannot_use_stay_write_routes(client, db_session, stay_stor
     assert client.get("/stays/units").status_code == 200  # read-only still works
 
 
-def test_seller_logs_a_stay_with_clash_checks(client, db_session, stay_store):
+def test_seller_logs_a_stay_with_clash_checks(client, db_session, stay_store, monkeypatch):
+    from app.workers.tasks import stay_tasks
+
+    queued = []
+    monkeypatch.setattr(stay_tasks.send_checkin_pack, "delay", queued.append)
     owner, unit, _, _ = stay_store
     monday = _monday()
     body = {
@@ -348,6 +354,7 @@ def test_seller_logs_a_stay_with_clash_checks(client, db_session, stay_store):
     assert logged.json()["amount"] == "115000.00"  # 1 night below min_nights is allowed for the host
     booking = db_session.query(StayBooking).one()
     assert booking.source == "seller" and booking.secured_at and booking.nights_total == Decimal("90000")
+    assert queued == [booking.id]  # a confirmed booking gets its check-in pack right away
     clash = client.post("/inventory/storefront/requests/log", json=body | {"customer_name": "Second"})
     assert clash.status_code == 409
     assert client.post("/inventory/storefront/requests/log", json={
@@ -368,6 +375,9 @@ def test_caution_fee_is_not_revenue_until_kept(client, db_session, stay_store, m
     today = dt.date.today()
     window = (today - dt.timedelta(days=1), today + dt.timedelta(days=1))
     assert compute_revenue_by_date_range(db_session, owner.id, *window) == Decimal("105000")  # 125k − 20k caution
+    paid_at = db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).one().created_at
+    levy_profit = TaxReportingService(db_session).compute_assessable_profit(owner.id, paid_at.year, paid_at.month)
+    assert levy_profit == Decimal("105000")  # the development levy's profit excludes the caution too
 
     booking = db_session.query(StayBooking).one()
     bad = client.post(f"/stays/bookings/{booking.id}/caution", json={"status": "partly_refunded",
@@ -649,3 +659,114 @@ def test_on_invoice_paid_never_blocks_a_payment(db_session, monkeypatch):
 def test_hold_for_payment_is_a_no_op_for_other_invoices(db_session):
     invoice = models.Invoice(invoice_id="PLAIN", issuer_id=1, amount=1, status="pending")
     stays.hold_for_payment(db_session, invoice)  # no booking: nothing to check, no exception
+
+
+# ── Late payments, host cancellations and sweep hygiene ───────────────────────
+
+
+def test_late_payment_for_taken_dates_is_flagged_not_double_booked(client, db_session, stay_store, monkeypatch):
+    from app.workers.tasks import stay_tasks
+
+    owner, unit, _, _ = stay_store
+    guest_msgs, host_msgs = [], []
+    monkeypatch.setattr(stay_automation, "notify_guest", lambda req, own, msg, summary: guest_msgs.append(msg) or True)
+    monkeypatch.setattr(stay_automation, "notify_host", lambda own, subject, msg: host_msgs.append(subject) or True)
+    monkeypatch.setattr(stay_tasks.send_checkin_pack, "delay",
+                        lambda booking_id: db_session.expire_all() or stay_automation.send_checkin_pack(
+                            db_session, booking_id))
+    monday = _monday()
+    ci, co = monday, monday + dt.timedelta(days=2)
+    url = client.post(REQUESTS, json=_request_payload(unit, ci, co)).json()["tracking_url"]
+    invoice_id = _invoice(client, monkeypatch, _request_id(db_session)).json()["invoice_id"]
+    booking = db_session.query(StayBooking).one()
+    booking.held_at = stays.utcnow() - stays.STAY_HOLD - dt.timedelta(minutes=1)
+    db_session.commit()
+    other, _ = stays.reserve(db_session, owner, unit, ci, co, 2, source="seller", secured=True)
+    other.checkin_pack_sent_at = stays.utcnow()
+    db_session.commit()
+
+    # The host confirms a slow transfer after the hold lapsed: payment kept, booking flagged.
+    assert client.patch(f"/invoices/{invoice_id}", json={"status": "paid"}).status_code == 200
+    db_session.expire_all()
+    booking = db_session.get(StayBooking, booking.id)
+    assert booking.secured_at and booking.overbooked_at and booking.checkin_pack_sent_at is None
+    assert host_msgs == ["Action needed: double booking"] and guest_msgs == []
+    assert client.get(f"/stays/bookings/{booking.id}").json()["overbooked"] is True
+    tracked = client.get("/public/orders/" + url.rsplit("/", 1)[1]).json()["stay"]
+    assert tracked["overbooked"] is True and tracked["address"] is None
+    stay_automation.run(db_session, stays.utcnow())
+    assert guest_msgs == []  # the sweep doesn't send the address either
+
+    resolve = f"/stays/bookings/{booking.id}/resolve-overbooking"
+    assert client.post(resolve).status_code == 409
+    assert client.post(f"/stays/bookings/{other.id}/cancel").status_code == 200
+    resolved = client.post(resolve)
+    assert resolved.status_code == 200 and resolved.json()["overbooked"] is False
+    assert len(guest_msgs) == 1 and "12 Secret Close" in guest_msgs[0]
+
+
+def test_host_cancelling_closes_the_unpaid_invoice(client, db_session, stay_store, monkeypatch):
+    _, unit, _, _ = stay_store
+    monday = _monday()
+    payload = _request_payload(unit, monday, monday + dt.timedelta(days=2))
+    url = client.post(REQUESTS, json=payload).json()["tracking_url"]
+    invoice_id = _invoice(client, monkeypatch, _request_id(db_session)).json()["invoice_id"]
+    booking = db_session.query(StayBooking).one()
+    token = url.rsplit("/", 1)[1]
+    assert client.get("/public/orders/" + token).json()["pay_url"]
+
+    cancelled = client.post(f"/stays/bookings/{booking.id}/cancel")
+    assert cancelled.status_code == 200 and cancelled.json()["state"] == "cancelled"
+    db_session.expire_all()
+    assert db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).one().status == "cancelled"
+    tracked = client.get("/public/orders/" + token).json()
+    assert tracked["pay_url"] is None and tracked["stay"]["state"] == "cancelled"
+    assert client.post(f"/stays/bookings/{booking.id}/cancel").status_code == 409
+
+
+def test_payment_start_refuses_a_cancelled_booking(db_session, stay_store):
+    owner, unit, _, _ = stay_store
+    monday = _monday()
+    request = models.StorefrontRequest(user_id=owner.id, customer_name="G", amount=1, lines=[], status="invoiced")
+    invoice = models.Invoice(invoice_id="STAY-CXL", issuer_id=owner.id,
+                             customer=models.Customer(name="Guest"), amount=Decimal("125000"), status="pending")
+    db_session.add_all([request, invoice])
+    db_session.flush()
+    request.invoice_id = invoice.id
+    booking, _ = stays.reserve(db_session, owner, unit, monday, monday + dt.timedelta(days=2), 2, request=request)
+    booking.status = "cancelled"
+    db_session.commit()
+    with pytest.raises(HTTPException) as refused:
+        stays.hold_for_payment(db_session, invoice)
+    assert refused.value.status_code == 409 and refused.value.detail == stays.BOOKING_CLOSED
+
+
+def test_dead_bookings_cannot_starve_the_checkin_pack_sweep(db_session, stay_store, monkeypatch):
+    owner, unit, _, _ = stay_store
+    guest_msgs = []
+    monkeypatch.setattr(stay_automation, "notify_guest", lambda req, own, msg, summary: guest_msgs.append(msg) or True)
+    monkeypatch.setattr(stay_automation, "BATCH", 2)
+    unit.units_available = 10
+    db_session.commit()
+    monday = _monday()
+    long_ago = stays.utcnow() - dt.timedelta(days=30)
+    past = stays.lagos_today(long_ago) + dt.timedelta(days=1)
+    for i in range(3):  # unpaid, abandoned holds with lower ids than the paid booking
+        request = models.StorefrontRequest(user_id=owner.id, customer_name=f"G{i}", amount=1, lines=[],
+                                           status="declined" if i == 0 else "pending")
+        db_session.add(request)
+        db_session.flush()
+        stays.reserve(db_session, owner, unit, past if i == 1 else monday, (past if i == 1 else monday)
+                      + dt.timedelta(days=2), 2, request=request, now=long_ago)
+    db_session.commit()
+    paid, _ = stays.reserve(db_session, owner, unit, monday, monday + dt.timedelta(days=2), 2,
+                            source="seller", secured=True)
+    db_session.commit()
+
+    stats = stay_automation.run(db_session, stays.utcnow())
+    assert stats["checkin_packs"] == 1 and len(guest_msgs) == 1
+    db_session.refresh(paid)
+    assert paid.checkin_pack_sent_at
+    statuses = [b.status for b in db_session.query(StayBooking).order_by(StayBooking.id)]
+    # Declined → cancelled, past-check-in hold → expired; the future unpaid hold stays active.
+    assert statuses == ["cancelled", "expired", "active", "active"]

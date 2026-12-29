@@ -12,7 +12,7 @@ import datetime as dt
 import logging
 from decimal import Decimal
 
-from sqlalchemy import update
+from sqlalchemy import or_, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -148,7 +148,7 @@ def send_checkin_pack(db: Session, booking_id: int, now: dt.datetime | None = No
     """Send the check-in pack once, only for a secured booking."""
     now = now or stays.utcnow()
     booking = db.get(StayBooking, booking_id)
-    if booking is None or booking.status != "active" or booking.secured_at is None:
+    if booking is None or booking.status != "active" or booking.secured_at is None or booking.overbooked_at:
         return False
     if booking.check_out < stays.lagos_today(now) or not _claim(db, booking.id, "checkin_pack_sent_at", now):
         return False
@@ -191,7 +191,9 @@ def run(db: Session, now: dt.datetime | None = None) -> dict[str, int]:
         return owners[booking.user_id]
 
     def secured(booking, request, invoice) -> bool:
-        return stays.booking_state(booking, request, invoice, now) == "secured"
+        return booking.overbooked_at is None and stays.booking_state(booking, request, invoice, now) == "secured"
+
+    stays.close_abandoned(db, now)
 
     # Unpaid hold about to lapse: one reminder with the pay link.
     lapse_from = now - stays.STAY_HOLD
@@ -215,15 +217,16 @@ def run(db: Session, now: dt.datetime | None = None) -> dict[str, int]:
         stats["hold_reminders"] += 1
 
     # Secured but the pack wasn't sent (e.g. the queue was down at payment time).
+    # Narrowed in SQL to secured or paid bookings so unpaid ones can never fill the batch.
     for booking, request, invoice in _candidates(
-        db, StayBooking.checkin_pack_sent_at.is_(None), StayBooking.check_out >= today,
+        db, StayBooking.checkin_pack_sent_at.is_(None), StayBooking.overbooked_at.is_(None),
+        StayBooking.check_out >= today,
+        or_(StayBooking.secured_at.isnot(None), Invoice.status == "paid"),
+        or_(StorefrontRequest.id.is_(None), StorefrontRequest.status.in_(("pending", "invoiced"))),
     ):
         if secured(booking, request, invoice):
-            if booking.secured_at is None:
-                booking.secured_at = now
-                if booking.caution_fee and booking.caution_status is None:
-                    booking.caution_status = "held"
-                db.commit()
+            if booking.secured_at is None and invoice is not None:
+                stays.secure(db, invoice, now)
             if send_checkin_pack(db, booking.id, now):
                 stats["checkin_packs"] += 1
 

@@ -44,7 +44,8 @@ class StayBooking(Base):
     nights_total: Mapped[Decimal] = mapped_column(Numeric(18, 2))
     cleaning_fee: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=0)
     caution_fee: Mapped[Decimal] = mapped_column(Numeric(18, 2), default=0)
-    # "active" holds dates while held/secured; "cancelled" releases them.
+    # "active" holds dates while held/secured; "cancelled" (host, declined or cancelled invoice)
+    # and "expired" (unpaid hold whose check-in passed) release them and leave the sweeps.
     status: Mapped[str] = mapped_column(String(12), default="active", server_default="active")
     # "store" (guest booked on the storefront) or "seller" (logged from a DM/call).
     source: Mapped[str] = mapped_column(String(10), default="store", server_default="store")
@@ -54,6 +55,9 @@ class StayBooking(Base):
     # Set once the payment the seller requires (full or deposit) is confirmed, or when
     # the seller logs a confirmed booking. Secured bookings hold dates indefinitely.
     secured_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set when a payment landed after the hold lapsed and the dates had been taken meanwhile.
+    # The payment is kept; the host must resolve it before the guest gets the address.
+    overbooked_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     # Caution fee: held -> refunded | partly_refunded | kept. None when no caution fee.
     caution_status: Mapped[str | None] = mapped_column(String(16))
     caution_deducted: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))

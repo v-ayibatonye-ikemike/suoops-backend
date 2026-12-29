@@ -52,6 +52,11 @@ DATES_GONE_BEFORE_TRANSFER = (
     "Please don't send a transfer; if you already did, contact the host for a refund."
 )
 NOT_AVAILABLE = "Those dates are not available. Choose other dates."
+BOOKING_CLOSED = (
+    "This booking was cancelled by the host, so it can't be paid. "
+    "Please don't send a transfer; if you already did, contact the host."
+)
+BOOKING_PASSED = "This booking's check-in date has passed, so it can't be paid. Contact the host to book again."
 
 
 class StayError(ValueError):
@@ -221,6 +226,8 @@ def booking_state(
     """cancelled | secured | awaiting_confirmation | held | expired."""
     if booking.status == "cancelled":
         return "cancelled"
+    if booking.status == "expired":
+        return "expired"
     if request is not None and request.status not in ("pending", "invoiced"):
         return "cancelled"
     if invoice is not None and invoice.status in ("cancelled", "refunded"):
@@ -354,8 +361,12 @@ def hold_for_payment(
     if invoice.status != "pending" or getattr(invoice, "invoice_type", "revenue") != "revenue":
         return
     booking, request = _booking_for_invoice(db, invoice)
-    if booking is None or booking.status != "active" or booking.secured_at is not None:
+    if booking is None or booking.secured_at is not None:
         return
+    if booking.status != "active":
+        if commit:
+            db.rollback()
+        raise HTTPException(409, BOOKING_CLOSED if booking.status == "cancelled" else BOOKING_PASSED)
     now = now or utcnow()
     product = lock_product(db, booking.user_id, booking.product_id)
     db.refresh(booking)
@@ -427,23 +438,77 @@ def on_request_invoiced(db: Session, request: StorefrontRequest, invoice: Invoic
 
 
 def secure(db: Session, invoice: Invoice, now: dt.datetime | None = None) -> StayBooking | None:
-    """Mark the booking secured once its first invoice (full or deposit) is paid. Idempotent."""
+    """Mark the booking secured once its first invoice (full or deposit) is paid. Idempotent.
+
+    A payment can land after the hold lapsed (a slow transfer the host confirms later, a
+    webhook retry). Re-check the dates under the unit lock: the payment is always kept, but
+    if someone else took the nights meanwhile the booking is flagged ``overbooked_at`` and
+    the host is told straight away, instead of silently double-booking the unit.
+    """
     booking, _ = _booking_for_invoice(db, invoice)
     if booking is None or invoice.status != "paid" or booking.status != "active":
         return None
     if booking.secured_at is None:
-        booking.secured_at = now or utcnow()
+        now = now or utcnow()
+        product = lock_product(db, booking.user_id, booking.product_id)
+        db.refresh(booking)
+        if booking.secured_at is not None:
+            return booking
+        clash = product is None or not is_available(
+            db, product, booking.check_in, booking.check_out, booking.units, now, exclude_booking_id=booking.id,
+        )
+        booking.secured_at = now
         if booking.caution_fee and booking.caution_status is None:
             booking.caution_status = "held"
+        if clash:
+            booking.overbooked_at = now
         db.commit()
+        if clash:
+            _alert_overbooked(db, booking)
     return booking
+
+
+def _alert_overbooked(db: Session, booking: StayBooking) -> None:
+    try:
+        from app.services import stay_automation
+
+        request = booking.request
+        guest = request.customer_name if request is not None else "A guest"
+        product = booking.product
+        stay_automation.notify_host(
+            db.get(User, booking.user_id), "Action needed: double booking",
+            f"{guest} paid for {product.name if product else 'a unit'} "
+            f"({date_label(booking.check_in, booking.check_out)}) after their 2-hour hold ended, and those "
+            "dates were taken meanwhile. The payment is recorded but the guest has NOT been sent the address. "
+            "Free the dates and confirm the booking, or cancel it and refund the guest:\n"
+            f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/stays/bookings/{booking.id}",
+        )
+    except Exception:  # noqa: BLE001 - the booking page and calendar still show the flag
+        logger.exception("Could not alert host about overbooked stay booking %s", booking.id)
+
+
+def resolve_overbooking(db: Session, booking: StayBooking, now: dt.datetime | None = None) -> None:
+    """Host freed the clashing dates: clear the flag (checked again under the unit lock)."""
+    if booking.overbooked_at is None:
+        raise StayError("This booking isn't double-booked.", 400)
+    if booking.status != "active":
+        raise StayError("This booking was cancelled.", 400)
+    product = lock_product(db, booking.user_id, booking.product_id)
+    if product is None or not is_available(
+        db, product, booking.check_in, booking.check_out, booking.units, now, exclude_booking_id=booking.id,
+    ):
+        raise StayError(
+            "Those dates still clash with another booking or block. Cancel or move it first, "
+            "or cancel this booking and refund the guest.", 409,
+        )
+    booking.overbooked_at = None
 
 
 def on_invoice_paid(db: Session, invoice: Invoice) -> None:
     """Payment hook: secure the booking and send the guest's check-in pack. Never raises."""
     try:
         booking = secure(db, invoice)
-        if booking is not None and booking.checkin_pack_sent_at is None:
+        if booking is not None and booking.checkin_pack_sent_at is None and booking.overbooked_at is None:
             try:
                 from app.workers.tasks.stay_tasks import send_checkin_pack
 
@@ -501,7 +566,63 @@ def settle_caution(
 
 
 def cancel(db: Session, booking: StayBooking) -> None:
+    """Release the dates and close what the guest could still pay (paid invoices stay: refund them).
+
+    Raises ``ValueError`` when an online checkout is unresolved and can't be cancelled.
+    """
+    from app.services.invoice_service import build_invoice_service
+
+    request = booking.request
+    if request is not None:
+        if request.status == "pending":
+            request.status = "declined"
+        svc = None
+        for invoice in (request.balance_invoice, request.invoice):
+            if invoice is not None and invoice.status in ("pending", "awaiting_confirmation"):
+                svc = svc or build_invoice_service(db)
+                svc.update_status(booking.user_id, invoice.invoice_id, "cancelled")
     booking.status = "cancelled"
+
+
+def close_abandoned(db: Session, now: dt.datetime | None = None, limit: int = 2000) -> int:
+    """Take dead bookings out of ``active`` so sweeps never page through them.
+
+    Unsecured bookings whose request was declined or whose invoice was cancelled become
+    ``cancelled``; unsecured holds whose check-in date has passed become ``expired``.
+    Availability is computed either way; this only keeps the active set small.
+    """
+    from sqlalchemy import or_
+
+    today = lagos_today(now)
+    rows = (
+        db.query(StayBooking, StorefrontRequest, Invoice)
+        .outerjoin(StorefrontRequest, StorefrontRequest.id == StayBooking.request_id)
+        .outerjoin(Invoice, Invoice.id == StorefrontRequest.invoice_id)
+        .filter(
+            StayBooking.status == "active", StayBooking.secured_at.is_(None),
+            or_(
+                StayBooking.check_in < today,
+                StorefrontRequest.status.notin_(("pending", "invoiced")),
+                Invoice.status.in_(("cancelled", "refunded")),
+            ),
+        )
+        .order_by(StayBooking.id)
+        .limit(limit)
+        .all()
+    )
+    closed = 0
+    for booking, request, invoice in rows:
+        state = booking_state(booking, request, invoice, now)
+        if state == "cancelled":
+            booking.status = "cancelled"
+        elif state == "expired" and booking.check_in < today:
+            booking.status = "expired"
+        else:
+            continue
+        closed += 1
+    if closed:
+        db.commit()
+    return closed
 
 
 # ── Owner views ───────────────────────────────────────────────────────────────
@@ -533,6 +654,7 @@ def booking_out(
         "caution_fee": str(booking.caution_fee or 0), "caution_status": booking.caution_status,
         "caution_deducted": None if booking.caution_deducted is None else str(booking.caution_deducted),
         "caution_reason": booking.caution_reason,
+        "overbooked": booking.overbooked_at is not None,
         "hold_expires_at": (
             (_aware(booking.held_at or booking.created_at) + STAY_HOLD).isoformat() if state == "held" else None
         ),
