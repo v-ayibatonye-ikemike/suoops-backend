@@ -274,6 +274,12 @@ def build_board(
             DeliveryCash.user_id == owner_id, DeliveryCash.request_id.in_([r.id for r in rows] or [0]),
         )
     }
+    keys = {c.fee_invoice_key for c in cash.values() if c.fee_invoice_key}
+    billed = {
+        key for key, status in db.query(Invoice.source_message_key, Invoice.status).filter(
+            Invoice.issuer_id == owner_id, Invoice.source_message_key.in_(keys),
+        ) if status != "cancelled"
+    } if keys else set()
     items: list[dict] = []
     for row in rows:
         card = cards.get(("order", row.id))
@@ -284,6 +290,15 @@ def build_board(
         stage = order_stage(row, card)
         days = days_left(row.needed_by, today)
         delivery_cash = cash.get(row.id)
+        merchant_id = delivery_cash.merchant_id if delivery_cash else None
+        # Every sale goes through a SuoOps invoice: an order request still needs one, and a
+        # delivered merchant job's fee needs to be on the merchant's invoice.
+        invoice_needed = None
+        if row.status == "pending":
+            invoice_needed = "order"
+        elif (orders.is_merchant_job(row) and merchant_id and stage == "done"
+              and delivery_cash.fee_invoice_key not in billed):
+            invoice_needed = "merchant_fee"
         items.append({
             "key": f"order:{row.id}", "kind": "order", "id": row.id,
             "title": row.customer_name or f"Order #{row.id}",
@@ -299,6 +314,7 @@ def build_board(
             "cod": bool(delivery_cash and delivery_cash.cod_amount is not None),
             "moves": order_moves(row, invoice, stage),
             "blocked_reason": "Send the invoice first." if row.status == "pending" else None,
+            "invoice_needed": invoice_needed, "merchant_id": merchant_id,
             "assignee": people.get(assignee_id) if assignee_id else None,
             "members": None,
         })
@@ -345,7 +361,7 @@ def build_board(
                 "part_paid" if stats["paid"] else "unpaid"),
             "cod": False,
             "moves": [s for s in STAGES if s != stage],
-            "blocked_reason": None,
+            "blocked_reason": None, "invoice_needed": None, "merchant_id": None,
             "assignee": people.get(assignee_id) if assignee_id else None,
             "members": {**stats, "list": members[:200]},
         })

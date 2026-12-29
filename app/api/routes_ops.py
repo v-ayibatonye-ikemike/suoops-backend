@@ -131,13 +131,15 @@ class CodIn(BaseModel):
 
 @router.put("/deliveries/{request_id}/cod", dependencies=Admin)
 @limiter.limit("30/hour")
-def put_cod(request: Request, request_id: int, payload: CodIn, owner_id: Owner, db: Db) -> dict:
+def put_cod(
+    request: Request, request_id: int, payload: CodIn, background_tasks: BackgroundTasks, owner_id: Owner, db: Db,
+) -> dict:
     """Cash on delivery (amount defaults to what's still owed) and/or a delivery code for the receiver."""
     if not payload.cod and not payload.require_code:
         raise HTTPException(422, "Choose cash on delivery, a delivery code, or both.")
     try:
         return cod.set_cod(db, owner_id, request_id, amount=payload.amount, cod=payload.cod,
-                           require_code=payload.require_code)
+                           require_code=payload.require_code, background_tasks=background_tasks)
     except BoardError as exc:
         raise _fail(exc) from exc
 
@@ -213,6 +215,7 @@ class MerchantIn(BaseModel):
     email: EmailStr | None = None
     pickup_address: str | None = Field(default=None, max_length=200, pattern=_ONE_LINE)
     default_fee: Decimal | None = Field(default=None, ge=0, le=10_000_000, decimal_places=2)
+    auto_invoice: bool = False
 
     @field_validator("phone")
     @classmethod
@@ -227,11 +230,13 @@ class MerchantIn(BaseModel):
 
 class MerchantPatch(MerchantIn):
     name: str | None = Field(default=None, min_length=1, max_length=120, pattern=_ONE_LINE)
+    auto_invoice: bool | None = None
 
 
 @router.get("/merchants")
 def get_merchants(owner_id: Owner, db: Db) -> dict:
-    return {"merchants": cod.list_merchants(db, owner_id)}
+    # Merchant fee invoices are normal SuoOps invoices: each one pays at least this fee.
+    return {"merchants": cod.list_merchants(db, owner_id), "invoice_fee_from": str(cod.invoice_fee(db, owner_id, 0))}
 
 
 @router.post("/merchants", status_code=201, dependencies=Admin)
@@ -271,6 +276,31 @@ def merchant_statement(
         )
     _no_store(response)
     return data
+
+
+class MerchantInvoiceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Lagos dates (inclusive). Leave both empty to bill every delivered job not invoiced yet.
+    start: dt.date | None = None
+    end: dt.date | None = None
+
+
+@router.post("/merchants/{merchant_id}/invoice", dependencies=Admin)
+@limiter.limit("20/hour")
+def invoice_merchant(
+    request: Request, merchant_id: int, payload: MerchantInvoiceIn, background_tasks: BackgroundTasks,
+    owner_id: Owner, current_user_id: CurrentUser, db: Db,
+) -> dict:
+    """One SuoOps invoice, sent to the merchant, for delivered jobs' fees not invoiced yet (each at most once)."""
+    if payload.start and payload.end and payload.start > payload.end:
+        raise HTTPException(422, "The start date must be before the end date.")
+    try:
+        return cod.invoice_merchant(
+            db, owner_id, merchant_id, payload.start, payload.end, actor_id=current_user_id,
+            background_tasks=background_tasks,
+        )
+    except BoardError as exc:
+        raise _fail(exc) from exc
 
 
 class BulkIn(BaseModel):

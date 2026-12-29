@@ -8,7 +8,9 @@ Money rules (no double counting):
   never as revenue.
 * Merchant deliveries (a dispatch business delivering for another business): the
   cash collected belongs to the merchant and is never revenue. It is listed on the
-  merchant statement with the delivery fees; the net is what to remit.
+  merchant statement with the delivery fees; the net is what to remit. The fees are
+  the dispatch business's sales: they are billed to the merchant on one SuoOps
+  invoice per run ("Invoice merchant" or the weekly run), each fee at most once.
 
 A delivery code is four digits sent to the receiver. Only an HMAC of it is
 stored, so nobody (the seller included) can read it back; it can only be
@@ -28,11 +30,11 @@ import secrets
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.models import Customer, StorefrontRequest, User, utcnow
+from app.models.models import Customer, Invoice, StorefrontRequest, User, utcnow
 from app.models.ops_models import DeliveryCash, DispatchMerchant, RiderHandover
 from app.services import order_ops
 from app.services import storefront_orders as orders
@@ -47,6 +49,10 @@ CENT = Decimal("0.01")
 
 
 class CodError(BoardError):
+    pass
+
+
+class NothingToInvoice(CodError):
     pass
 
 
@@ -151,6 +157,7 @@ def cash_for(db: Session, row: StorefrontRequest) -> DeliveryCash | None:
 
 def set_cod(
     db: Session, owner_id: int, request_id: int, *, amount: Decimal | None, cod: bool, require_code: bool,
+    background_tasks=None,
 ) -> dict:
     """Mark a delivery as cash on delivery (and/or protect it with a delivery code)."""
     from app.services.invoice_payments import transfer_payable
@@ -164,10 +171,19 @@ def set_cod(
     if cash is not None and cash.collected_at is not None:
         raise CodError(409, "The rider already confirmed the cash for this delivery.")
     owner = db.get(User, owner_id)
+    sent_balance = None
+    balance_fee = None
     if cod and not orders.is_merchant_job(row):
         if orders.payable(row, row.invoice) is None and orders.can_send_balance(row, row.invoice):
-            # Deposit paid, balance not invoiced yet: invoice it now so the cash has an invoice to land on.
-            ensure_balance_invoice(db, row, owner_id)
+            # Deposit paid, balance not invoiced yet: invoice and send it now, so the receiver sees
+            # what to pay at the door and the cash has an invoice to land on.
+            balance = ensure_balance_invoice(db, row, owner_id)
+            if background_tasks is not None:
+                background_tasks.add_task(deliver_invoice, balance.id, row.customer_email)
+            else:
+                deliver_invoice(balance.id, row.customer_email)
+            sent_balance = balance.invoice_id
+            balance_fee = str(charged_fee(db, balance))
             row = owned_delivery(db, owner_id, request_id)
             cash = cash_for(db, row)
         due = orders.payable(row, row.invoice)
@@ -176,7 +192,11 @@ def set_cod(
                            else "Send the balance invoice first.")
         if not transfer_payable(due, owner):
             raise CodError(409, "This invoice is paid through online checkout, so cash on delivery isn't available.")
-        amount = money(amount if amount is not None else amount_owed(row))
+        owed = amount_owed(row)
+        amount = money(amount if amount is not None else owed)
+        if amount > owed:
+            raise CodError(422, f"The open invoice is for ₦{owed:,.2f}. Collect at most that; "
+                                "anything more needs its own invoice.")
     elif cod:
         if amount is None:
             raise CodError(422, "Enter the amount to collect.")
@@ -195,7 +215,8 @@ def set_cod(
         cash.code_failures = 0
         cash.code_verified_at = None
     db.commit()
-    return {**cash_out(cash), "code_sent_via": channel}
+    return {**cash_out(cash), "code_sent_via": channel, "balance_invoice_sent": sent_balance,
+            "balance_invoice_fee": balance_fee}
 
 
 def resend_code(db: Session, owner_id: int, request_id: int) -> dict:
@@ -275,6 +296,11 @@ def open_deliveries(db: Session, owner_id: int, now: dt.datetime | None = None) 
     for row in rows:
         entry = cash.get(row.id)
         due = None if orders.is_merchant_job(row) else orders.payable(row, row.invoice)
+        # Marking it COD will create and send the balance invoice; show the seller that invoice's fee.
+        balance_fee = None
+        if (due is None and not orders.is_merchant_job(row) and row.fulfilment_status != "completed"
+                and orders.can_send_balance(row, row.invoice)):
+            balance_fee = str(invoice_fee(db, owner_id, money(row.order_total or 0) - money(row.deposit_amount or 0)))
         out.append({
             "id": row.id, "customer_name": row.customer_name, "customer_phone": row.customer_phone,
             "delivery_address": row.delivery_address, "needed_by": row.needed_by.isoformat() if row.needed_by else None,
@@ -282,6 +308,10 @@ def open_deliveries(db: Session, owner_id: int, now: dt.datetime | None = None) 
             "rider_url": order_ops.rider_url(row.rider_token),
             "merchant": merchants.get(entry.merchant_id) if entry and entry.merchant_id else None,
             "balance_due": str(money(due.balance_due)) if due is not None else None,
+            # The invoice the receiver pays; "awaiting_confirmation" after the rider confirmed the cash.
+            "invoice_id": due.invoice_id if due is not None else None,
+            "invoice_status": due.status if due is not None else None,
+            "balance_invoice_fee": balance_fee,
             "amount": str(money(row.order_total or row.amount)),
             "is_merchant_job": orders.is_merchant_job(row),
             **cash_out(entry),
@@ -337,24 +367,60 @@ def rider_deliver(
     order_ops.advance(db, row, invoice, "completed", background_tasks, by_rider=True)
     db.commit()
     if is_cod and collected > 0 and not orders.is_merchant_job(row):
-        _record_collection(db, row, cash, collected, method)
+        _record_collection(db, row, cash, collected)
     return {"stage": orders.stage(row, row.invoice), "sharing": False,
             "variance": str(collected - money(cash.cod_amount)) if is_cod else None}
 
 
 def amount_owed(row: StorefrontRequest) -> Decimal:
-    """Everything the buyer still owes: the open invoice, plus a balance not invoiced yet."""
+    """What the buyer owes on the order's open invoice (the only amount a rider may collect)."""
     due = orders.payable(row, row.invoice)
-    owed = money(due.balance_due) if due is not None else Decimal("0")
-    if row.deposit_amount is not None and orders.balance_invoice(row) is None and row.order_total is not None:
-        owed += money(row.order_total) - money(row.deposit_amount)
-    return owed
+    return money(due.balance_due) if due is not None else Decimal("0")
 
 
-def ensure_balance_invoice(db: Session, row: StorefrontRequest, owner_id: int) -> None:
-    """Issue a deposit order's balance invoice through the normal invoice path (same terms and fee).
+def invoice_fee(db: Session, owner_id: int, amount: Decimal | int | str | None) -> Decimal:
+    """The SuoOps fee the normal invoice path will charge for an invoice of ``amount`` (no exemptions).
 
-    The buyer isn't sent it: the rider collects the balance at the door. Commits.
+    Manual invoices take it from the wallet at creation; online invoices carry the online fee.
+    ₦0/free work still pays the minimum fee.
+    """
+    from app.utils.feature_gate import MIN_PLATFORM_FEE_KOBO, paid_this_month, platform_fee_kobo
+    from app.utils.invoice_delivery import online_invoice_fee
+
+    value = money(amount)
+    if value <= 0:
+        return money(Decimal(MIN_PLATFORM_FEE_KOBO) / 100)
+    owner = db.get(User, owner_id)
+    paid_count = paid_this_month(db, owner_id)
+    if owner is not None and owner.online_payments_active:
+        kobo = online_invoice_fee(int(value * 100), paid_count=paid_count)
+    else:
+        kobo = platform_fee_kobo(value, channel="manual", paid_count=paid_count)
+    return money(Decimal(max(kobo, MIN_PLATFORM_FEE_KOBO)) / 100)
+
+
+def charged_fee(db: Session, invoice: Invoice) -> Decimal:
+    """What SuoOps actually charged for this invoice (wallet debit, or the online fee)."""
+    from sqlalchemy import func
+
+    from app.models.integrity_models import WalletEntry
+
+    if invoice.online_fee_kobo is not None:
+        return money(Decimal(invoice.online_fee_kobo) / 100)
+    kobo = db.query(func.coalesce(func.sum(WalletEntry.amount_kobo), 0)).filter(
+        WalletEntry.user_id == invoice.issuer_id, WalletEntry.reference == invoice.invoice_id,
+        WalletEntry.kind == "invoice_fee",
+    ).scalar()
+    return money(Decimal(-int(kobo or 0)) / 100)
+
+
+def create_sent_invoice(db: Session, owner_id: int, data: dict, *, actor_id: int | None = None):
+    """Create a sales invoice through the normal invoice service, ready to send to the buyer.
+
+    Same rules as creating one from the dashboard: bank details on file (manual invoices show
+    them), plan limits and the normal SuoOps fee (wallet fee, or the online fee) with no exemptions.
+    The buyer must be reachable (phone or email): an invoice is never silent.
+    Queue the send with ``deliver_invoice``. Commits.
     """
     from fastapi import HTTPException
 
@@ -362,81 +428,95 @@ def ensure_balance_invoice(db: Session, row: StorefrontRequest, owner_id: int) -
     from app.services.invoice_service import build_invoice_service
     from app.utils.feature_gate import check_invoice_limit
 
-    data = {
-        "invoice_type": "revenue", "currency": "NGN", "storefront_request_id": row.id, "request_balance": True,
-        "amount": money(row.order_total or 0) - money(row.deposit_amount or 0),
-        "customer_name": row.customer_name or "Customer", "customer_phone": row.customer_phone,
-        "customer_email": row.customer_email, "queue_whatsapp_delivery": False,
-    }
+    if not data.get("customer_phone") and not data.get("customer_email"):
+        raise CodError(409, "Add a phone number or email so they receive the invoice.")
+    owner = db.get(User, owner_id)
+    if owner is None or not owner.bank_name or not owner.account_number:
+        raise CodError(409, "Add your bank details in Settings first. Customers need to know where to pay.")
+    data = {**data, "invoice_type": "revenue", "currency": "NGN",
+            "queue_whatsapp_delivery": bool(data.get("customer_phone"))}
     try:
         check_invoice_limit(db, owner_id)
-        build_invoice_service(db, user_id=owner_id).create_invoice(
-            # Sync PDF: it falls back to async and never fails the call if rendering or the queue is down.
-            issuer_id=owner_id, data=data, async_pdf=False, created_by_user_id=owner_id,
+        return build_invoice_service(db, user_id=owner_id).create_invoice(
+            # Sync PDF so the sent invoice carries it; it falls back to async and never fails the call.
+            issuer_id=owner_id, data=data, async_pdf=False, created_by_user_id=actor_id or owner_id,
         )
     except (ValueError, SuoOpsException) as exc:
         db.rollback()
-        detail = getattr(exc, "message", None) or str(exc) or "Couldn't create the balance invoice."
-        raise CodError(409, f"Couldn't create the balance invoice: {detail}") from exc
+        detail = getattr(exc, "message", None) or str(exc) or "Couldn't create the invoice."
+        raise CodError(409, f"Couldn't create the invoice: {detail}") from exc
     except HTTPException as exc:
         db.rollback()
         raise CodError(exc.status_code if exc.status_code < 500 else 409, str(exc.detail)) from exc
 
 
-def _record_collection(db: Session, row: StorefrontRequest, cash: DeliveryCash, collected: Decimal,
-                       method: str) -> None:
-    """Book the collection as payments on the order's invoices, each up to its balance, at most once.
+def deliver_invoice(invoice_pk: int, email: str | None) -> None:
+    """Send a new invoice the usual way: email with the PDF, and the queued WhatsApp message."""
+    import asyncio
 
-    A deposit order whose balance isn't invoiced yet gets its balance invoice first, so cash over the
-    deposit lands on it instead of being lost (or counted twice).
+    from app.bot.message_delivery import flush_replies
+    from app.db.session import SessionLocal
+    from app.services.notification_service import NotificationService
+
+    if email:
+        try:
+            with SessionLocal() as db:
+                invoice = db.get(Invoice, invoice_pk)
+                if invoice is not None:
+                    asyncio.run(NotificationService().send_invoice_notification(
+                        invoice=invoice, customer_email=email, customer_phone=None, pdf_url=invoice.pdf_url,
+                    ))
+                    db.commit()
+        except Exception:  # noqa: BLE001 - the invoice exists; the seller can resend it
+            logger.exception("Couldn't email invoice %s", invoice_pk)
+    try:
+        flush_replies(invoice_id=invoice_pk)
+    except Exception:  # noqa: BLE001
+        logger.exception("Couldn't send invoice %s on WhatsApp", invoice_pk)
+
+
+def ensure_balance_invoice(db: Session, row: StorefrontRequest, owner_id: int):
+    """Issue a deposit order's balance invoice (same terms and fee as the dashboard) for sending.
+
+    The receiver gets it like any invoice, so they can transfer at the door or pay the rider.
     """
-    from app.services.invoice_payments import record_payment, transfer_payable
+    return create_sent_invoice(db, owner_id, {
+        "storefront_request_id": row.id, "request_balance": True,
+        "amount": money(row.order_total or 0) - money(row.deposit_amount or 0),
+        "customer_name": row.customer_name or "Customer", "customer_phone": row.customer_phone,
+        "customer_email": row.customer_email,
+    })
+
+
+def _record_collection(db: Session, row: StorefrontRequest, cash: DeliveryCash, collected: Decimal) -> None:
+    """Put the rider's confirmation on the order's open invoice, like a buyer's "I've paid".
+
+    When the rider collected the invoice's full balance the invoice moves to "awaiting
+    confirmation"; the seller confirms it paid on the invoice, as for any transfer. Less than
+    the balance leaves the invoice open (settlement shows the shortfall); the seller records
+    what they received on the invoice. Nothing is booked outside an invoice.
+    """
+    from app.services.invoice_payments import transfer_payable
     from app.services.invoice_service import build_invoice_service
 
     owner = db.get(User, row.user_id)
-    if owner is None:
+    due = orders.payable(row, row.invoice)
+    if owner is None or due is None or due.status != "pending" or not transfer_payable(due, owner):
         return
-    request_id, cash_id, owner_id = row.id, cash.id, owner.id
-    rider = row.rider_name or "the rider"
-    note = f"Cash on delivery collected by {rider}" if method == "cash" else f"Paid by transfer at drop-off ({rider})"
-    remaining, recorded, paid_ids = money(collected), Decimal("0"), set()
-    for _ in range(2):  # deposit invoice, then balance invoice
-        if remaining <= 0:
-            break
-        row = db.get(StorefrontRequest, request_id)
-        due = orders.payable(row, row.invoice)
-        if due is None and orders.can_send_balance(row, row.invoice):
-            try:
-                ensure_balance_invoice(db, row, owner_id)
-            except CodError:
-                logger.warning("Balance invoice for COD order %s could not be created", request_id)
-                break
-            row = db.get(StorefrontRequest, request_id)
-            due = orders.payable(row, row.invoice)
-        if due is None or due.id in paid_ids or not transfer_payable(due, db.get(User, owner_id)):
-            break
-        amount = min(remaining, money(due.balance_due))
-        if amount <= 0:
-            break
-        try:
-            record_payment(
-                db, build_invoice_service(db, user_id=owner_id), issuer_id=owner_id, invoice_id=due.invoice_id,
-                amount=amount, recorded_by=owner_id, note=note,
-            )
-        except (ValueError, LookupError):
-            logger.warning("COD payment for order %s was not recorded", request_id)
-            break
-        except Exception:  # noqa: BLE001 - the delivery is complete; the seller can record it by hand
-            logger.exception("COD payment for order %s failed", request_id)
-            break
-        paid_ids.add(due.id)
-        remaining -= amount
-        recorded += amount
-    if recorded > 0:
-        saved = db.get(DeliveryCash, cash_id)
-        if saved is not None:
-            saved.recorded_payment = recorded
-            db.commit()
+    balance = money(due.balance_due)
+    if balance <= 0 or money(collected) < balance:
+        return
+    cash_id = cash.id
+    try:
+        build_invoice_service(db, user_id=owner.id).confirm_transfer(due.invoice_id)
+    except Exception:  # noqa: BLE001 - the delivery is complete; the seller can confirm on the invoice
+        db.rollback()
+        logger.exception("COD confirmation for order %s failed", row.id)
+        return
+    saved = db.get(DeliveryCash, cash_id)
+    if saved is not None:
+        saved.recorded_payment = balance
+        db.commit()
 
 
 # ── Settlement ────────────────────────────────────────────────────────────────
@@ -667,6 +747,7 @@ def merchant_out(merchant: DispatchMerchant, customer: Customer) -> dict:
         "id": merchant.id, "customer_id": customer.id, "name": customer.name, "phone": customer.phone,
         "email": customer.email, "pickup_address": merchant.pickup_address,
         "default_fee": str(money(merchant.default_fee)) if merchant.default_fee is not None else None,
+        "auto_invoice": bool(merchant.auto_invoice),
     }
 
 
@@ -683,14 +764,14 @@ def list_merchants(db: Session, owner_id: int) -> list[dict]:
 
 def create_merchant(
     db: Session, owner_id: int, *, name: str, phone: str | None, email: str | None, pickup_address: str | None,
-    default_fee: Decimal | None,
+    default_fee: Decimal | None, auto_invoice: bool = False,
 ) -> dict:
     customer = Customer(name=name.strip()[:120], phone=phone, email=email, extra={"dispatch_merchant": True})
     db.add(customer)
     db.flush()
     merchant = DispatchMerchant(
         user_id=owner_id, customer_id=customer.id, pickup_address=pickup_address,
-        default_fee=money(default_fee) if default_fee is not None else None,
+        default_fee=money(default_fee) if default_fee is not None else None, auto_invoice=auto_invoice,
     )
     db.add(merchant)
     db.commit()
@@ -721,6 +802,8 @@ def update_merchant(db: Session, owner_id: int, merchant_id: int, **changes) -> 
     if "default_fee" in changes:
         fee = changes["default_fee"]
         merchant.default_fee = money(fee) if fee is not None else None
+    if changes.get("auto_invoice") is not None:
+        merchant.auto_invoice = bool(changes["auto_invoice"])
     db.commit()
     return merchant_out(merchant, customer)
 
@@ -731,17 +814,18 @@ def statement(db: Session, owner_id: int, merchant_id: int, start: dt.date, end:
     lo, _ = lagos_day_bounds(start)
     _, hi = lagos_day_bounds(end)
     rows = (
-        db.query(DeliveryCash, StorefrontRequest)
+        db.query(DeliveryCash, StorefrontRequest, Invoice)
         .join(StorefrontRequest, StorefrontRequest.id == DeliveryCash.request_id)
+        .outerjoin(Invoice, _fee_invoice_join())
         .filter(DeliveryCash.user_id == owner_id, DeliveryCash.merchant_id == merchant.id,
                 StorefrontRequest.created_at >= lo, StorefrontRequest.created_at < hi)
         .order_by(StorefrontRequest.created_at, StorefrontRequest.id)
         .all()
     )
     items = []
-    cod_collected = fees = cod_expected = Decimal("0")
-    delivered = 0
-    for cash, row in rows:
+    cod_collected = fees = cod_expected = unbilled = Decimal("0")
+    delivered = unbilled_count = 0
+    for cash, row, fee_invoice in rows:
         done = row.fulfilment_status == "completed"
         fee = money(cash.delivery_fee) if done else Decimal("0")
         got = money(cash.collected_amount) if cash.collected_at is not None else Decimal("0")
@@ -760,7 +844,12 @@ def statement(db: Session, owner_id: int, merchant_id: int, start: dt.date, end:
             "collected": str(got) if cash.collected_at is not None else None,
             "method": cash.collected_method, "fee": str(money(cash.delivery_fee)),
             "fee_charged": str(fee),
+            "fee_invoice_id": fee_invoice.invoice_id if fee_invoice is not None and fee_invoice.status != "cancelled"
+            else None,
         })
+        if done and items[-1]["fee_invoice_id"] is None:
+            unbilled += fee
+            unbilled_count += 1
     return {
         "merchant": merchant_out(merchant, customer), "start": start.isoformat(), "end": end.isoformat(),
         "items": items,
@@ -768,8 +857,156 @@ def statement(db: Session, owner_id: int, merchant_id: int, start: dt.date, end:
             "deliveries": len(items), "delivered": delivered, "cod_expected": str(money(cod_expected)),
             "cod_collected": str(money(cod_collected)), "fees": str(money(fees)),
             "net_to_remit": str(money(cod_collected - fees)),
+            "fees_not_invoiced": str(money(unbilled)), "deliveries_not_invoiced": unbilled_count,
+            # The SuoOps fee for invoicing those (normal invoice fee, no exemptions).
+            "invoice_fee": str(invoice_fee(db, owner_id, unbilled)) if unbilled_count else None,
         },
     }
+
+
+# ── Invoicing merchants for delivery fees ─────────────────────────────────────
+
+MAX_FEE_LINES = 100
+
+
+def _fee_invoice_join():
+    return and_(Invoice.issuer_id == DeliveryCash.user_id, Invoice.source_message_key == DeliveryCash.fee_invoice_key)
+
+
+def unbilled_fees(
+    db: Session, owner_id: int, merchant_id: int, lo: dt.datetime | None = None, hi: dt.datetime | None = None,
+):
+    """Delivered merchant jobs that no live SuoOps invoice has billed yet, oldest first.
+
+    Free (₦0) deliveries are included: every job goes on an invoice and pays the normal fee.
+    """
+    query = (
+        db.query(DeliveryCash, StorefrontRequest)
+        .join(StorefrontRequest, StorefrontRequest.id == DeliveryCash.request_id)
+        .outerjoin(Invoice, _fee_invoice_join())
+        .filter(
+            DeliveryCash.user_id == owner_id, DeliveryCash.merchant_id == merchant_id,
+            StorefrontRequest.fulfilment_status == "completed",
+            or_(DeliveryCash.fee_invoice_key.is_(None), Invoice.id.is_(None), Invoice.status == "cancelled"),
+        )
+    )
+    if lo is not None:
+        query = query.filter(StorefrontRequest.created_at >= lo)
+    if hi is not None:
+        query = query.filter(StorefrontRequest.created_at < hi)
+    return query.order_by(StorefrontRequest.created_at, StorefrontRequest.id)
+
+
+def _lagos_date(value: dt.datetime) -> dt.date:
+    return (value if value.tzinfo else value.replace(tzinfo=dt.UTC)).astimezone(LAGOS).date()
+
+
+def invoice_merchant(
+    db: Session, owner_id: int, merchant_id: int, start: dt.date | None = None, end: dt.date | None = None,
+    *, actor_id: int | None = None, background_tasks=None,
+) -> dict:
+    """Bill a merchant's unbilled delivery fees (delivered jobs, Lagos dates inclusive) on one SuoOps invoice.
+
+    Each job is stamped with the invoice's operation key in the same transaction that creates the
+    invoice, under the business's row lock, so a fee is never billed twice (double taps, the weekly
+    run and a manual run racing). A cancelled invoice frees its fees to be billed again.
+    """
+    merchant, customer = owned_merchant(db, owner_id, merchant_id)
+    db.query(User).filter(User.id == owner_id).with_for_update().one()
+    lo = lagos_day_bounds(start)[0] if start else None
+    hi = lagos_day_bounds(end)[1] if end else None
+    query = unbilled_fees(db, owner_id, merchant.id, lo, hi)
+    total_jobs = query.count()
+    rows = query.limit(MAX_FEE_LINES).all()
+    if not rows:
+        db.rollback()
+        raise NothingToInvoice(409, "No delivered jobs to invoice in this period.")
+    key = f"merchant-fees:{secrets.token_hex(16)}"
+    lines = []
+    for cash, row in rows:
+        cash.fee_invoice_key = key
+        where = (row.delivery_address or "").strip()
+        lines.append({
+            "description": f"Delivery #{row.id} on {_lagos_date(row.created_at):%d %b}"
+                           f"{' to ' + where if where else ''}"[:200],
+            "quantity": 1, "unit_price": money(cash.delivery_fee or 0),
+        })
+    amount = money(sum((money(cash.delivery_fee or 0) for cash, _ in rows), Decimal("0")))
+    days = sorted(_lagos_date(row.created_at) for _, row in rows)
+    period = f"{days[0]:%d %b %Y}" if days[0] == days[-1] else f"{days[0]:%d %b} – {days[-1]:%d %b %Y}"
+    data = {
+        "amount": amount, "lines": lines, "source_message_key": key,
+        "customer_name": customer.name or "Merchant", "customer_phone": customer.phone,
+        "customer_email": customer.email,
+        "notes": f"Delivery fees for {len(rows)} deliver{'y' if len(rows) == 1 else 'ies'}, {period}. "
+                 "Thank you for your business.",
+    }
+    try:
+        invoice = create_sent_invoice(db, owner_id, data, actor_id=actor_id)
+    except CodError:
+        db.rollback()
+        raise
+    if background_tasks is not None:
+        background_tasks.add_task(deliver_invoice, invoice.id, customer.email)
+    else:
+        deliver_invoice(invoice.id, customer.email)
+    return {
+        "invoice_id": invoice.invoice_id, "amount": str(money(invoice.amount)), "deliveries": len(rows),
+        "remaining": max(total_jobs - len(rows), 0), "period": period,
+        "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{invoice.invoice_id}",
+        "suoops_fee": str(charged_fee(db, invoice)),
+        "sent_to": [c for c in (customer.phone and "WhatsApp", customer.email and "email") if c],
+    }
+
+
+def last_week(today: dt.date) -> tuple[dt.date, dt.date]:
+    """Monday–Sunday of the Lagos week before ``today``'s week."""
+    monday = today - dt.timedelta(days=today.weekday())
+    return monday - dt.timedelta(days=7), monday - dt.timedelta(days=1)
+
+
+def run_weekly_merchant_invoices(db: Session, now: dt.datetime | None = None) -> dict[str, int]:
+    """Monday run: bill every auto-invoice merchant's unbilled fees up to last Sunday, once per week."""
+    from sqlalchemy import update
+
+    _, through = last_week(lagos_today(now))
+    stats = {"invoiced": 0, "nothing": 0, "failed": 0}
+    candidates = [
+        (merchant_id, owner_id) for merchant_id, owner_id in db.query(DispatchMerchant.id, DispatchMerchant.user_id)
+        .filter(DispatchMerchant.auto_invoice.is_(True), or_(
+            DispatchMerchant.auto_invoiced_through.is_(None), DispatchMerchant.auto_invoiced_through < through,
+        ))
+    ]
+    db.rollback()
+    for merchant_id, owner_id in candidates:
+        claimed = db.execute(
+            update(DispatchMerchant)
+            .where(DispatchMerchant.id == merchant_id, or_(
+                DispatchMerchant.auto_invoiced_through.is_(None), DispatchMerchant.auto_invoiced_through < through,
+            ))
+            .values(auto_invoiced_through=through)
+            .execution_options(synchronize_session=False)
+        ).rowcount
+        db.commit()
+        if not claimed:
+            continue
+        try:
+            result = invoice_merchant(db, owner_id, merchant_id, None, through)  # sends it too
+        except NothingToInvoice:
+            stats["nothing"] += 1
+            continue
+        except CodError as exc:
+            stats["failed"] += 1
+            logger.warning("Weekly merchant invoice failed for merchant %s: %s", merchant_id, exc)
+            continue
+        except Exception:
+            db.rollback()
+            stats["failed"] += 1
+            logger.exception("Weekly merchant invoice crashed for merchant %s", merchant_id)
+            continue
+        stats["invoiced"] += 1
+        logger.info("Weekly merchant invoice %s sent for merchant %s", result["invoice_id"], merchant_id)
+    return stats
 
 
 def statement_csv(data: dict) -> str:
@@ -778,12 +1015,12 @@ def statement_csv(data: dict) -> str:
     buffer = io.StringIO()
     writer = csv.writer(buffer)
     writer.writerow(["Date", "Order", "Receiver", "Receiver phone", "Address", "Status", "Rider",
-                     "COD to collect", "COD collected", "Paid by", "Delivery fee"])
+                     "COD to collect", "COD collected", "Paid by", "Delivery fee", "Fee invoice"])
     for item in data["items"]:
         writer.writerow([safe_cell(v) for v in (
             item["date"], item["request_id"], item["receiver"], item["receiver_phone"], item["address"],
             item["status"], item["rider_name"], item["cod_amount"] or "", item["collected"] or "",
-            item["method"] or "", item["fee_charged"],
+            item["method"] or "", item["fee_charged"], item["fee_invoice_id"] or "",
         )])
     totals = data["totals"]
     writer.writerow([])
@@ -792,6 +1029,7 @@ def statement_csv(data: dict) -> str:
     writer.writerow(["COD collected", totals["cod_collected"]])
     writer.writerow(["Delivery fees", totals["fees"]])
     writer.writerow(["Net to remit", totals["net_to_remit"]])
+    writer.writerow(["Fees not invoiced yet", totals["fees_not_invoiced"]])
     return buffer.getvalue()
 
 

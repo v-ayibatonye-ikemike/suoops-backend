@@ -30,3 +30,14 @@ def send_cod_summaries() -> dict:
         stats = cod.send_all_cod_summaries(db)
     logger.info("COD summaries: %s", stats)
     return stats
+
+
+@celery_app.task(name="ops.weekly_merchant_invoices", soft_time_limit=1800, time_limit=1860)
+def send_weekly_merchant_invoices() -> dict:
+    """Monday 08:05 Lagos: invoice auto-invoice merchants for last week's delivery fees, once per week."""
+    from app.services import cod
+
+    with session_scope() as db:
+        stats = cod.run_weekly_merchant_invoices(db)
+    logger.info("Weekly merchant invoices: %s", stats)
+    return stats

@@ -1813,24 +1813,37 @@ def list_store_requests(
         query.add_columns(pending.reference_photo.is_not(None))
         .order_by(pending.id.desc()).offset(offset).limit(limit).all()
     )
+    return {"total": query.count(), "items": [_inbox_item(row, has_photo) for row, has_photo in rows]}
+
+
+def _inbox_item(row: models.StorefrontRequest, has_photo: bool) -> dict:
     return {
-        "total": query.count(),
-        "items": [
-            {
-                "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
-                # Contact details and the full address appear once the seller invoices.
-                "customer_name": row.customer_name, "customer_phone": None, "customer_email": None,
-                "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
-                "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
-                "fulfilment_method": row.fulfilment_method,
-                "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
-                "has_photo": has_photo,
-                "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
-                **order_ops.inbox_extras(row),
-            }
-            for row, has_photo in rows
-        ],
+        "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
+        # Contact details and the full address appear once the seller invoices.
+        "customer_name": row.customer_name, "customer_phone": None, "customer_email": None,
+        "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
+        "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
+        "fulfilment_method": row.fulfilment_method,
+        "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
+        "has_photo": has_photo,
+        "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
+        **order_ops.inbox_extras(row),
     }
+
+
+@router.get("/storefront/requests/{request_id:int}")
+def get_store_request(
+    request_id: int, response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """One pending request, as in the inbox, so it can be invoiced from elsewhere (e.g. the board)."""
+    response.headers["Cache-Control"] = "private, no-store"
+    row = db.query(models.StorefrontRequest).filter_by(
+        id=request_id, user_id=data_owner_id, status="pending",
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Order request not found. It may already be invoiced.")
+    return _inbox_item(row, row.reference_photo is not None)
 
 
 def _delivery_area(address: str | None) -> str | None:

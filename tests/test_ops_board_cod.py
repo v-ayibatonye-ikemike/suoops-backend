@@ -9,8 +9,10 @@ from app.api.main import app
 from app.api.routes_auth import get_current_user_id
 from app.models import models
 from app.models.group_order_models import GroupOrder
+from app.models.integrity_models import WalletEntry
 from app.models.ops_models import DeliveryCash, OpsSettings
 from app.models.team_models import Team, TeamMember
+from app.models.whatsapp_models import WhatsAppOutbound
 from app.services import cod, ops_board
 from tests.test_storefront_checkout_safety import (
     INBOX,
@@ -271,7 +273,7 @@ def test_morning_digest_is_sent_once_per_day(client, db_session, manual_store, m
 # ── Cash on delivery ──────────────────────────────────────────────────────────
 
 
-def test_cod_with_delivery_code_records_payment_once_and_flags_short_cash(
+def test_cod_with_delivery_code_flags_short_cash_and_leaves_the_invoice_open(
     client, db_session, manual_store, monkeypatch,  # noqa: F811
 ):
     owner, product, _, notify = manual_store
@@ -312,9 +314,9 @@ def test_cod_with_delivery_code_records_payment_once_and_flags_short_cash(
 
     saved = db_session.query(models.Invoice).filter_by(invoice_id=invoice["invoice_id"]).one()
     db_session.refresh(saved)
-    payments = db_session.query(models.InvoicePayment).filter_by(invoice_id=saved.id).all()
-    assert [p.amount for p in payments] == [Decimal("15000.00")] and saved.status == "pending"
-    assert saved.balance_due == Decimal("4000.00")
+    # Short cash isn't booked anywhere: the invoice stays open for the seller to record what they got.
+    assert db_session.query(models.InvoicePayment).filter_by(invoice_id=saved.id).count() == 0
+    assert saved.status == "pending" and saved.balance_due == Decimal("19000.00")
     assert client.post(deliver, json={**cash, "code": "7531"}).status_code == 409  # can't collect twice
 
     day = client.get("/ops/settlement").json()
@@ -329,13 +331,15 @@ def test_cod_with_delivery_code_records_payment_once_and_flags_short_cash(
     assert rider["to_hand_over"] == "0.00" and rider["flags"] == ["short"]
 
 
-def test_cod_overpayment_is_capped_at_the_balance(client, db_session, manual_store):  # noqa: F811
+def test_rider_cash_puts_the_invoice_awaiting_the_sellers_confirmation(client, db_session, manual_store):  # noqa: F811
     owner, product, _, _ = manual_store
     logged = _log(client, product.id)
     invoice = _invoice(client, logged)
     ride = _ride(client, logged["id"])
     active = next(o for o in client.get(f"{INBOX}/active").json()["items"] if o["id"] == logged["id"])
     assert active["cod_pending"] is False and active["cod_amount"] is None
+    too_much = client.put(f"/ops/deliveries/{logged['id']}/cod", json={"amount": "25000"})
+    assert too_much.status_code == 422 and "its own invoice" in too_much.text
     assert client.put(f"/ops/deliveries/{logged['id']}/cod", json={}).json()["code_required"] is False
     active = next(o for o in client.get(f"{INBOX}/active").json()["items"] if o["id"] == logged["id"])
     assert active["cod_pending"] is True and active["cod_amount"] == "19000.00"
@@ -343,9 +347,16 @@ def test_cod_overpayment_is_capped_at_the_balance(client, db_session, manual_sto
     assert done.status_code == 200 and done.json()["variance"] == "1000.00"
     saved = db_session.query(models.Invoice).filter_by(invoice_id=invoice["invoice_id"]).one()
     db_session.refresh(saved)
-    assert saved.status == "paid" and saved.amount_paid == Decimal("19000.00")
+    # Like a buyer's "I've paid": the seller confirms on the invoice; nothing is booked elsewhere.
+    assert saved.status == "awaiting_confirmation" and not saved.amount_paid
+    assert db_session.query(models.InvoicePayment).count() == 0
     cash = db_session.query(DeliveryCash).filter_by(request_id=logged["id"]).one()
     assert cash.recorded_payment == Decimal("19000.00") and cash.collected_amount == Decimal("20000.00")
+    listed = next(d for d in client.get("/ops/deliveries").json()["deliveries"] if d["id"] == logged["id"])
+    assert listed["invoice_id"] == invoice["invoice_id"] and listed["invoice_status"] == "awaiting_confirmation"
+    assert client.patch(f"/invoices/{invoice['invoice_id']}", json={"status": "paid"}).status_code == 200
+    db_session.refresh(saved)
+    assert saved.status == "paid"
     rider = client.get("/ops/settlement").json()["riders"][0]
     assert rider["over"] == "1000.00" and rider["to_hand_over"] == "0.00"  # paid by transfer
 
@@ -398,7 +409,8 @@ def test_merchant_bulk_deliveries_statement_and_no_revenue(client, db_session, m
     statement = client.get(f"/ops/merchants/{merchant_id}/statement").json()
     assert statement["totals"] == {
         "deliveries": 2, "delivered": 1, "cod_expected": "23000.00", "cod_collected": "15000.00",
-        "fees": "2500.00", "net_to_remit": "12500.00",
+        "fees": "2500.00", "net_to_remit": "12500.00", "fees_not_invoiced": "2500.00", "deliveries_not_invoiced": 1,
+        "invoice_fee": "50.00",
     }
     csv_response = client.get(f"/ops/merchants/{merchant_id}/statement?format=csv")
     assert csv_response.headers["content-type"].startswith("text/csv")
@@ -434,11 +446,17 @@ def _order_payments(db_session, request_id):
     return row, paid
 
 
-def test_cod_on_paid_deposit_creates_the_balance_invoice_and_records_cash_once(client, db_session, manual_store):  # noqa: F811
+def test_cod_on_paid_deposit_sends_the_balance_invoice_and_confirms_it_once(
+    client, db_session, manual_store, monkeypatch,  # noqa: F811
+):
     owner, product, _, _ = manual_store
     logged, deposit = _deposit_order(client, product.id)
     assert client.patch(f"/invoices/{deposit['invoice_id']}", json={"status": "paid"}).status_code == 200
     ride = _ride(client, logged["id"])
+    listed = next(d for d in client.get("/ops/deliveries").json()["deliveries"] if d["id"] == logged["id"])
+    assert listed["balance_invoice_fee"] == "50.00"  # shown before the seller turns on COD
+    sent = AsyncMock(return_value={"email": True, "whatsapp": False})
+    monkeypatch.setattr("app.services.notification_service.NotificationService.send_invoice_notification", sent)
 
     response = client.put(f"/ops/deliveries/{logged['id']}/cod", json={})
     assert response.status_code == 200, response.text
@@ -446,36 +464,44 @@ def test_cod_on_paid_deposit_creates_the_balance_invoice_and_records_cash_once(c
     row = db_session.get(models.StorefrontRequest, logged["id"])
     db_session.refresh(row)
     assert row.balance_invoice is not None and row.balance_invoice.amount == Decimal("14000.00")
+    assert response.json()["balance_invoice_sent"] == row.balance_invoice.invoice_id
+    assert response.json()["balance_invoice_fee"] == "50.00"
+    assert _fees(db_session, owner.id)[row.balance_invoice.invoice_id] == 5000
+    # The receiver gets the balance invoice like any other (no silent invoices).
+    assert sent.await_count == 1
+    assert sent.await_args.kwargs["customer_email"] == "ada@example.com"
+    assert sent.await_args.kwargs["invoice"].invoice_id == row.balance_invoice.invoice_id
     balance_id = row.balance_invoice.id
-    # Setting it again reuses the same balance invoice.
     assert client.put(f"/ops/deliveries/{logged['id']}/cod", json={}).status_code == 200
     db_session.refresh(row)
-    assert row.balance_invoice_id == balance_id
+    assert row.balance_invoice_id == balance_id and sent.await_count == 1
 
     done = client.post(f"{ride}/deliver", json={"collected_amount": "14000", "method": "cash"})
     assert done.status_code == 200, done.text
-    row, paid = _order_payments(db_session, logged["id"])
-    assert row.balance_invoice.status == "paid" and paid == [Decimal("14000.00")]
-    assert db_session.query(DeliveryCash).filter_by(request_id=row.id).one().recorded_payment == Decimal("14000.00")
+    db_session.refresh(row.balance_invoice)
+    assert row.balance_invoice.status == "awaiting_confirmation"
+    assert client.patch(f"/invoices/{row.balance_invoice.invoice_id}", json={"status": "paid"}).status_code == 200
+    db_session.refresh(row.balance_invoice)
+    assert row.balance_invoice.status == "paid"
+    assert db_session.query(models.InvoicePayment).count() == 0
     assert db_session.query(models.Invoice).filter(models.Invoice.invoice_type == "revenue").count() == 2
 
 
-def test_cod_on_unpaid_deposit_pays_deposit_then_balance_without_double_counting(
-    client, db_session, manual_store,  # noqa: F811
-):
+def test_cod_on_unpaid_deposit_collects_only_the_deposit_invoice(client, db_session, manual_store):  # noqa: F811
     owner, product, _, _ = manual_store
     logged, deposit = _deposit_order(client, product.id)
     ride = _ride(client, logged["id"])
+    assert client.put(f"/ops/deliveries/{logged['id']}/cod", json={"amount": "19000"}).status_code == 422
     response = client.put(f"/ops/deliveries/{logged['id']}/cod", json={})
-    assert response.status_code == 200 and response.json()["cod_amount"] == "19000.00"
+    assert response.status_code == 200 and response.json()["cod_amount"] == "5000.00"
 
-    done = client.post(f"{ride}/deliver", json={"collected_amount": "20000", "method": "cash"})
+    done = client.post(f"{ride}/deliver", json={"collected_amount": "5000", "method": "cash"})
     assert done.status_code == 200, done.text
-    row, paid = _order_payments(db_session, logged["id"])
-    assert row.invoice.status == "paid" and row.balance_invoice.status == "paid"
-    assert paid == [Decimal("5000.00"), Decimal("14000.00")]  # the extra 1000 isn't booked as revenue
-    cash = db_session.query(DeliveryCash).filter_by(request_id=row.id).one()
-    assert cash.recorded_payment == Decimal("19000.00") and cash.collected_amount == Decimal("20000.00")
+    row = db_session.get(models.StorefrontRequest, logged["id"])
+    db_session.refresh(row)
+    db_session.refresh(row.invoice)
+    assert row.invoice.status == "awaiting_confirmation" and row.balance_invoice is None
+    assert db_session.query(models.InvoicePayment).count() == 0
 
 
 def test_receiver_tracking_shows_what_to_pay_never_the_merchant_fee(client, db_session, manual_store):  # noqa: F811
@@ -493,3 +519,143 @@ def test_receiver_tracking_shows_what_to_pay_never_the_merchant_fee(client, db_s
     assert tracked[0]["merchant_job"] and tracked[0]["amount"] == "15000.00"
     assert tracked[0]["cod_amount"] == "15000.00" and tracked[0]["already_paid"] is False
     assert tracked[1]["amount"] == "0.00" and tracked[1]["cod_amount"] is None and tracked[1]["already_paid"] is True
+
+
+# ── Merchant fee invoices (every sale goes through a SuoOps invoice) ──────────
+
+
+def _merchant_jobs(client, text, **merchant):
+    body = {"name": "Ada Fabrics", "phone": "08031112222", "email": "ada.fabrics@example.com", **merchant}
+    merchant_id = client.post("/ops/merchants", json=body).json()["id"]
+    created = client.post(
+        f"/ops/merchants/{merchant_id}/deliveries/bulk", json={"text": text, "dry_run": False},
+    ).json()["created"]
+    return merchant_id, created
+
+
+def _deliver(client, request_id, collected="0"):
+    ride = _ride(client, request_id)
+    assert client.post(f"{ride}/status", json={"status": "out_for_delivery"}).status_code == 200
+    done = client.post(f"{ride}/deliver", json={"collected_amount": collected, "method": "cash"})
+    assert done.status_code == 200, done.text
+
+
+def _fees(db_session, owner_id):
+    return {e.reference: -e.amount_kobo for e in db_session.query(WalletEntry).filter_by(
+        user_id=owner_id, kind="invoice_fee")}
+
+
+def test_invoice_merchant_bills_each_delivered_job_once_with_the_normal_fee(
+    client, db_session, manual_store, monkeypatch,  # noqa: F811
+):
+    owner, _, _, _ = manual_store
+    owner = db_session.get(models.User, owner.id)
+    owner.wallet_balance_kobo = 100_000
+    db_session.commit()
+    sent = AsyncMock(return_value={"email": True, "whatsapp": False})
+    monkeypatch.setattr("app.services.notification_service.NotificationService.send_invoice_notification", sent)
+    text = ("12 Allen Avenue, Ikeja, 08031234567, 15000, 2500\n"
+            "3 Bode Thomas, Surulere, 08051112223, 8000, 1500\n"
+            "9 Awolowo Road, Ikoyi, 08061112224, 4000, 1000\n"
+            "7 Free Lane, Yaba, 08061112225, 3000, 0")
+    merchant_id, (first, second, third, free) = _merchant_jobs(client, text)
+    invoice_path = f"/ops/merchants/{merchant_id}/invoice"
+    assert client.post(invoice_path, json={}).status_code == 409  # nothing delivered yet
+    _deliver(client, first, "15000")
+    _deliver(client, second, "8000")
+    _deliver(client, free, "3000")
+
+    board = client.get("/ops/board").json()
+    card = _card(board, f"order:{first}")
+    assert card["invoice_needed"] == "merchant_fee" and card["merchant_id"] == merchant_id
+
+    billed = client.post(invoice_path, json={})
+    assert billed.status_code == 200, billed.text
+    body = billed.json()
+    assert body["amount"] == "4000.00" and body["deliveries"] == 3 and body["remaining"] == 0
+    assert body["sent_to"] == ["WhatsApp", "email"]
+    # The normal wallet fee, charged through the usual invoice path (the free delivery is on it too).
+    assert _fees(db_session, owner.id) == {body["invoice_id"]: 5000} and body["suoops_fee"] == "50.00"
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=body["invoice_id"]).one()
+    assert invoice.status == "pending" and invoice.customer.name == "Ada Fabrics"
+    assert [line.description.split(" on ")[0] for line in invoice.lines] == [
+        f"Delivery #{first}", f"Delivery #{second}", f"Delivery #{free}"]
+    assert invoice.lines[-1].unit_price == Decimal("0")
+    assert sent.await_count == 1 and sent.await_args.kwargs["customer_email"] == "ada.fabrics@example.com"
+    assert db_session.query(WhatsAppOutbound).filter_by(invoice_id=invoice.id).count() == 1
+    assert client.post(invoice_path, json={}).status_code == 409  # never billed twice
+    assert _card(client.get("/ops/board").json(), f"order:{first}")["invoice_needed"] is None
+
+    statement = client.get(f"/ops/merchants/{merchant_id}/statement").json()
+    by_id = {item["request_id"]: item for item in statement["items"]}
+    assert by_id[first]["fee_invoice_id"] == body["invoice_id"] and by_id[third]["fee_invoice_id"] is None
+    assert statement["totals"]["fees_not_invoiced"] == "0.00" and statement["totals"]["invoice_fee"] is None
+    # COD cash is the merchant's money; only the fees are the dispatch business's sale.
+    assert db_session.query(models.Invoice).count() == 1
+
+    _deliver(client, third, "4000")
+    totals = client.get(f"/ops/merchants/{merchant_id}/statement").json()["totals"]
+    assert totals["deliveries_not_invoiced"] == 1 and totals["invoice_fee"] == "50.00"
+    assert client.get("/ops/merchants").json()["invoice_fee_from"] == "50.00"
+    again = client.post(invoice_path, json={}).json()
+    assert again["amount"] == "1000.00" and again["deliveries"] == 1
+    assert client.patch(f"/invoices/{again['invoice_id']}", json={"status": "cancelled"}).status_code == 200
+    rebilled = client.post(invoice_path, json={}).json()  # a cancelled invoice frees the job
+    assert rebilled["amount"] == "1000.00" and rebilled["invoice_id"] != again["invoice_id"]
+    # Cancelling never refunds the SuoOps fee; the new invoice pays its own.
+    assert _fees(db_session, owner.id) == {body["invoice_id"]: 5000, again["invoice_id"]: 5000,
+                                           rebilled["invoice_id"]: 5000}
+    db_session.refresh(owner)
+    assert owner.wallet_balance_kobo == 100_000 - 15_000
+
+
+def test_invoice_merchant_needs_a_contact_and_bank_details(client, db_session, manual_store):  # noqa: F811
+    owner, _, _, _ = manual_store
+    merchant_id, (job,) = _merchant_jobs(
+        client, "12 Allen Avenue, Ikeja, 08031234567, 15000, 2500", name="No Contact", phone=None, email=None,
+    )
+    _deliver(client, job, "15000")
+    missing = client.post(f"/ops/merchants/{merchant_id}/invoice", json={})
+    assert missing.status_code == 409 and "phone" in missing.text.lower()
+    assert client.patch(f"/ops/merchants/{merchant_id}", json={"phone": "08031112222"}).status_code == 200
+    owner = db_session.get(models.User, owner.id)
+    owner.account_number = None
+    db_session.commit()
+    no_bank = client.post(f"/ops/merchants/{merchant_id}/invoice", json={})
+    assert no_bank.status_code == 409 and "bank" in no_bank.text.lower()
+    db_session.expire_all()
+    assert db_session.query(DeliveryCash).filter_by(request_id=job).one().fee_invoice_key is None
+
+
+def test_weekly_merchant_invoices_run_once_per_week(client, db_session, manual_store):  # noqa: F811
+    merchant_id, (job,) = _merchant_jobs(
+        client, "12 Allen Avenue, Ikeja, 08031234567, 15000, 2500", auto_invoice=True,
+    )
+    _merchant_jobs(client, "3 Bode Thomas, Surulere, 08051112223, 8000, 1500", name="Manual Only")
+    _deliver(client, job, "15000")
+    monday = dt.datetime.combine(
+        ops_board.lagos_today() + dt.timedelta(days=8), dt.time(8, 5), LAGOS,
+    )
+    assert cod.run_weekly_merchant_invoices(db_session, monday) == {"invoiced": 1, "nothing": 0, "failed": 0}
+    assert cod.run_weekly_merchant_invoices(db_session, monday) == {"invoiced": 0, "nothing": 0, "failed": 0}
+    invoices = db_session.query(models.Invoice).all()
+    assert len(invoices) == 1 and invoices[0].amount == Decimal("2500.00")
+    assert client.get("/ops/merchants").json()["merchants"][0]["auto_invoice"] in (True, False)
+
+
+def test_board_flags_order_requests_without_an_invoice(client, db_session, manual_store, monkeypatch):  # noqa: F811
+    owner, product, _, _ = manual_store
+    logged = _log(client, product.id, needed_by=_lagos_noon(1))
+    card = _card(client.get("/ops/board").json(), f"order:{logged['id']}")
+    assert card["invoice_needed"] == "order"
+    request = client.get(f"{INBOX}/{logged['id']}")
+    assert request.status_code == 200 and request.json()["id"] == logged["id"]
+    _invoice(client, logged)
+    assert _card(client.get("/ops/board").json(), f"order:{logged['id']}")["invoice_needed"] is None
+    assert client.get(f"{INBOX}/{logged['id']}").status_code == 404  # no longer waiting for an invoice
+
+    second = _log(client, product.id)
+    other = _user(db_session, "rival3@example.com", "Rival")
+    db_session.commit()
+    _act_as(monkeypatch, other.id)
+    assert client.get(f"{INBOX}/{second['id']}").status_code == 404

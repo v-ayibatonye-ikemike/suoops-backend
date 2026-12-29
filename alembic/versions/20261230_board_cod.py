@@ -50,6 +50,8 @@ def upgrade() -> None:
         sa.Column("customer_id", sa.Integer(), sa.ForeignKey("customer.id", ondelete="CASCADE"), nullable=False),
         sa.Column("pickup_address", sa.String(200), nullable=True),
         sa.Column("default_fee", _MONEY, nullable=True),
+        sa.Column("auto_invoice", sa.Boolean(), server_default=sa.false(), nullable=False),
+        sa.Column("auto_invoiced_through", sa.Date(), nullable=True),
         sa.Column("created_at", _TS, server_default=sa.func.now(), nullable=False),
         sa.UniqueConstraint("user_id", "customer_id", name="uq_dispatch_merchant_customer"),
     )
@@ -77,6 +79,7 @@ def upgrade() -> None:
         sa.Column("collected_rider_name", sa.String(100), nullable=True),
         sa.Column("collected_rider_phone", sa.String(20), nullable=True),
         sa.Column("recorded_payment", _MONEY, nullable=True),
+        sa.Column("fee_invoice_key", sa.String(64), nullable=True),
         sa.Column("code_hash", sa.String(64), nullable=True),
         sa.Column("code_failures", sa.Integer(), server_default="0", nullable=False),
         sa.Column("code_sent_at", _TS, nullable=True),

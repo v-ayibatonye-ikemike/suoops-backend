@@ -8,7 +8,8 @@
   one delivery (a ``StorefrontRequest``). The code is stored as an HMAC only.
 - ``RiderHandover``: money a rider handed to the business for one Lagos day.
 - ``DispatchMerchant``: a business a dispatch company delivers for. The merchant
-  itself is a ``Customer`` row so invoices can reuse it.
+  itself is a ``Customer`` row so invoices can reuse it. Delivery fees are billed to
+  the merchant on a SuoOps invoice (on demand or weekly), each fee at most once.
 """
 
 from __future__ import annotations
@@ -67,6 +68,10 @@ class DispatchMerchant(Base):
     customer_id: Mapped[int] = mapped_column(ForeignKey("customer.id", ondelete="CASCADE"))
     pickup_address: Mapped[str | None] = mapped_column(String(200))
     default_fee: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    # Invoice this merchant every Monday for last week's unbilled delivery fees.
+    auto_invoice: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    # Last Sunday (Lagos) covered by the weekly invoice; keeps the weekly run idempotent.
+    auto_invoiced_through: Mapped[dt.date | None] = mapped_column(Date)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, server_default=func.now())
 
 
@@ -92,6 +97,9 @@ class DeliveryCash(Base):
     collected_rider_phone: Mapped[str | None] = mapped_column(String(20))
     # Part of the collection recorded as a payment on the order's invoice (own sales only).
     recorded_payment: Mapped[Decimal | None] = mapped_column(Numeric(18, 2))
+    # Merchant deliveries: ``source_message_key`` of the SuoOps invoice that billed this fee
+    # to the merchant. Unbilled while NULL or while that invoice is missing or cancelled.
+    fee_invoice_key: Mapped[str | None] = mapped_column(String(64))
     code_hash: Mapped[str | None] = mapped_column(String(64))
     code_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     code_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))

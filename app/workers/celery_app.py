@@ -134,6 +134,10 @@ def _create_celery() -> Celery:
                 "task": "ops.cod_summary",
                 "schedule": crontab(minute=0, hour=18),  # 19:00 WAT
             },
+            "ops-weekly-merchant-invoices": {
+                "task": "ops.weekly_merchant_invoices",
+                "schedule": crontab(minute=5, hour=7, day_of_week=1),  # Monday 08:05 WAT
+            },
             "daily-financial-integrity": {
                 "task": "integrity.reconcile",
                 "schedule": crontab(minute=30, hour=5),  # 05:30 UTC = 06:30 WAT
