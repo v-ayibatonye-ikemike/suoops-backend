@@ -2201,7 +2201,7 @@ def track_order(
             "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL), "whatsapp_url": _wa_url(owner),
         },
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
-        "steps": [] if current in ("declined", "cancelled") else orders.steps(row, invoice),
+        "steps": [] if current in ("declined", "cancelled", "no_show") else orders.steps(row, invoice),
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "duration_minutes": row.duration_minutes,
         "created_at": _iso(row.created_at), "updated_at": _iso(row.fulfilment_updated_at),

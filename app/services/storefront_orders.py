@@ -29,6 +29,7 @@ LABELS = {
     "completed": "Completed",
     "declined": "Declined by the seller",
     "cancelled": "Cancelled",
+    "no_show": "Missed appointment",
 }
 RANK = {None: 0, "preparing": 1, "ready": 2, "out_for_delivery": 2, "completed": 3}
 
@@ -61,6 +62,7 @@ def fully_paid(request: StorefrontRequest, invoice: Invoice | None) -> bool:
 def can_send_balance(request: StorefrontRequest, invoice: Invoice | None) -> bool:
     return (
         request.status == "invoiced" and request.deposit_amount is not None
+        and request.fulfilment_status != "cancelled"
         and invoice is not None and invoice.status == "paid" and balance_invoice(request) is None
     )
 
@@ -84,6 +86,8 @@ def stage(request: StorefrontRequest, invoice: Invoice | None) -> str:
         return "received"
     if invoice is None or invoice.status == "cancelled":
         return "cancelled"
+    if request.appt_no_show_at is not None:
+        return "no_show"
     if request.fulfilment_status:
         return request.fulfilment_status
     if fully_paid(request, invoice):

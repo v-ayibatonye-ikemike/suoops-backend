@@ -16,6 +16,7 @@ _REQUEST_TIMES = (
     "appt_seller_alerted_at",
     "appt_confirmed_at",
     "appt_cancelled_at",
+    "appt_no_show_at",
     "rebook_nudge_sent_at",
 )
 

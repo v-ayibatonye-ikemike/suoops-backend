@@ -229,3 +229,23 @@ def seller_reschedule(
         "needed_by": appointments._aware(row.needed_by).isoformat(),
         "appointment": appointments.seller_view(row, invoice),
     }
+
+
+@router.post("/storefront/requests/{request_id}/no-show")
+def seller_mark_no_show(
+    request_id: int, background_tasks: BackgroundTasks,
+    data_owner_id: Annotated[int, Depends(get_data_owner_id)], db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """The customer didn't turn up. The invoice stays; any deposit follows the seller's policy."""
+    row = _owned(db, request_id, data_owner_id, lock=True)
+    invoice = _invoice(db, row)
+    owner = db.get(models.User, data_owner_id)
+    try:
+        appointments.mark_no_show(row, invoice, _now())
+    except appointments.AppointmentError as exc:
+        _fail(exc)
+    seller_text, customer_text = appointments.no_show_messages(row, invoice, owner)
+    contact, business = appointments.snapshot(row, owner)
+    db.commit()
+    background_tasks.add_task(appointments.notify_customer, contact, business, customer_text, customer_text)
+    return {"id": row.id, "message": seller_text, "appointment": appointments.seller_view(row, invoice)}

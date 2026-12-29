@@ -881,6 +881,8 @@ class StorefrontRequest(Base):
     appt_seller_alerted_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     appt_confirmed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     appt_cancelled_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Seller marked the customer as not turning up; the deposit follows the cancellation policy.
+    appt_no_show_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     appt_reschedule_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     rebook_nudge_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     rebook_opt_out: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)

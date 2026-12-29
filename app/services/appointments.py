@@ -78,7 +78,7 @@ def is_booking(row: StorefrontRequest) -> bool:
 
 
 def is_cancelled(row: StorefrontRequest, invoice: Invoice | None) -> bool:
-    return orders.stage(row, invoice) in ("cancelled", "declined")
+    return orders.stage(row, invoice) in ("cancelled", "declined", "no_show")
 
 
 def is_open(row: StorefrontRequest, invoice: Invoice | None) -> bool:
@@ -92,9 +92,14 @@ def is_open(row: StorefrontRequest, invoice: Invoice | None) -> bool:
 
 
 def confirmation(row: StorefrontRequest, invoice: Invoice | None) -> str | None:
-    """``confirmed`` / ``no_reply`` (reminded, no answer yet) / ``cancelled`` / ``not_sent``; None if not a booking."""
+    """``confirmed`` / ``no_reply`` (reminded, no answer yet) / ``cancelled`` / ``no_show`` / ``not_sent``.
+
+    None if not a booking.
+    """
     if not is_booking(row):
         return None
+    if row.appt_no_show_at is not None:
+        return "no_show"
     if row.appt_cancelled_at is not None or is_cancelled(row, invoice):
         return "cancelled"
     if row.appt_confirmed_at is not None:
@@ -184,6 +189,7 @@ def seller_view(row: StorefrontRequest, invoice: Invoice | None) -> dict | None:
         "reminded_at": _aware(max(reminded)).isoformat() if reminded else None,
         "confirmed_at": _aware(row.appt_confirmed_at).isoformat() if row.appt_confirmed_at else None,
         "cancelled_by_customer": row.appt_cancelled_at is not None,
+        "no_show": row.appt_no_show_at is not None,
         "reschedule_count": row.appt_reschedule_count or 0,
     }
 
@@ -278,15 +284,27 @@ def _services(row: StorefrontRequest) -> str:
     return ", ".join(names[:3]) or "your booking"
 
 
+def _payment_line(row: StorefrontRequest) -> str:
+    """Payment only ever happens on the booking's invoice (online pay link or bank transfer + "I've paid")."""
+    due = orders.payable(row, row.invoice)
+    if due is None:
+        return ""
+    return (
+        f"\nStill to pay: ₦{due.amount:,.2f} on invoice {due.invoice_id}, including at the appointment. "
+        f"Pay or view it here: {settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}"
+    )
+
+
 def _reminder_text(row: StorefrontRequest, owner: User | None, lead: str) -> str:
     when = when_text(row.needed_by)
     store = store_name(owner)
     if row.appt_confirmed_at is not None:
-        return f"Reminder: {_services(row)} with {store} is {lead}, {when} (Lagos time). See you then!"
+        text = f"Reminder: {_services(row)} with {store} is {lead}, {when} (Lagos time). See you then!"
+        return text + _payment_line(row)
     return (
         f"Reminder: {_services(row)} with {store} is {lead}, {when} (Lagos time).\n"
         "Please tap the link to Confirm, Reschedule or Cancel. You can also reply CONFIRM here."
-    )
+    ) + _payment_line(row)
 
 
 # ── Customer and seller actions ────────────────────────────────────────────
@@ -368,6 +386,42 @@ def cancel(row: StorefrontRequest, invoice: Invoice | None, now: dt.datetime) ->
     else:
         row.fulfilment_status = "cancelled"
         row.fulfilment_updated_at = now
+
+
+def mark_no_show(row: StorefrontRequest, invoice: Invoice | None, now: dt.datetime) -> None:
+    """Seller marks an invoiced booking whose time has come as missed.
+
+    The invoice is kept (that's the sale record): a paid deposit stays with the seller when their
+    policy keeps deposits; anything still unpaid stops being payable, like a cancellation.
+    """
+    if row.status != "invoiced" or not is_open(row, invoice):
+        raise AppointmentError(409, "Only an active, invoiced booking can be marked as a no-show.")
+    if _aware(row.needed_by) > now:
+        raise AppointmentError(409, "You can mark a no-show once the booking time has started.")
+    row.appt_no_show_at = now
+    row.fulfilment_status = "cancelled"
+    row.fulfilment_updated_at = now
+
+
+def no_show_messages(row: StorefrontRequest, invoice: Invoice | None, owner: User) -> tuple[str, str]:
+    """(seller message, customer message) after a no-show."""
+    deposit = row.deposit_amount is not None and bool(invoice and invoice.status == "paid")
+    when = when_text(row.needed_by)
+    seller = f"Marked {row.customer_name} as a no-show for {when}."
+    customer = f"You missed your booking with {store_name(owner)} for {when}."
+    if deposit and owner.cancel_keeps_deposit:
+        seller += f" Your policy keeps the deposit (₦{row.deposit_amount:,.2f}); its invoice stays paid."
+        customer += " As stated in their policy, the deposit is not refunded."
+    elif deposit:
+        seller += f" Your policy says the deposit (₦{row.deposit_amount:,.2f}) is refunded. Please send it back."
+        customer += " As stated in their policy, your deposit will be refunded by the business."
+    elif invoice is not None and invoice.status in ("pending", "awaiting_confirmation"):
+        seller += (
+            f" Their unpaid invoice {invoice.invoice_id} can no longer be paid online;"
+            " cancel it in Invoices if you won't collect."
+        )
+    customer += " Contact them to book another time."
+    return seller, customer
 
 
 def cancel_messages(row: StorefrontRequest, invoice: Invoice | None, owner: User) -> tuple[str, str]:
@@ -596,6 +650,7 @@ def send_rebook_nudges(db: Session, now: dt.datetime | None = None) -> dict[str,
                 req.rebook_nudge_sent_at.is_(None),
                 req.rebook_opt_out.is_(False),
                 req.appt_cancelled_at.is_(None),
+                req.appt_no_show_at.is_(None),
                 req.needed_by <= now - dt.timedelta(weeks=shortest),
                 req.needed_by >= now - dt.timedelta(weeks=longest) - REBOOK_LOOKBACK,
             )

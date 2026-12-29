@@ -112,6 +112,7 @@ def test_whatsapp_confirm_reply_confirms_the_reminded_booking(client, db_session
 def test_customer_reschedule_uses_free_slots_and_policy(client, db_session, salon):
     owner, _, payload, notify, day = salon
     token, row = _book(client, db_session, payload, _at(day, "10:00"), "ada@example.com", deposit_amount="5000")
+    invoice_id = row.invoice_id
     _book(client, db_session, payload, _at(day, "11:00"), "bola@example.com")
     slots = client.get(f"/public/orders/{token}/appointment/slots?date={day}").json()["slots"]
     # Its own time counts as free; the neighbour's hour does not.
@@ -126,6 +127,7 @@ def test_customer_reschedule_uses_free_slots_and_policy(client, db_session, salo
     assert moved.json()["appointment"]["status"] == "confirmed"
     db_session.refresh(row)
     assert row.appt_reschedule_count == 1 and row.deposit_amount is not None
+    assert row.invoice_id == invoice_id  # The same invoice (and any deposit on it) moves with the booking.
     assert "moved their booking" in _sent_to(notify, owner.email)[0]
     assert "deposit already paid still counts" in _sent_to(notify, owner.email)[0]
     tracked = _track(client, f"/track/{token}").json()
@@ -287,3 +289,56 @@ def test_rebook_nudge_once_after_interval_with_opt_out(client, db_session, salon
     assert appointments.send_rebook_nudges(db_session, later + dt.timedelta(hours=3)) == {"nudges": 0}
     db_session.refresh(other_row)
     assert other_row.rebook_nudge_sent_at is not None
+
+
+def test_no_show_keeps_the_invoice_and_follows_the_deposit_policy(client, db_session, salon, monkeypatch):
+    from app.api import routes_appointments
+
+    owner, product, payload, notify, day = salon
+    token, row = _book(client, db_session, payload, _at(day, "10:00"), "ada@example.com", deposit_amount="5000")
+    assert client.patch(f"/invoices/{row.invoice.invoice_id}", json={"status": "paid"}).status_code == 200
+    unpaid, unpaid_row = _book(client, db_session, payload, _at(day, "13:00"), "bola@example.com")
+    waiting, waiting_row = _book(client, db_session, payload, _at(day, "15:00"), "chi@example.com", invoice=False)
+    # Only once the booking time has started.
+    assert client.post(f"{INBOX}/{row.id}/no-show").status_code == 409
+
+    monkeypatch.setattr(routes_appointments, "_now", lambda: _at(day, "16:00"))
+    # Un-invoiced requests were never accepted, so there's nothing to mark.
+    assert client.post(f"{INBOX}/{waiting_row.id}/no-show").status_code == 409
+    notify.reset_mock()
+    marked = client.post(f"{INBOX}/{row.id}/no-show")
+    assert marked.status_code == 200 and marked.json()["appointment"]["confirmation"] == "no_show"
+    assert "keeps the deposit" in marked.json()["message"]
+    assert "deposit is not refunded" in _sent_to(notify, "ada@example.com")[0]
+    db_session.refresh(row)
+    assert row.invoice is not None and row.invoice.status == "paid" and row.appt_no_show_at is not None
+    tracked = _track(client, f"/track/{token}").json()
+    assert tracked["stage"] == "no_show" and tracked["stage_label"] == "Missed appointment"
+    assert tracked["pay_url"] is None and tracked["appointment"]["can_reschedule"] is False
+    assert client.post(f"{INBOX}/{row.id}/no-show").status_code == 409
+
+    owner.cancel_keeps_deposit = False
+    db_session.commit()
+    other = client.post(f"{INBOX}/{unpaid_row.id}/no-show").json()["message"]
+    assert "can no longer be paid online" in other
+    db_session.refresh(unpaid_row)
+    assert unpaid_row.invoice.status == "pending"  # Kept as the sale record; the seller decides.
+    assert _track(client, f"/track/{unpaid}").json()["pay_url"] is None
+
+    # No-shows don't get a "time to rebook" nudge.
+    product.rebook_after_weeks = 4
+    db_session.commit()
+    later = _at(day, "10:00") + dt.timedelta(weeks=4, hours=1)
+    assert appointments.send_rebook_nudges(db_session, later)["nudges"] == 0
+
+
+def test_reminders_point_to_the_invoice_for_anything_still_unpaid(client, db_session, salon):
+    _, _, payload, notify, day = salon
+    _, unpaid = _book(client, db_session, payload, _at(day, "10:00"), "ada@example.com")
+    _, paid = _book(client, db_session, payload, _at(day, "13:00"), "bola@example.com")
+    assert client.patch(f"/invoices/{paid.invoice.invoice_id}", json={"status": "paid"}).status_code == 200
+    notify.reset_mock()
+    assert appointments.send_reminders(db_session, _at(day - dt.timedelta(days=1), "18:15"))["day_before"] == 2
+    [message] = _sent_to(notify, "ada@example.com")
+    assert f"on invoice {unpaid.invoice.invoice_id}" in message and f"/pay/{unpaid.invoice.invoice_id}" in message
+    assert "Still to pay" not in _sent_to(notify, "bola@example.com")[0]
