@@ -84,9 +84,7 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
             _exists(StorefrontReview, StorefrontReview.user_id == owner_id).label("has_reviews"),
             _exists(JobCard, JobCard.user_id == owner_id).label("has_job_cards"),
             _exists(Quote, Quote.user_id == owner_id).label("has_quotes"),
-            _exists(Quote, Quote.user_id == owner_id, Quote.status.in_(("approved", "invoiced"))).label(
-                "has_approved_quote"
-            ),
+            _exists(Quote, Quote.user_id == owner_id, Quote.status == "approved").label("has_approved_quote"),
             _exists(
                 AICollectionDraft, AICollectionDraft.data_owner_id == owner_id, AICollectionDraft.sent_at.isnot(None)
             ).label("has_sent_reminder"),

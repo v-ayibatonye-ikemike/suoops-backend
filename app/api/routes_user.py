@@ -109,9 +109,7 @@ class FeatureUsageOut(BaseModel):
     has_sent_reminder: bool = Field(description="A reviewed payment reminder has been sent from Collections.")
     has_job_cards: bool = Field(default=False, description="At least one job card (item left for repair) exists.")
     has_quotes: bool = Field(default=False, description="At least one quote exists.")
-    has_approved_quote: bool = Field(
-        default=False, description="A customer approved a quote (or it was approved and invoiced).",
-    )
+    has_approved_quote: bool = Field(default=False, description="An approved quote is waiting to be invoiced.")
     online_payments_enabled: bool = Field(description="Online payments are active.")
     has_logo: bool = Field(description="A business logo is saved.")
     whatsapp_connected: bool = Field(description="The signed-in user's own WhatsApp number is verified.")
