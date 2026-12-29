@@ -24,6 +24,10 @@ def product_to_out(product) -> schemas.ProductOut:
         track_stock=product.track_stock,
         fulfilment_type=getattr(product, "fulfilment_type", "physical"),
         duration_minutes=getattr(product, "duration_minutes", None),
+        **(
+            {field: getattr(product, field, None) for field in schemas.STAY_FIELDS}
+            if getattr(product, "fulfilment_type", None) == "stay" else {}
+        ),
         # Stored product image is a short-lived presigned URL; re-sign so the
         # dashboard inventory thumbnails don't expire (~1h) into broken images.
         image_url=s3_client.refresh_presigned_url(product.image_url),

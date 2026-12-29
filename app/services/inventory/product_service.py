@@ -13,7 +13,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import joinedload
 
 from app.models.inventory_models import Product, ProductCategory, StockMovement, StockMovementType
-from app.models.inventory_schemas import ProductCreate, ProductUpdate
+from app.models.inventory_schemas import STAY_FIELDS, ProductCreate, ProductUpdate
 from app.services.inventory.base import BaseInventoryService
 
 logger = logging.getLogger(__name__)
@@ -105,11 +105,13 @@ class ProductService(BaseInventoryService):
             duration_minutes=data.duration_minutes,
             image_url=data.image_url,
         )
+        if data.fulfilment_type == "stay":
+            _apply_stay_defaults(product, data.model_dump(include=set(STAY_FIELDS)))
         self._db.add(product)
         self._db.flush()  # Get the product ID
 
         # Create opening stock movement if initial quantity > 0
-        if data.quantity_in_stock > 0 and data.track_stock:
+        if data.quantity_in_stock > 0 and product.track_stock:
             movement = StockMovement(
                 user_id=self._user_id,
                 product_id=product.id,
@@ -262,8 +264,11 @@ class ProductService(BaseInventoryService):
             if resulting_type == "physical":
                 update_data.pop("quantity_in_stock")
 
+        stay_updates = {key: update_data.pop(key) for key in STAY_FIELDS if key in update_data}
         for key, value in update_data.items():
             setattr(product, key, value)
+        if product.fulfilment_type == "stay":
+            _apply_stay_defaults(product, stay_updates)
 
         self._db.commit()
         self._db.refresh(product)
@@ -280,3 +285,18 @@ class ProductService(BaseInventoryService):
         self._db.commit()
         logger.info("Deleted product: %s (id=%s)", product.name, product.id)
         return True
+
+
+def _apply_stay_defaults(product: Product, fields: dict) -> None:
+    """A stay unit is priced per night and booked by date, never by stock or time slot."""
+    for key, value in fields.items():
+        setattr(product, key, value)
+    product.track_stock = False
+    product.duration_minutes = None
+    product.unit = "night"
+    product.units_available = product.units_available or 1
+    product.min_nights = product.min_nights or 1
+    product.check_in_time = product.check_in_time or "14:00"
+    product.check_out_time = product.check_out_time or "12:00"
+    if product.max_nights and product.max_nights < product.min_nights:
+        raise ValueError("Maximum nights can't be less than minimum nights.")

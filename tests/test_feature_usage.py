@@ -33,7 +33,7 @@ def test_new_business_has_no_usage(client, db_session):
 
     assert response.status_code == 200
     body = response.json()
-    assert {key for key, value in body.items() if value not in (0, False)} == set()
+    assert {key for key, value in body.items() if value not in (0, False, None)} == set()
     assert body["has_store"] is False and body["team_members_count"] == 0
 
 
@@ -121,6 +121,10 @@ def test_usage_reflects_records_and_team_members_see_owner_business(client, db_s
         "products_count": 2,
         "products_with_photo_count": 1,
         "has_bookable_services": True,
+        "has_stays": False,
+        "has_calendar_sync": False,
+        "business_niche": None,
+        "business_niche_set": False,
         "has_store": True,
         "storefront_orders_count": 1,
         "has_logged_order": True,

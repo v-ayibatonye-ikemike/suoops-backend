@@ -35,6 +35,8 @@ payments.csv       Part payments recorded against invoices. Invoices paid in one
                    paid date and amount in invoices.csv (paid_at, amount_paid).
 orders.csv         Orders and bookings from your store: status, fulfilment stage, pickup/delivery,
                    needed-by date, deposit and the linked invoice numbers.
+stays.csv          Stay bookings (shortlets/rooms): unit, check-in/out dates, nights, guests,
+                   nightly total, cleaning fee, refundable caution fee and how it was settled.
 expenses.csv       Your expenses, including the sale/order each cost was linked to (if any).
 
 Notes
@@ -159,6 +161,24 @@ def _orders(db: Session, owner_id: int):
         )
 
 
+def _stays(db: Session, owner_id: int):
+    from app.models.inventory_models import Product
+    from app.models.stay_models import StayBooking
+
+    q = (
+        db.query(StayBooking, Product.name)
+        .join(Product, Product.id == StayBooking.product_id)
+        .filter(StayBooking.user_id == owner_id)
+        .order_by(StayBooking.id)
+    )
+    for b, unit in q.yield_per(_BATCH):
+        yield (
+            b.id, b.request_id, unit, b.check_in, b.check_out, (b.check_out - b.check_in).days, b.guests, b.units,
+            b.status, b.source, b.secured_at, b.nights_total, b.cleaning_fee, b.caution_fee, b.caution_status,
+            b.caution_deducted, b.caution_reason, b.caution_settled_at,
+        )
+
+
 def _expenses(db: Session, owner_id: int):
     linked = aliased(Invoice)
     q = (
@@ -192,6 +212,9 @@ FILES: list[tuple[str, list[str], object]] = [
                     "fulfilment_method", "needed_by", "duration_minutes", "customer_name", "customer_phone",
                     "customer_email", "delivery_address", "items", "amount", "order_total", "deposit_amount",
                     "invoice_number", "balance_invoice_number"], _orders),
+    ("stays.csv", ["booking_id", "order_id", "unit", "check_in", "check_out", "nights", "guests", "units",
+                   "status", "source", "secured_at", "nights_total", "cleaning_fee", "caution_fee",
+                   "caution_status", "caution_deducted", "caution_reason", "caution_settled_at"], _stays),
     ("expenses.csv", ["expense_id", "date", "category", "description", "merchant", "amount", "currency",
                       "status", "has_receipt", "input_method", "channel", "notes", "linked_invoice_number"],
      _expenses),

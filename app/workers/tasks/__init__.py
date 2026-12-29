@@ -70,6 +70,12 @@ from .retention_tasks import refresh_merchants
 from .social_marketing_tasks import (
     run_daily_promotion,
 )
+from .stay_tasks import (
+    run_stay_automation,
+    send_checkin_pack,
+    send_stay_morning_summary,
+    sync_stay_calendars,
+)
 from .tax_tasks import (
     generate_previous_month_reports,
     transmit_invoice,
@@ -84,6 +90,10 @@ __all__ = [
     "send_admin_announcement",
     "reconcile_financial_integrity",
     "send_order_reminders",
+    "run_stay_automation",
+    "send_checkin_pack",
+    "send_stay_morning_summary",
+    "sync_stay_calendars",
     "refresh_merchants",
     # PDF tasks
     "generate_invoice_pdf_async",

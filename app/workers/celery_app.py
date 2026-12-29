@@ -114,6 +114,18 @@ def _create_celery() -> Celery:
                 "task": "storefront.order_reminders",
                 "schedule": crontab(minute=15),
             },
+            "stays-automation": {
+                "task": "stays.automation",
+                "schedule": crontab(minute="*/15"),
+            },
+            "stays-calendar-sync": {
+                "task": "stays.sync_calendars",
+                "schedule": crontab(minute="7,37"),
+            },
+            "stays-morning-summary": {
+                "task": "stays.morning_summary",
+                "schedule": crontab(minute=0, hour=6),  # 06:00 UTC = 07:00 WAT
+            },
             "daily-financial-integrity": {
                 "task": "integrity.reconcile",
                 "schedule": crontab(minute=30, hour=5),  # 05:30 UTC = 06:30 WAT

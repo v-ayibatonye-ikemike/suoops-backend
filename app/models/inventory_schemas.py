@@ -10,7 +10,7 @@ import datetime as dt
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # ============================================================================
 # Product Category Schemas
@@ -56,8 +56,42 @@ class ProductCategoryOut(BaseModel):
 # Product Schemas
 # ============================================================================
 
+_HHMM = r"^([01]\d|2[0-3]):[0-5]\d$"
+STAY_FIELDS = (
+    "units_available", "weekend_price", "min_nights", "max_nights", "max_guests", "check_in_time",
+    "check_out_time", "caution_fee", "cleaning_fee", "house_rules", "stay_address", "stay_directions",
+)
 
-class ProductCreate(BaseModel):
+
+class StayFieldsIn(BaseModel):
+    """Fields for a rentable unit (``fulfilment_type="stay"``); ignored for other products.
+
+    ``selling_price`` is the nightly rate; ``weekend_price`` replaces it on Friday and
+    Saturday nights. ``stay_address`` and ``stay_directions`` are private: they are only
+    sent to a guest once the booking is paid.
+    """
+
+    units_available: int | None = Field(None, ge=1, le=500)
+    weekend_price: Decimal | None = Field(None, gt=0)
+    min_nights: int | None = Field(None, ge=1, le=365)
+    max_nights: int | None = Field(None, ge=1, le=365)
+    max_guests: int | None = Field(None, ge=1, le=100)
+    check_in_time: str | None = Field(None, pattern=_HHMM)
+    check_out_time: str | None = Field(None, pattern=_HHMM)
+    caution_fee: Decimal | None = Field(None, ge=0)
+    cleaning_fee: Decimal | None = Field(None, ge=0)
+    house_rules: str | None = Field(None, max_length=4000)
+    stay_address: str | None = Field(None, max_length=300)
+    stay_directions: str | None = Field(None, max_length=4000)
+
+    @model_validator(mode="after")
+    def _nights_range(self):
+        if self.min_nights and self.max_nights and self.max_nights < self.min_nights:
+            raise ValueError("Maximum nights can't be less than minimum nights.")
+        return self
+
+
+class ProductCreate(StayFieldsIn):
     """Schema for creating a product."""
 
     # Optional — auto-generated from the name when blank, so non-technical users
@@ -81,7 +115,7 @@ class ProductCreate(BaseModel):
     # Flags
     track_stock: bool = True
     # Fulfilment: physical items are delivered; service/digital are not.
-    fulfilment_type: Literal["physical", "service", "digital"] = "physical"
+    fulfilment_type: Literal["physical", "service", "digital", "stay"] = "physical"
     # Bookable services: minutes one booking takes (defaults to 60).
     duration_minutes: int | None = Field(None, ge=15, le=720)
 
@@ -92,7 +126,7 @@ class ProductCreate(BaseModel):
     storefront_bundle_label: str | None = None
 
 
-class ProductUpdate(BaseModel):
+class ProductUpdate(StayFieldsIn):
     """Schema for updating a product."""
 
     sku: str | None = Field(None, min_length=1, max_length=50)
@@ -113,7 +147,7 @@ class ProductUpdate(BaseModel):
 
     track_stock: bool | None = None
     is_active: bool | None = None
-    fulfilment_type: Literal["physical", "service", "digital"] | None = None
+    fulfilment_type: Literal["physical", "service", "digital", "stay"] | None = None
     duration_minutes: int | None = Field(None, ge=15, le=720)
     image_url: str | None = None
     # Opt out of the storefront-wide social promotion opt-in for this one item.
@@ -147,6 +181,19 @@ class ProductOut(BaseModel):
     fulfilment_type: str = "physical"
     duration_minutes: int | None = None
     exclude_from_social: bool = False
+    # Stay units only (fulfilment_type "stay"); None otherwise.
+    units_available: int | None = None
+    weekend_price: Decimal | None = None
+    min_nights: int | None = None
+    max_nights: int | None = None
+    max_guests: int | None = None
+    check_in_time: str | None = None
+    check_out_time: str | None = None
+    caution_fee: Decimal | None = None
+    cleaning_fee: Decimal | None = None
+    house_rules: str | None = None
+    stay_address: str | None = None
+    stay_directions: str | None = None
 
     image_url: str | None = None
 

@@ -16,6 +16,7 @@ from app.models.ai_models import AICollectionDraft
 from app.models.group_order_models import GroupOrder
 from app.models.inventory_models import Product
 from app.models.models import Invoice, InvoicePayment, StorefrontRequest, StorefrontReview, User
+from app.models.stay_models import StayCalendarSource
 from app.models.tax_models import TaxProfile
 from app.models.team_models import Team, TeamMember
 from app.models.ticket_models import TicketEvent
@@ -70,6 +71,8 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
                 "products_with_photo_count"
             ),
             _exists(Product, *active_product, Product.fulfilment_type == "service").label("has_bookable_services"),
+            _exists(Product, *active_product, Product.fulfilment_type == "stay").label("has_stays"),
+            _exists(StayCalendarSource, StayCalendarSource.user_id == owner_id).label("has_calendar_sync"),
             _count(StorefrontRequest, *order).label("storefront_orders_count"),
             _exists(StorefrontRequest, *order, StorefrontRequest.source == "seller").label("has_logged_order"),
             _exists(StorefrontRequest, *order, StorefrontRequest.rider_token.isnot(None)).label("has_rider_link"),
@@ -108,5 +111,7 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
         has_logo=bool(user.logo_url),
         whatsapp_connected=bool(viewer.phone_verified and viewer.phone),
         bank_details_set=bool(user.bank_name and user.account_number and user.account_name),
+        business_niche=user.business_niche,
+        business_niche_set=user.business_niche_confirmed_at is not None,
     )
     return usage

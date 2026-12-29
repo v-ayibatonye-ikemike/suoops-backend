@@ -8,7 +8,7 @@ work without an enabled storefront.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -64,9 +64,19 @@ class LogOrderIn(BaseModel):
     reference_photo: str | None = Field(default=None, max_length=600_000)
     rider_name: str | None = Field(default=None, max_length=100, pattern=_ONE_LINE)
     rider_phone: str | None = Field(default=None, max_length=24)
+    check_in: date | None = None
+    check_out: date | None = None
+    guests: int | None = Field(default=None, ge=1, le=500)
+    confirmed: bool = False
 
     @model_validator(mode="after")
     def validate_order(self) -> LogOrderIn:
+        if (self.check_in is None) != (self.check_out is None):
+            raise ValueError("Choose both the check-in and check-out dates.")
+        if self.check_in is not None and (self.needed_by is not None or self.duration_minutes):
+            raise ValueError("A stay is booked by check-in and check-out dates, not a time.")
+        if self.check_in is None and (self.guests is not None or self.confirmed):
+            raise ValueError("Guests and confirmation are only for stays.")
         if self.fulfilment_method != "delivery":
             if self.pickup_address or self.rider_name or self.rider_phone:
                 raise ValueError("Pickup address and rider details are only for deliveries.")
@@ -137,9 +147,10 @@ def log_order(
         product.id: product
         for product in db.query(Product).filter(Product.user_id == data_owner_id, Product.id.in_(ids)).all()
     } if ids else {}
+    stay_quote = _stay_quote(payload, products)
     lines: list[dict] = []
     total = Decimal("0")
-    for item in payload.items:
+    for item in [] if stay_quote else payload.items:
         product = products.get(item.product_id) if item.product_id is not None else None
         if item.product_id is not None and product is None:
             raise HTTPException(422, "One of the products was not found. Refresh and try again.")
@@ -148,6 +159,12 @@ def log_order(
             "unit_price": str(item.unit_price), "product_id": product.id if product else None,
         })
         total += item.unit_price * item.quantity
+    if stay_quote:
+        lines = [{**line, "unit_price": str(line["unit_price"])} for line in stay_quote.lines()]
+        lines[0]["unit_price"] = str(payload.items[0].unit_price)
+        if payload.items[0].description:
+            lines[0]["description"] = payload.items[0].description[:200]
+        total = sum((Decimal(line["unit_price"]) * line["quantity"] for line in lines), Decimal("0"))
     if total < MIN_SALE_NAIRA:
         raise HTTPException(422, f"Minimum order is ₦{MIN_SALE_NAIRA}.")
 
@@ -174,8 +191,44 @@ def log_order(
         tracking_token=orders.new_token(),
     )
     db.add(row)
+    if stay_quote:
+        from app.services import stays
+
+        db.flush()
+        try:
+            booking, _ = stays.reserve(
+                db, owner, stay_quote.product, payload.check_in, payload.check_out, stay_quote.guests,
+                stay_quote.units, request=row, source="seller", secured=payload.confirmed, enforce_rules=False,
+            )
+        except stays.StayError as exc:
+            db.rollback()
+            raise HTTPException(exc.status, str(exc)) from exc
+        booking.nights_total = Decimal(lines[0]["unit_price"]) * stay_quote.units
     db.commit()
     return {**_request_out(row), "warnings": warnings}
+
+
+def _stay_quote(payload: LogOrderIn, products: dict[int, Product]):
+    """Price a host-logged stay. ``None`` when the order isn't a stay."""
+    from app.services import stays
+
+    has_stay = any(stays.is_stay(p) for p in products.values())
+    if not has_stay:
+        if payload.check_in is not None:
+            raise HTTPException(422, "Check-in and check-out dates are only for stay units.")
+        return None
+    if len(payload.items) != 1 or payload.items[0].product_id is None:
+        raise HTTPException(400, "Log one stay unit per booking, without other items.")
+    if payload.check_in is None:
+        raise HTTPException(422, "Choose the check-in and check-out dates.")
+    product = products[payload.items[0].product_id]
+    try:
+        return stays.quote(
+            product, payload.check_in, payload.check_out, payload.guests or 1, payload.items[0].quantity,
+            enforce_rules=False,
+        )
+    except stays.StayError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 class ChatDraftIn(BaseModel):

@@ -332,6 +332,12 @@ class InvoiceCreationMixin:
 
             apply_review_policy(self.db, invoice)
         self.db.add(invoice)
+        if pending is not None:
+            from app.services import stays
+
+            # Stays: re-check the dates under the unit lock, restart the payment hold and
+            # record the refundable caution fee this invoice collects.
+            stays.on_request_invoiced(self.db, pending, invoice, balance=pending.status == "invoiced")
         if pending is not None and pending.status == "invoiced":
             pending.balance_invoice = invoice
         elif pending is not None:

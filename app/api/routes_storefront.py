@@ -221,6 +221,11 @@ class StoreOrderItem(BaseModel):
 
 class StoreCart(BaseModel):
     items: list[StoreOrderItem] = Field(min_length=1, max_length=20)
+    # Stays only: Lagos dates (nights are [check_in, check_out)) and the number of guests.
+    # The item's quantity is the number of units (rooms) booked.
+    check_in: date_type | None = None
+    check_out: date_type | None = None
+    guests: int | None = Field(default=None, ge=1, le=100)
 
     @field_validator("items")
     @classmethod
@@ -1058,6 +1063,8 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
     """Public: a business's shareable inventory catalog."""
     from sqlalchemy.orm import joinedload
 
+    from app.api.routes_stays import public_rules
+
     owner = db.query(models.User).filter(models.User.storefront_slug == slug.lower()).first()
     if not owner:
         raise HTTPException(status_code=404, detail="Storefront not found")
@@ -1131,6 +1138,8 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
         "slug": slug.lower(),
         "business_name": owner.business_name or owner.name,
         **public_verification(owner),
+        # The owner's chosen niche (None until chosen); the frontend picks CTA wording from it.
+        "business_niche": owner.business_niche,
         "description": owner.storefront_description,
         "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL),
         "storefront_cover_url": _presign(owner.storefront_cover_url, expires_in=_PUBLIC_ASSET_TTL),
@@ -1182,6 +1191,8 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
                 # Category pack fee (₦) — one flat pack is added to an order that
                 # contains any packaged item; the frontend shows it in the total.
                 "pack_price": (float(p.category.pack_price) if p.category and p.category.pack_price else None),
+                # Stay units: booking rules and prices only — never the address or directions.
+                "stay": public_rules(p) if getattr(p, "fulfilment_type", None) == "stay" else None,
             }
             for p in products
         ],
@@ -1523,6 +1534,8 @@ def _price_cart(
     for item in payload.items:
         wanted[item.product_id] = wanted.get(item.product_id, 0) + item.quantity
     tickets.check_cart(db, pmap, wanted)
+    if stay_lines := _price_stay(payload, pmap):
+        return stay_lines[0], stay_lines[1], pmap
 
     lines: list[dict] = []
     total = Decimal("0")
@@ -1574,6 +1587,60 @@ def _price_cart(
     return lines, total, pmap
 
 
+def _price_stay(payload: StoreCart, pmap: dict[int, Product]) -> tuple[list[dict], Decimal] | None:
+    """Server-side price of a stay cart (one unit type, with dates). ``None`` for other carts."""
+    from app.services import stays
+
+    stay = [pmap[item.product_id] for item in payload.items if stays.is_stay(pmap.get(item.product_id))]
+    if not stay:
+        if payload.check_in or payload.check_out or payload.guests:
+            raise HTTPException(422, "Dates and guests are only for stays.")
+        return None
+    if len(payload.items) != 1:
+        others = [pmap.get(item.product_id) for item in payload.items]
+        if any(getattr(p, "fulfilment_type", None) == "service" for p in others):
+            raise HTTPException(400, "Stays can't be booked together with appointments. Book them separately.")
+        raise HTTPException(400, "Book one unit type at a time, with nothing else in the cart.")
+    if not (payload.check_in and payload.check_out):
+        raise HTTPException(422, "Choose your check-in and check-out dates.")
+    try:
+        quote = stays.quote(
+            stay[0], payload.check_in, payload.check_out, payload.guests or 1, payload.items[0].quantity,
+        )
+    except stays.StayError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    return quote.lines(), quote.total
+
+
+def _reserve_stay(
+    db: Session, owner: models.User, payload: StoreCart, pmap: dict[int, Product], entry: models.StorefrontRequest,
+):
+    """Lock the unit, re-check the dates and attach the booking to the order. 409 if they were taken."""
+    from app.services import stays
+
+    product = pmap[payload.items[0].product_id]
+    try:
+        booking, _ = stays.reserve(
+            db, owner, product, payload.check_in, payload.check_out, payload.guests or 1,
+            payload.items[0].quantity, request=entry,
+        )
+    except stays.StayError as exc:
+        db.rollback()
+        raise HTTPException(exc.status, str(exc)) from exc
+    return booking
+
+
+def _stay_summary(booking, product: Product) -> str:
+    from app.services import stays
+
+    nights = (booking.check_out - booking.check_in).days
+    units = f"{booking.units} × " if booking.units > 1 else ""
+    return (
+        f"{units}{product.name}, {stays.long_date(booking.check_in)} to {stays.long_date(booking.check_out)} "
+        f"({nights} night{'s' if nights != 1 else ''}, {booking.guests} guest{'s' if booking.guests != 1 else ''})"
+    )
+
+
 def _notify_order_request(email: str | None, phone: str | None, request_id: int, amount: Decimal) -> None:
     message = (
         f"New storefront request #{request_id} for ₦{amount:,.2f}. No payment has been made.\n"
@@ -1616,7 +1683,10 @@ def request_store_invoice(
     if owner.online_payments_active:
         raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
     lines, total, products = _price_cart(db, owner, payload)
-    physical = any(p.fulfilment_type not in ("service", "digital") for p in products.values())
+    is_stay = any(p.fulfilment_type == "stay" for p in products.values())
+    if is_stay and payload.needed_by:
+        raise HTTPException(422, "Stays use check-in and check-out dates, not a time.")
+    physical = any(p.fulfilment_type not in ("service", "digital", "stay") for p in products.values())
     if payload.delivery_address and not physical:
         raise HTTPException(422, "A delivery address is not needed for this order.")
     if payload.fulfilment_method and not physical:
@@ -1666,14 +1736,29 @@ def request_store_invoice(
     db.flush()
     url = orders.tracking_url(entry.tracking_token)
     store_name = owner.business_name or owner.name or "the seller"
-    background_tasks.add_task(
-        _notify_order_request, owner.email, owner.phone if owner.phone_verified else None, entry.id, total,
-    )
-    background_tasks.add_task(
-        orders.notify_buyer, payload.customer_email, store_name,
-        f"{store_name} received your order request. They will review it and send your invoice.", url,
-        orders.buyer_phones(entry),
-    )
+    seller_phone = owner.phone if owner.phone_verified else None
+    if is_stay:
+        booking = _reserve_stay(db, owner, payload, products, entry)
+        summary = _stay_summary(booking, products[booking.product_id])
+        booking.ack_sent_at = models.utcnow()
+        background_tasks.add_task(
+            orders.notify_seller, owner.email, seller_phone, "New booking request",
+            f"New booking request #{entry.id}: {summary} for ₦{total:,.2f}. No payment has been made.\n"
+            "The dates are held for 2 hours. Send the invoice now so the guest can pay:\n"
+            f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/storefront/orders",
+        )
+        background_tasks.add_task(
+            orders.notify_buyer, payload.customer_email, store_name,
+            f"{store_name} received your booking request: {summary}. Your dates are held for 2 hours "
+            "while they send your invoice; pay it promptly to secure them.", url, orders.buyer_phones(entry),
+        )
+    else:
+        background_tasks.add_task(_notify_order_request, owner.email, seller_phone, entry.id, total)
+        background_tasks.add_task(
+            orders.notify_buyer, payload.customer_email, store_name,
+            f"{store_name} received your order request. They will review it and send your invoice.", url,
+            orders.buyer_phones(entry),
+        )
     db.commit()
     return {"received": True, "tracking_url": url}
 
@@ -2100,8 +2185,17 @@ def track_order(
         ],
         "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}" if due else None,
         "payment_confirmation": payment_confirmation(settled, db) if settled else None,
+        "stay": _tracking_stay(db, row, invoice),
         **order_ops.tracking_extras(row),
     }
+
+
+def _tracking_stay(db: Session, row: models.StorefrontRequest, invoice: models.Invoice | None) -> dict | None:
+    from app.api.routes_stays import booking_out_public
+    from app.services import stays
+
+    booking = stays.booking_for_request(db, row.id)
+    return booking_out_public(booking, row, invoice) if booking is not None else None
 
 
 @public_router.post("/store/{slug}/order")
@@ -2246,6 +2340,22 @@ async def create_store_order(
         except BitnobLiveError as exc:
             raise HTTPException(422, "Cannot quote this coin. No payment started. Choose another method.") from exc
 
+    stay_entry = None
+    if any(p.fulfilment_type == "stay" for p in pmap.values()):
+        # A stay is tracked like an order request so the guest gets a booking link and the
+        # automated check-in messages. The booking is flushed before the invoice commits,
+        # under the unit's row lock, so a concurrent checkout can't take the same nights.
+        stay_entry = models.StorefrontRequest(
+            user_id=owner.id, customer_name=payload.customer_name.strip(),
+            customer_phone=payload.customer_phone.strip(), amount=total,
+            lines=[{**line, "unit_price": str(line["unit_price"])} for line in lines],
+            status="invoiced", tracking_token=orders.new_token(),
+        )
+        db.add(stay_entry)
+        db.flush()
+        stay_booking = _reserve_stay(db, owner, payload, pmap, stay_entry)
+        stay_booking.ack_sent_at = models.utcnow()
+
     svc = build_invoice_service(db)
     invoice = svc.create_invoice(
         owner.id,
@@ -2260,6 +2370,10 @@ async def create_store_order(
         async_pdf=True,
         consume_balance=False,
     )
+    if stay_entry is not None:
+        stay_entry.invoice_id = invoice.id
+        invoice.caution_amount = stay_booking.caution_fee or None
+        db.commit()
 
     # Surface delivery details to the business on the order/invoice. We send the
     # location as readable TEXT (reverse-geocoded address) so the seller can read
@@ -2361,6 +2475,8 @@ async def create_store_order(
         held,
     )
     resp = {"invoice_id": invoice.invoice_id, **pay}
+    if stay_entry is not None:
+        resp["tracking_url"] = orders.tracking_url(stay_entry.tracking_token)
     if delivery_code:
         resp["delivery_code"] = delivery_code
     if service_fee_kobo > 0:
