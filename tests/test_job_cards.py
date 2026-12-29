@@ -341,3 +341,40 @@ def test_every_job_invoice_is_sent_to_the_buyer(client, shop, db_session):
     assert send.await_args.kwargs["invoice"].invoice_id == sent.json()["invoice_id"]
     invoice = db_session.query(models.Invoice).filter_by(invoice_id=sent.json()["invoice_id"]).one()
     assert {line.description for line in invoice.lines} >= {"Parts (customer's own): Customer's own disc"}
+
+
+def test_job_invoices_always_pay_the_fee(client, shop, db_session):
+    from app.models.integrity_models import WalletEntry
+    from app.utils.feature_gate import platform_fee_kobo
+
+    owner, _ = shop
+    fee = platform_fee_kobo(Decimal("40000"), "manual")
+    preview = client.get("/quotes/invoice-fee", params={"amount": "40000"}).json()
+    assert preview["kobo"] == fee and preview["paid_from"] == "wallet" and "₦0" in preview["note"]
+    # Free work alone is not a fee-free invoice: it must sit on an invoice of at least the minimum sale.
+    free = [{"description": "Free check", "kind": "labour", "unit_price": "0"}]
+    assert client.post("/quotes", json={"customer_name": "A", "lines": free}).status_code == 422
+    job = _job(client)
+    assert client.post(f"/jobs/{job['id']}/invoice", json={"lines": free}).status_code == 422
+
+    before = db_session.get(models.User, owner.id).wallet_balance_kobo
+    made = client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES + free})
+    assert made.status_code == 200, made.text
+    assert made.json()["invoice_fee"]["kobo"] == fee
+    assert made.json()["invoice"]["fee"] == {"kobo": fee, "naira": str(Decimal(fee) / 100), "paid_from": "wallet"}
+    db_session.expire_all()
+    assert db_session.get(models.User, owner.id).wallet_balance_kobo == before - fee
+    invoice_id = made.json()["invoice_id"]
+    assert db_session.query(WalletEntry).filter_by(reference=invoice_id, kind="invoice_fee").one().amount_kobo == -fee
+
+    # Cancelling never refunds the fee.
+    assert client.patch(f"/invoices/{invoice_id}", json={"status": "cancelled"}).status_code == 200
+    db_session.expire_all()
+    assert db_session.get(models.User, owner.id).wallet_balance_kobo == before - fee
+
+    # An empty wallet blocks the invoice instead of skipping the fee.
+    db_session.get(models.User, owner.id).wallet_balance_kobo = 0
+    db_session.commit()
+    blocked = client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES})
+    assert blocked.status_code >= 400
+    assert client.get(f"/jobs/{job['id']}").json()["invoice"] is None

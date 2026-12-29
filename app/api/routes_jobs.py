@@ -478,8 +478,11 @@ def _quote(db: Session, owner_id: int, quote_id: int, *, lock: bool = False) -> 
 
 def _priced(lines: list[QuoteLine]) -> tuple[list[dict], Decimal]:
     priced, total = jobs.price_lines([line.model_dump() for line in lines])
-    if total <= 0:
-        raise HTTPException(422, "Add a price to at least one line.")
+    from app.utils.feature_gate import MIN_SALE_NAIRA
+
+    if total < MIN_SALE_NAIRA:
+        # Free work still goes on an invoice (as ₦0 lines) next to something charged; no fee-free invoices.
+        raise HTTPException(422, f"The total must be at least ₦{MIN_SALE_NAIRA}, the smallest invoice SuoOps can send.")
     return priced, total
 
 
@@ -532,6 +535,15 @@ def create_quote(request: Request, payload: QuoteIn, owner_id: OwnerId, user_id:
     db.commit()
     db.refresh(quote)
     return jobs.quote_detail(quote)
+
+
+@quotes_router.get("/invoice-fee")
+def invoice_fee(
+    owner_id: OwnerId, db: Db, response: Response, amount: Decimal = Query(..., ge=0, le=100_000_000),
+) -> dict:
+    """SuoOps fee the seller pays on an invoice for ``amount``; shown before every job or quote invoice."""
+    _no_store(response)
+    return jobs.fee_preview(db, owner_id, amount)
 
 
 @quotes_router.get("/{quote_id}")
@@ -724,6 +736,7 @@ async def _convert(
     db.refresh(quote)
     return {
         **jobs.quote_detail(quote), "invoice_id": invoice.invoice_id, "invoice_amount": str(invoice.amount),
+        "invoice_fee": jobs.charged_fee(invoice) | {"note": jobs.FEE_NOTE},
         "delivery_status": getattr(result, "delivery_status", None),
     }
 
@@ -771,7 +784,10 @@ async def invoice_job(
         db.flush()
     result = await _convert(request, quote.id, convert, background_tasks, owner_id, user_id, db)
     db.refresh(job)
-    return {**_detail(db, job), "invoice_id": result["invoice_id"], "delivery_status": result["delivery_status"]}
+    return {
+        **_detail(db, job), "invoice_id": result["invoice_id"], "delivery_status": result["delivery_status"],
+        "invoice_fee": result["invoice_fee"],
+    }
 
 
 # ── Public: customer links ────────────────────────────────────────────────────

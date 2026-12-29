@@ -191,7 +191,36 @@ def invoice_state(quote: Quote) -> dict:
         total = invoice.amount
     return {
         "invoice_id": invoice.invoice_id, "amount": str(total), "status": invoice.status, "paid": paid,
-        "quote_id": quote.id,
+        "quote_id": quote.id, "fee": charged_fee(invoice),
+    }
+
+
+FEE_NOTE = "Every invoice carries the SuoOps fee, including free or ₦0 work. Cancelling an invoice does not refund it."
+
+
+def charged_fee(invoice) -> dict:
+    """The fee the normal invoice path locked in when it created ``invoice``."""
+    online = invoice.online_fee_kobo is not None
+    kobo = invoice.online_fee_kobo if online else (invoice.platform_fee_kobo or 0)
+    return {"kobo": kobo, "naira": str(Decimal(kobo) / 100), "paid_from": "online_payment" if online else "wallet"}
+
+
+def fee_preview(db: Session, owner_id: int, amount: Decimal) -> dict:
+    """What the next invoice for ``amount`` will cost, mirroring InvoiceService.create_invoice."""
+    from app.utils.feature_gate import MIN_SALE_NAIRA, paid_this_month, platform_fee_kobo
+    from app.utils.invoice_delivery import online_invoice_fee
+
+    amount = max(Decimal(amount), Decimal(MIN_SALE_NAIRA))
+    paid_count = paid_this_month(db, owner_id)
+    owner = db.get(User, owner_id)
+    online = bool(owner and owner.online_payments_active)
+    if online:
+        kobo = online_invoice_fee(int(amount * 100), paid_count=paid_count)
+    else:
+        kobo = platform_fee_kobo(amount, "manual", paid_count=paid_count)
+    return {
+        "kobo": kobo, "naira": str(Decimal(kobo) / 100), "paid_from": "online_payment" if online else "wallet",
+        "note": FEE_NOTE,
     }
 
 
