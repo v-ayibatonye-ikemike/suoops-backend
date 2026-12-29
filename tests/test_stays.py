@@ -346,15 +346,17 @@ def test_seller_logs_a_stay_with_clash_checks(client, db_session, stay_store, mo
         "customer_name": "Walk-in", "customer_phone": "+2348011111111",
         "items": [{"product_id": unit.id, "quantity": 1, "unit_price": "90000"}],
         "check_in": monday.isoformat(), "check_out": (monday + dt.timedelta(days=1)).isoformat(),
-        "guests": 2, "confirmed": True,
+        "guests": 2,
     }
+    # Only a paid invoice secures a stay; the host can't mark it confirmed without one.
+    assert client.post("/inventory/storefront/requests/log", json=body | {"confirmed": True}).status_code == 422
     logged = client.post("/inventory/storefront/requests/log", json=body)
     assert logged.status_code == 201, logged.text
     assert [line["description"] for line in logged.json()["lines"]][1:] == [stays.CLEANING_LABEL, stays.CAUTION_LABEL]
     assert logged.json()["amount"] == "115000.00"  # 1 night below min_nights is allowed for the host
     booking = db_session.query(StayBooking).one()
-    assert booking.source == "seller" and booking.secured_at and booking.nights_total == Decimal("90000")
-    assert queued == [booking.id]  # a confirmed booking gets its check-in pack right away
+    assert booking.source == "seller" and booking.secured_at is None and booking.nights_total == Decimal("90000")
+    assert queued == []  # the check-in pack waits for the paid invoice
     clash = client.post("/inventory/storefront/requests/log", json=body | {"customer_name": "Second"})
     assert clash.status_code == 409
     assert client.post("/inventory/storefront/requests/log", json={

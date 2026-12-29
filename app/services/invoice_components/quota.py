@@ -68,12 +68,14 @@ class InvoiceQuotaMixin:
             "message": message,
         }
 
-    def enforce_quota(self, issuer_id: int, invoice_type: str, amount=None, *, paid_count: int = 0) -> None:
+    def enforce_quota(
+        self, issuer_id: int, invoice_type: str, amount=None, *, paid_count: int = 0, fee_kobo: int | None = None,
+    ) -> None:
         """Raise if the wallet can't cover this revenue invoice's fee."""
         if invoice_type != "revenue":
             return  # Expense invoices don't consume the wallet
 
-        fee = platform_fee_kobo(amount, channel="manual", paid_count=paid_count)
+        fee = fee_kobo if fee_kobo is not None else platform_fee_kobo(amount, channel="manual", paid_count=paid_count)
         # Lock the user row to serialise concurrent invoice creation against the
         # wallet balance (race condition).
         user = self.db.query(models.User).with_for_update().filter(models.User.id == issuer_id).one_or_none()
@@ -87,10 +89,10 @@ class InvoiceQuotaMixin:
 
     def deduct_invoice_balance(
         self, issuer_id: int, amount=None, *, paid_count: int = 0, commit: bool = True,
-        reference: str | None = None, kind: str = "invoice_fee",
+        reference: str | None = None, kind: str = "invoice_fee", fee_kobo: int | None = None,
     ) -> None:
         """Charge atomically, optionally inside the invoice transaction."""
-        fee = platform_fee_kobo(amount, channel="manual", paid_count=paid_count)
+        fee = fee_kobo if fee_kobo is not None else platform_fee_kobo(amount, channel="manual", paid_count=paid_count)
         # Lock the user row so concurrent deductions serialise and cannot both
         # read the same balance and overdraw the wallet (race condition).
         user = self.db.query(models.User).with_for_update().filter(models.User.id == issuer_id).one_or_none()

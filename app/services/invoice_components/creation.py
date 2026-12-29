@@ -182,22 +182,25 @@ class InvoiceCreationMixin:
                 # so they get an invoice with a payment link instead.
                 if online and pending.source != "seller":
                     raise ValueError("Online payments are enabled. Ask the buyer to check out online.")
-                # Consume the request in the same transaction as the wallet debit.
+                # Consume the request (and its draft) in the same transaction as the wallet debit.
                 data = _request_invoice_terms(pending, data, balance)
+                pending.draft_invoice = None
                 delivery_address = pending.delivery_address
                 reference_photo = None if balance else pending.reference_photo
             if online:
                 consume_balance = False
+        # The fee follows the value invoiced: an amount below the items' total can't shrink it.
+        fee_amount = _fee_base(data)
         paid_count = None
         if invoice_type == "revenue" and data.get("channel") != "storefront":
             if settle_paid and not source_message_key:
                 self.db.query(models.User.id).filter_by(id=issuer_id).with_for_update().one()
             paid_count = paid_this_month(self.db, issuer_id)
             if settle_paid and data.get("quoted_fee_kobo") is not None:
-                if platform_fee_kobo(data["amount"], "manual", paid_count=paid_count) != data["quoted_fee_kobo"]:
+                if platform_fee_kobo(fee_amount, "manual", paid_count=paid_count) != data["quoted_fee_kobo"]:
                     raise ValueError("The wallet fee changed. Cancel this draft and review the sale again.")
         if consume_balance:
-            self.enforce_quota(issuer_id, invoice_type, amount=data.get("amount"), paid_count=paid_count or 0)
+            self.enforce_quota(issuer_id, invoice_type, amount=fee_amount, paid_count=paid_count or 0)
 
         if invoice_type == "revenue":
             customer = self._get_or_create_customer(
@@ -303,14 +306,14 @@ class InvoiceCreationMixin:
         # Lock in the SuoOps commission for this invoice at creation so reports
         # read the fee actually charged, not a recompute at the current rate.
         if online:
-            invoice.online_fee_kobo = online_invoice_fee(int(invoice.amount * 100), paid_count=paid_count or 0)
+            invoice.online_fee_kobo = online_invoice_fee(int(fee_amount * 100), paid_count=paid_count or 0)
             invoice.platform_fee_kobo = 0
         elif invoice.currency == "USDT":
             invoice.platform_fee_kobo = 0
         elif invoice_type == "revenue":
             fee_channel = "storefront" if data.get("channel") == "storefront" else "manual"
             invoice.platform_fee_kobo = platform_fee_kobo(
-                invoice.amount, channel=fee_channel, paid_count=paid_count or 0,
+                fee_amount, channel=fee_channel, paid_count=paid_count or 0,
             )
 
         lines_data = data.get("lines") or [
@@ -362,7 +365,7 @@ class InvoiceCreationMixin:
                 self._prepare_paid_sale(invoice, created_by_user_id or issuer_id)
             if invoice_type == "revenue" and consume_balance:
                 self.deduct_invoice_balance(
-                    issuer_id, amount=invoice.amount, paid_count=paid_count or 0, commit=False,
+                    issuer_id, amount=fee_amount, paid_count=paid_count or 0, commit=False,
                     reference=invoice.invoice_id,
                 )
             if invoice_type == "revenue" and data.get("queue_whatsapp_delivery") and customer.phone:
@@ -615,6 +618,14 @@ class InvoiceCreationMixin:
         self.db.add(customer)
         self.db.flush()
         return customer
+
+
+def _fee_base(data: dict) -> Decimal:
+    """The amount the fee is charged on: the amount due, or the items' value after discount if higher."""
+    amount = Decimal(str(data["amount"]))
+    lines = data.get("lines") or []
+    items = sum((Decimal(str(line["unit_price"])) * int(line.get("quantity") or 1) for line in lines), Decimal(0))
+    return max(amount, items - Decimal(str(data.get("discount_amount") or 0)))
 
 
 def _request_invoice_terms(request: models.StorefrontRequest, data: dict, balance: bool) -> dict:

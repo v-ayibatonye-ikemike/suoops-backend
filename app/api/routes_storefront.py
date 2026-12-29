@@ -1731,6 +1731,7 @@ def request_store_invoice(
         # Stored in UTC: every reader treats a time without an offset as UTC.
         needed_by=payload.needed_by.astimezone(timezone.utc) if payload.needed_by else None,
         tracking_token=orders.new_token(), duration_minutes=booking_minutes or None,
+        draft_invoice=orders.draft_invoice(snapshot, total),
     )
     db.add(entry)
     db.flush()
@@ -1812,6 +1813,14 @@ def list_store_requests(
         query.add_columns(pending.reference_photo.is_not(None))
         .order_by(pending.id.desc()).offset(offset).limit(limit).all()
     )
+    from app.models.stay_models import StayBooking
+    from app.services.stays import STAY_HOLD
+    from app.utils.feature_gate import paid_this_month
+
+    paid_count = paid_this_month(db, data_owner_id) if rows else 0
+    stay_ids = {request_id for (request_id,) in db.query(StayBooking.request_id).filter(
+        StayBooking.request_id.in_([row.id for row, _ in rows]),
+    )} if rows else set()
     return {
         "total": query.count(),
         "items": [
@@ -1825,6 +1834,8 @@ def list_store_requests(
                 "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
                 "has_photo": has_photo,
                 "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
+                "draft_invoice": orders.draft_out(row, paid_count),
+                "expires_at": _iso(row.created_at + (STAY_HOLD if row.id in stay_ids else orders.REQUEST_TTL)),
                 **order_ops.inbox_extras(row),
             }
             for row, has_photo in rows
@@ -1866,9 +1877,8 @@ def dismiss_store_request(
     if row is None:
         raise HTTPException(404, "Order request not found.")
     email, phones = row.customer_email, orders.buyer_phones(row)
-    # Declined requests keep only what the buyer's tracking page shows.
-    row.status = "declined"
-    row.customer_phone = row.customer_email = row.delivery_address = row.reference_photo = None
+    # Declining deletes the draft invoice (no fee) and keeps only what the tracking page shows.
+    orders.close_request(row, "declined")
     owner = db.get(models.User, data_owner_id)
     store_name = owner.business_name or owner.name or "The seller"
     background_tasks.add_task(
@@ -1876,6 +1886,39 @@ def dismiss_store_request(
         orders.tracking_url(row.tracking_token), phones,
     )
     db.commit()
+
+
+class IssueDraftIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # The fee the seller saw on the review screen; issuing refuses if it changed since.
+    expected_fee_kobo: int | None = Field(default=None, ge=0)
+
+
+@router.post("/storefront/requests/{request_id}/issue")
+async def issue_draft_invoice(
+    request_id: int, payload: IssueDraftIn, request: Request, background_tasks: BackgroundTasks,
+    current_user_id: Annotated[int, Depends(get_current_user_id)],
+    data_owner_id: Annotated[int, Depends(get_data_owner_id)], db: Annotated[Session, Depends(get_db)],
+):
+    """Issue a request's draft invoice as-is and send it to the buyer. The fee is charged now."""
+    from app.api.routes_invoice import create_invoice
+    from app.models import schemas
+    from app.utils.feature_gate import paid_this_month
+
+    row = db.query(models.StorefrontRequest).filter_by(id=request_id, user_id=data_owner_id).one_or_none()
+    if row is None or row.status != "pending" or not row.draft_invoice:
+        raise HTTPException(404, "This order request is no longer available. Refresh your orders.")
+    draft = orders.draft_out(row, paid_this_month(db, data_owner_id))
+    if payload.expected_fee_kobo is not None and payload.expected_fee_kobo != draft["fee_kobo"]:
+        raise HTTPException(409, "The invoice fee changed. Review the draft again before sending it.")
+    data = schemas.InvoiceCreate(
+        invoice_type="revenue", currency="NGN", storefront_request_id=row.id, customer_name=row.customer_name,
+        amount=Decimal(row.draft_invoice["amount"]), lines=row.draft_invoice["lines"],
+    )
+    return await create_invoice(
+        data=data, request=request, background_tasks=background_tasks,
+        current_user_id=current_user_id, data_owner_id=data_owner_id, db=db,
+    )
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -1982,6 +2025,8 @@ def update_order_progress(
         raise HTTPException(404, "Order not found.")
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     if payload.status not in orders.next_statuses(row, invoice):
+        if row.deposit_amount is not None and orders.balance_invoice(row) is None and payload.status != "preparing":
+            raise HTTPException(409, "Send the balance invoice before you hand over this order.")
         raise HTTPException(409, "This order can't move to that step. Refresh your orders.")
     row.fulfilment_status = payload.status
     row.fulfilment_updated_at = models.utcnow()

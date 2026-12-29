@@ -224,8 +224,13 @@ def test_online_only_survives_settings_and_cancellation(db_session):
     for status in ("paid", "awaiting_confirmation"):
         with pytest.raises(ValueError, match="verified online"):
             svc.update_status(issuer.id, invoice.invoice_id, status, force=True)
+    # An issued invoice's fee is earned: cancelling needs the wallet fee and never refunds it.
+    with pytest.raises(ValueError, match="Top up your wallet"):
+        svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
+    issuer.wallet_balance_kobo = 5_000
+    db_session.commit()
     svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
-    assert invoice.platform_fee_kobo == issuer.wallet_balance_kobo == 0
+    assert invoice.platform_fee_kobo == 5_000 and issuer.wallet_balance_kobo == 0
     with pytest.raises(ValueError, match="closed"):
         svc.update_status(issuer.id, invoice.invoice_id, "pending")
 
