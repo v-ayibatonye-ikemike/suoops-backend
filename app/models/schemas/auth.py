@@ -98,6 +98,8 @@ class UserOut(BaseModel):
     id: int
     phone: str | None = None
     phone_verified: bool = False
+    # A number the user saved but hasn't proven yet (it isn't attached until then).
+    pending_phone: str | None = None
     email: str | None = None
     name: str
     business_name: str | None = None

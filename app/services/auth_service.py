@@ -64,9 +64,9 @@ class AuthService:
         # accepted before we send an OTP or create anything.
         if not payload.accept_terms:
             raise ValueError("Please accept the Terms & Conditions to create your account.")
-        # A VERIFIED phone belongs to its account. An unverified one (never proven
-        # from WhatsApp) must not let someone squat a number: it is released when
-        # this signup completes.
+        # A VERIFIED phone belongs to its account. Anyone else may still claim it:
+        # the account is created with a pending claim and only gets the number once
+        # it is proven from WhatsApp (see services.phone_claims).
         existing = self.db.query(models.User).filter(models.User.phone == identifier).one_or_none()
         if existing and existing.phone_verified:
             raise ValueError("An account with this identifier already exists")
@@ -124,17 +124,14 @@ class AuthService:
         stored_data = self.otp.complete_signup(identifier, payload.otp)
 
         existing = self.db.query(models.User).filter(models.User.phone == identifier).one_or_none()
-        if existing:
-            signup_email = (stored_data.get("email") or "").lower().strip()
-            if signup_email and (existing.email or "").lower() == signup_email:
+        if existing and existing.phone_verified:
+            raise ValueError("An account with this identifier already exists")
+        signup_email = (stored_data.get("email") or "").lower().strip()
+        if signup_email:
+            created = self.db.query(models.User).filter(func.lower(models.User.email) == signup_email).one_or_none()
+            if created and identifier in (created.phone, created.pending_phone):
                 # Race: this signup already created the account (same verified email).
-                return self._issue_tokens(existing)
-            if existing.phone_verified:
-                raise ValueError("An account with this identifier already exists")
-            # Another account parked this number without ever proving it: release it.
-            logger.info("Releasing unverified phone %s from user %s", mask_identifier(identifier), existing.id)
-            existing.phone = None
-            self.db.flush()
+                return self._issue_tokens(created)
 
         # Create new user — signup is always phone-based (WhatsApp)
 
@@ -148,11 +145,14 @@ class AuthService:
         user_data = {
             "name": stored_data.get("name", identifier),
             "business_name": stored_data.get("business_name"),
-            "phone": stored_data.get("phone") or identifier,
-            # Email verified the account; the WhatsApp NUMBER is proven when the
-            # user first messages the bot. Start unverified so the dashboard gate
-            # forces that step before onboarding can finish.
+            # Email verified the account, not the WhatsApp number: it stays a pending
+            # claim until the user messages the bot from it (or enters a code sent
+            # to it), so nobody can hold a number they don't control. The dashboard
+            # gate forces that step before onboarding can finish.
+            "phone": None,
             "phone_verified": False,
+            "pending_phone": stored_data.get("phone") or identifier,
+            "pending_phone_at": datetime.now(timezone.utc),
             "signup_source": raw_source,
             "bank_name": payload.bank_name,
             "account_number": payload.account_number,
@@ -262,10 +262,18 @@ class AuthService:
             return self.otp.request_login(identifier)
 
         identifier = self._normalize_phone(payload.phone)
-        user = self.db.query(models.User).filter(models.User.phone == identifier).one_or_none()
-        if not user:
+        if self._user_for_phone_login(identifier) is None:
             raise ValueError("Invalid credentials")
+        # Delivered by WhatsApp to the number itself: verify_login relies on that.
         return self.otp.request_login(identifier)
+
+    def _user_for_phone_login(self, phone: str) -> models.User | None:
+        """The account that owns ``phone``, else the ONE account with a pending claim on it."""
+        user = self.db.query(models.User).filter(models.User.phone == phone).one_or_none()
+        if user:
+            return user
+        claimants = self.db.query(models.User).filter(models.User.pending_phone == phone).limit(2).all()
+        return claimants[0] if len(claimants) == 1 else None
 
     def verify_login(self, payload: schemas.LoginVerify) -> TokenBundle:
         """Verify login OTP for phone OR email."""
@@ -293,10 +301,15 @@ class AuthService:
         if lookup_field == "email":
             user = self.db.query(models.User).filter(func.lower(models.User.email) == identifier).one_or_none()
         else:
-            user = self.db.query(models.User).filter(models.User.phone == identifier).one_or_none()
+            user = self._user_for_phone_login(identifier)
 
         if not user:
             raise ValueError("User not found")
+        if lookup_field == "phone" and user.pending_phone == identifier and user.phone != identifier:
+            # The login code went to this number by WhatsApp, which proves the claim.
+            from app.services.phone_claims import confirm_phone
+
+            confirm_phone(self.db, user, identifier)
         user.last_login = datetime.now(timezone.utc)
         self.db.commit()
         return self._issue_tokens(user)

@@ -104,22 +104,29 @@ def public_event(event: TicketEvent | None, product: Product, now: dt.datetime |
     }
 
 
-def held_seats(db: Session, product_id: int, now: dt.datetime | None = None) -> int:
-    """Seats in recent unpaid checkouts, or ones whose buyer says they paid (stock drops only once paid)."""
+def held_seats(
+    db: Session, product_id: int, now: dt.datetime | None = None, *, exclude_invoice_id: int | None = None,
+) -> int:
+    """Seats in recent unpaid checkouts, or ones whose buyer says they paid (stock drops only once paid).
+
+    A pending invoice holds its seats for ``SEAT_HOLD`` after it was created or after the
+    buyer last started paying it (``seats_held_at``).
+    """
     since = (now or dt.datetime.now(dt.UTC)) - SEAT_HOLD
-    held = (
+    query = (
         db.query(func.coalesce(func.sum(InvoiceLine.quantity), 0))
         .join(Invoice, Invoice.id == InvoiceLine.invoice_id)
         .filter(
             InvoiceLine.product_id == product_id, Invoice.invoice_type == "revenue",
             or_(
-                and_(Invoice.status == "pending", Invoice.created_at >= since),
+                and_(Invoice.status == "pending", or_(Invoice.created_at >= since, Invoice.seats_held_at >= since)),
                 Invoice.status == "awaiting_confirmation",
             ),
         )
-        .scalar()
     )
-    return int(held or 0)
+    if exclude_invoice_id is not None:
+        query = query.filter(Invoice.id != exclude_invoice_id)
+    return int(query.scalar() or 0)
 
 
 def check_cart(
@@ -146,6 +153,58 @@ def check_cart(
                 409,
                 f"{product.name}: sold out." if left <= 0 else f"{product.name}: only {left} ticket(s) left.",
             )
+
+
+SOLD_OUT_WHILE_WAITING = "Sorry — this event sold out while your order was waiting. You have not been charged."
+SOLD_OUT_BEFORE_TRANSFER = (
+    "Sorry — this event sold out while your order was waiting. Please don't send a transfer; "
+    "if you already did, contact the seller for a refund."
+)
+
+
+def hold_for_payment(
+    db: Session, invoice: Invoice, now: dt.datetime | None = None, *, commit: bool = True,
+    message: str = SOLD_OUT_WHILE_WAITING,
+) -> None:
+    """Re-check event capacity when a buyer starts paying a pending invoice, then re-hold its seats.
+
+    A checkout only holds seats for ``SEAT_HOLD``; after that they may be resold. Refuse
+    to start a payment that could no longer be honoured, so nobody pays for a seat that
+    isn't there.
+    """
+    if invoice.status != "pending" or getattr(invoice, "invoice_type", "revenue") != "revenue":
+        return
+    bought = _purchases(db, invoice)
+    if not bought:
+        return
+    event_products = sorted(
+        pid for (pid,) in db.query(TicketEvent.product_id).filter(
+            TicketEvent.user_id == invoice.issuer_id, TicketEvent.product_id.in_(list(bought)),
+        )
+    )
+    if not event_products:
+        return
+    now = now or dt.datetime.now(dt.UTC)
+    products = (
+        db.query(Product).filter(Product.id.in_(event_products), Product.user_id == invoice.issuer_id)
+        .order_by(Product.id).populate_existing().with_for_update().all()
+    )
+    for product in products:
+        if not product.track_stock:
+            continue
+        needed = bought[product.id] - _recorded_sales(db, invoice, product.id)
+        if needed <= 0:
+            continue
+        left = product.quantity_in_stock - held_seats(db, product.id, now, exclude_invoice_id=invoice.id)
+        if needed > left:
+            if commit:
+                db.rollback()
+            raise HTTPException(409, message)
+    invoice.seats_held_at = now
+    if commit:
+        db.commit()
+    else:
+        db.flush()
 
 
 # ── Issuance ──────────────────────────────────────────────────────────────────
@@ -188,6 +247,18 @@ def _insert_ticket(db: Session, invoice: Invoice, event: TicketEvent, seq: int, 
     raise RuntimeError("Could not generate a unique ticket code")
 
 
+def _recorded_sales(db: Session, invoice: Invoice, product_id: int) -> int:
+    """Units of this product whose stock this invoice already deducted."""
+    return -int(
+        db.query(func.coalesce(func.sum(StockMovement.quantity), 0)).filter(
+            StockMovement.product_id == product_id,
+            StockMovement.movement_type == StockMovementType.SALE,
+            StockMovement.reference_type == "invoice",
+            StockMovement.reference_id == invoice.invoice_id,
+        ).scalar() or 0
+    )
+
+
 def _seats_for(db: Session, invoice: Invoice, product_id: int, wanted: int) -> int:
     """Seats this invoice may have, re-checked under a lock on the event's product row.
 
@@ -201,14 +272,7 @@ def _seats_for(db: Session, invoice: Invoice, product_id: int, wanted: int) -> i
     )
     if product is None or not product.track_stock:
         return wanted
-    recorded = -int(
-        db.query(func.coalesce(func.sum(StockMovement.quantity), 0)).filter(
-            StockMovement.product_id == product_id,
-            StockMovement.movement_type == StockMovementType.SALE,
-            StockMovement.reference_type == "invoice",
-            StockMovement.reference_id == invoice.invoice_id,
-        ).scalar() or 0
-    )
+    recorded = _recorded_sales(db, invoice, product_id)
     missing = wanted - recorded
     if missing <= 0:
         return wanted

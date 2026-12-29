@@ -48,7 +48,7 @@ def _auth_client() -> tuple[TestClient, str]:
 
     # Tax endpoints require PRO plan.
     db = next(get_db())
-    user = db.query(models.User).filter(models.User.phone == phone).one()
+    user = db.query(models.User).filter(models.User.pending_phone == phone).one()
     user.plan = models.SubscriptionPlan.PRO
     db.commit()
 

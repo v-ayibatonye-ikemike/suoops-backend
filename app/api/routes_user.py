@@ -213,8 +213,11 @@ def get_profile(
     return schemas.UserOut(
         usdt_invoice_enabled=False,
         id=user.id,
-        phone=user.phone,
-        phone_verified=user.phone_verified,
+        # A number still waiting to be proven shows as the (unverified) phone so the
+        # dashboard asks the user to verify it.
+        phone=user.phone or user.pending_phone,
+        phone_verified=bool(user.phone and user.phone_verified),
+        pending_phone=user.pending_phone,
         email=email_plain,
         name=user.name,
         business_name=user.business_name,

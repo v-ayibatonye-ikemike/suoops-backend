@@ -248,3 +248,49 @@ def test_paying_after_the_event_sells_out_issues_only_the_seats_left(client, db_
     paid = db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).one()
     assert tickets.issue_for_invoice(db_session, paid) == []
     assert db_session.query(EventTicket).count() == 1
+
+
+def _ticket_invoice(client, product, quantity):
+    response = client.post("/invoices/", json={
+        "customer_name": "Ada Obi", "customer_email": "ada@example.com", "amount": 10000 * quantity,
+        "lines": [{"description": product.name, "quantity": quantity, "unit_price": 10000, "product_id": product.id}],
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["invoice_id"]
+
+
+def test_stale_order_cannot_start_paying_once_its_seats_were_resold(client, db_session, manual_store):  # noqa: F811
+    _, product, _, _ = manual_store
+    _make_event(client, product.id)  # capacity 5
+    stale_id = _ticket_invoice(client, product, 4)
+    stale = db_session.query(models.Invoice).filter_by(invoice_id=stale_id).one()
+    stale.created_at = dt.datetime.now(dt.UTC) - tickets.SEAT_HOLD - dt.timedelta(minutes=1)
+    db_session.commit()
+    _ticket_invoice(client, product, 2)  # the lapsed hold let someone else take seats
+
+    response = client.post(f"/public/invoices/{stale_id}/confirm-transfer")
+    assert response.status_code == 409 and "sold out while your order was waiting" in response.json()["detail"]
+    db_session.expire_all()
+    stale = db_session.query(models.Invoice).filter_by(invoice_id=stale_id).one()
+    assert stale.status == "pending" and stale.seats_held_at is None
+    with pytest.raises(tickets.HTTPException) as exc:
+        tickets.hold_for_payment(db_session, stale)
+    assert exc.value.status_code == 409 and "You have not been charged" in exc.value.detail
+
+
+def test_stale_order_with_seats_left_is_re_held_when_paying_starts(client, db_session, manual_store):  # noqa: F811
+    _, product, payload, _ = manual_store
+    _make_event(client, product.id)  # capacity 5
+    stale_id = _ticket_invoice(client, product, 4)
+    stale = db_session.query(models.Invoice).filter_by(invoice_id=stale_id).one()
+    stale.created_at = dt.datetime.now(dt.UTC) - tickets.SEAT_HOLD - dt.timedelta(minutes=1)
+    db_session.commit()
+    assert tickets.held_seats(db_session, product.id) == 0
+
+    tickets.hold_for_payment(db_session, stale)
+    assert stale.seats_held_at is not None
+    assert tickets.held_seats(db_session, product.id) == 4
+    assert tickets.held_seats(db_session, product.id, exclude_invoice_id=stale.id) == 0
+    blocked = client.post(REQUESTS, json=payload)  # 2 wanted, only 1 left now the order is held again
+    assert blocked.status_code == 409 and "only 1 ticket(s) left" in blocked.json()["detail"]
+    assert client.post(f"/public/invoices/{stale_id}/confirm-transfer").status_code == 200

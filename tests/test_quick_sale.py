@@ -149,7 +149,7 @@ def test_quick_sale_endpoint_records_paid_sale_in_one_call():
 
     s = AppSessionLocal()
     try:
-        u = s.query(models.User).filter(models.User.phone == phone).first()
+        u = s.query(models.User).filter(models.User.pending_phone == phone).first()
         u.wallet_balance_kobo = 10_000_000
         s.commit()
     finally:

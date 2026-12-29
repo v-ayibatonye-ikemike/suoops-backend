@@ -48,7 +48,8 @@ def _signup(phone: str) -> str:
     return v.json()["access_token"]
 
 
-def test_phone_change_requires_step_up_otp():
+def test_phone_change_requires_step_up_otp(monkeypatch):
+    monkeypatch.setattr(OTPService, "_send_email_otp", lambda self, email, otp, purpose: None)
     phone = _num_phone()
     headers = {"Authorization": f"Bearer {_signup(phone)}"}
     new_phone = _num_phone()
@@ -57,12 +58,13 @@ def test_phone_change_requires_step_up_otp():
     r = client.post("/users/me/phone", json={"phone": new_phone}, headers=headers)
     assert r.status_code == 401, r.text
 
-    # Request the step-up code (sent to the CURRENT phone), then retry with it.
+    # Request the step-up code (the signup phone isn't proven yet, so it goes to the
+    # verified email), then retry with it.
     ro = client.post("/users/me/phone/request-otp", headers=headers)
     assert ro.status_code == 200, ro.text
     r2 = client.post(
         "/users/me/phone",
-        json={"phone": new_phone, "otp": _otp(phone, "phone_change")},
+        json={"phone": new_phone, "otp": _otp(f"{phone.lstrip('+')}@example.com", "phone_change")},
         headers=headers,
     )
     assert r2.status_code == 200, r2.text
@@ -106,22 +108,30 @@ def _user_by_email(email: str):
 def _set_verified(email: str) -> None:
     from app.db.session import SessionLocal
     from app.models import models
+    from app.services.phone_claims import confirm_phone
 
     with SessionLocal() as db:
-        db.query(models.User).filter(models.User.email == email).update({"phone_verified": True})
+        user = db.query(models.User).filter(models.User.email == email).one()
+        confirm_phone(db, user, user.pending_phone)
         db.commit()
 
 
-def test_an_unverified_phone_is_released_to_whoever_signs_up_with_it():
-    phone = _num_phone()
-    squatter, owner = f"sq{phone[1:]}@example.com", f"own{phone[1:]}@example.com"
-    assert _signup_as(phone, squatter).status_code == 200
-    assert _user_by_email(squatter).phone == phone
+def _headers_for(email: str) -> dict:
+    from app.core.security import create_access_token
 
-    claimed = _signup_as(phone, owner)
-    assert claimed is not None and claimed.status_code == 200, claimed.text
-    assert _user_by_email(owner).phone == phone
-    assert _user_by_email(squatter).phone is None
+    return {"Authorization": f"Bearer {create_access_token(str(_user_by_email(email).id), 60, 'free')}"}
+
+
+def test_signup_only_claims_the_phone_until_it_is_proven():
+    phone = _num_phone()
+    first, second = f"a{phone[1:]}@example.com", f"b{phone[1:]}@example.com"
+    assert _signup_as(phone, first).status_code == 200
+    assert _signup_as(phone, second).status_code == 200  # an unproven claim blocks nobody
+    for email in (first, second):
+        user = _user_by_email(email)
+        assert user.phone is None and user.pending_phone == phone
+    me = client.get("/users/me", headers=_headers_for(first)).json()
+    assert me["phone"] == phone and me["phone_verified"] is False and me["pending_phone"] == phone
 
 
 def test_a_verified_phone_still_blocks_signup_and_linking():
@@ -137,27 +147,71 @@ def test_a_verified_phone_still_blocks_signup_and_linking():
     assert r.status_code == 400 and "already linked" in r.json()["detail"]
 
 
-def test_linking_releases_an_unverified_phone_from_another_account():
+def test_racing_claims_go_to_whoever_proves_the_number_by_code():
+    from app.bot.invoice_intent_processor import InvoiceIntentProcessor
+    from app.db.session import SessionLocal
+    from app.models import models
+
     phone = _num_phone()
     squatter = f"sq{phone[1:]}@example.com"
     assert _signup_as(phone, squatter).status_code == 200
 
     me = f"me{phone[1:]}@example.com"
+    with SessionLocal() as db:  # an email-only account linking its first phone
+        db.add(models.User(name="Me", email=me))
+        db.commit()
+    headers = _headers_for(me)
+    r = client.post("/users/me/phone", json={"phone": phone}, headers=headers)
+    assert r.status_code == 200, r.text
+    assert _user_by_email(squatter).pending_phone == phone  # neither owns it yet
+    assert _user_by_email(me).phone is None and _user_by_email(me).pending_phone == phone
+
+    # Two accounts claim it, so a WhatsApp message from the number can't say whose it is.
+    with SessionLocal() as db:
+        assert InvoiceIntentProcessor(db=db, client=MagicMock())._resolve_issuer_id(phone) is None
+    assert _user_by_email(me).phone is None
+
+    bad = client.post("/users/me/phone/verify", json={"phone": phone, "otp": "000000"}, headers=headers)
+    assert bad.status_code == 400
+    assert client.post("/users/me/phone/send-otp", headers=headers).status_code == 200
+    ok = client.post(
+        "/users/me/phone/verify", json={"phone": phone, "otp": _otp(phone, "phone_verify")}, headers=headers,
+    )
+    assert ok.status_code == 200, ok.text
+    winner, loser = _user_by_email(me), _user_by_email(squatter)
+    assert winner.phone == phone and winner.phone_verified and winner.pending_phone is None
+    assert loser.phone is None and loser.pending_phone is None
+
+
+def test_a_sole_recent_claim_is_proven_by_whatsapp_and_drops_stale_rivals():
+    import datetime as dt
+
+    from app.bot.invoice_intent_processor import InvoiceIntentProcessor
     from app.db.session import SessionLocal
     from app.models import models
 
-    with SessionLocal() as db:  # an email-only account linking its first phone
-        user = models.User(name="Me", email=me)
-        db.add(user)
+    phone = _num_phone()
+    old, new = f"old{phone[1:]}@example.com", f"new{phone[1:]}@example.com"
+    assert _signup_as(phone, old).status_code == 200
+    assert _signup_as(phone, new).status_code == 200
+    with SessionLocal() as db:
+        stale = db.query(models.User).filter(models.User.email == old).one()
+        stale.pending_phone_at = dt.datetime.now(dt.UTC) - dt.timedelta(days=3)
         db.commit()
-        user_id = user.id
-    from app.core.security import create_access_token
+        assert InvoiceIntentProcessor(db=db, client=MagicMock())._resolve_issuer_id(phone) == _user_by_email(new).id
+    assert _user_by_email(new).phone == phone and _user_by_email(new).phone_verified
+    assert _user_by_email(old).pending_phone is None
 
-    headers = {"Authorization": f"Bearer {create_access_token(str(user_id), 60, 'free')}"}
-    r = client.post("/users/me/phone", json={"phone": phone}, headers=headers)
+
+def test_phone_login_proves_a_sole_pending_claim():
+    phone = _num_phone()
+    email = f"l{phone[1:]}@example.com"
+    assert _signup_as(phone, email).status_code == 200
+    assert client.post("/auth/login/request", json={"phone": phone}).status_code == 200
+    r = client.post("/auth/login/verify", json={"phone": phone, "otp": _otp(phone, "login")})
     assert r.status_code == 200, r.text
-    assert _user_by_email(squatter).phone is None
-    assert _user_by_email(me).phone == phone
+    user = _user_by_email(email)
+    assert user.phone == phone and user.phone_verified and user.pending_phone is None
 
 
 def test_whatsapp_only_auto_verifies_a_recently_saved_phone():

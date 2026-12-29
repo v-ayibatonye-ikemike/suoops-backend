@@ -1,18 +1,22 @@
 """Phone linking endpoints for WhatsApp integration.
 
-Allows users to link their WhatsApp phone number to their account.
-When a phone number is saved, it is automatically verified — no OTP needed.
-The user already proved their identity during signup.
+A saved number is only a pending claim (``User.pending_phone``) until the user
+proves they control it — by messaging the WhatsApp bot from it, or by entering a
+code sent to it. Only then does it become the account's phone, and any other
+account's unproven hold on it is dropped (see ``app.services.phone_claims``).
 
 Endpoints:
-1. POST /users/me/phone   - Save phone number (auto-verified)
-2. DELETE /users/me/phone  - Remove phone from account
+1. POST /users/me/phone            - Claim a phone number (pending until proven)
+2. POST /users/me/phone/send-otp   - Send a code to the pending number
+3. POST /users/me/phone/verify     - Prove the pending number with that code
+4. DELETE /users/me/phone          - Phones can't be removed, only replaced
 """
 
 import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.rate_limit import limiter
@@ -38,7 +42,7 @@ def request_phone_change_otp(
     user = db.query(models.User).filter(models.User.id == current_user_id).one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    identifier = user.phone or user.email
+    identifier = _step_up_identifier(user)
     if not identifier:
         raise HTTPException(status_code=400, detail="No phone or email on file to send a code to.")
     from app.services.otp_service import OTPRateLimitError, OTPService
@@ -50,8 +54,26 @@ def request_phone_change_otp(
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to send phone-change OTP for user %s", current_user_id)
         raise HTTPException(status_code=502, detail="Could not send your confirmation code. Please try again.") from exc
-    channel = "email" if (user.email and not user.phone) else "WhatsApp"
+    channel = "email" if identifier == user.email else "WhatsApp"
     return schemas.MessageOut(detail=f"Confirmation code sent to your {channel}.")
+
+
+def _step_up_identifier(user: models.User) -> str | None:
+    """Where the phone-change code goes: a proven phone, else the (verified) email.
+
+    A pending or legacy unverified number is not proof of anything, so it is only
+    used for old accounts that have nothing else.
+    """
+    if user.phone and user.phone_verified:
+        return user.phone
+    return user.email or user.phone or user.pending_phone
+
+
+def _claimed_phone(user: models.User) -> str | None:
+    """The number this account is waiting to prove (a legacy unverified phone counts)."""
+    if user.pending_phone:
+        return user.pending_phone
+    return user.phone if user.phone and not user.phone_verified else None
 
 
 @router.post("/me/phone", response_model=schemas.PhoneVerificationResponse)
@@ -62,12 +84,13 @@ def save_phone_number(
     current_user_id: Annotated[int, Depends(get_current_user_id)],
     db: Annotated[Session, Depends(get_db)],
 ):
-    """Save/link a phone number for WhatsApp bot access.
+    """Claim a phone number for WhatsApp bot access.
 
-    First-time linking is frictionless (verified when the user messages the bot
-    from the number). CHANGING an existing phone requires a step-up OTP sent to
-    the CURRENT phone/email — the phone is the login identity, so a hijacked
-    session must not be able to silently point it at an attacker's number.
+    The number is stored as a pending claim and attached only once proven (the
+    user messages the bot from it, or enters a code sent to it), so nobody can
+    hold a number they don't control. CHANGING an existing phone also requires a
+    step-up OTP sent to the current proven phone/email — a hijacked session must
+    not be able to point the login identity at an attacker's number.
     """
     user = db.query(models.User).filter(models.User.id == current_user_id).one_or_none()
     if not user:
@@ -77,31 +100,32 @@ def save_phone_number(
     if not normalized_phone or not normalized_phone.strip():
         raise HTTPException(status_code=400, detail="Phone number is required")
 
-    # Check if phone is already used by another user
-    existing = (
-        db.query(models.User)
+    taken = (
+        db.query(models.User.id)
         .filter(
             models.User.phone == normalized_phone,
             models.User.id != current_user_id,
+            models.User.phone_verified.is_(True),
         )
         .first()
     )
-    # Only a number proven from WhatsApp is taken; an unverified one is released below.
-    if existing and existing.phone_verified:
+    if taken:
         raise HTTPException(
             status_code=400,
             detail="This phone number is already linked to another account",
         )
+    if user.phone == normalized_phone and user.phone_verified:
+        return schemas.PhoneVerificationResponse(detail="This number is already verified.", phone=normalized_phone)
 
-    old_phone = user.phone
-    is_change = bool(old_phone) and normalized_phone != old_phone
+    current = user.phone or user.pending_phone
+    is_change = bool(current) and normalized_phone != current
 
-    # Step-up auth: changing the login phone requires an OTP sent to the CURRENT
+    # Step-up auth: changing the phone requires an OTP sent to the CURRENT proven
     # phone/email (which a hijacked session doesn't control).
     if is_change:
         from app.services.otp_service import OTPService
 
-        identifier = old_phone or user.email
+        identifier = _step_up_identifier(user)
         if (
             not payload.otp
             or not identifier
@@ -112,41 +136,102 @@ def save_phone_number(
                 detail="A valid confirmation code is required to change your phone number.",
             )
 
-    if existing:
-        logger.info("Releasing unverified phone %s from user %s", mask_phone(normalized_phone), existing.id)
-        existing.phone = None
-        db.flush()
-    user.phone = normalized_phone
-    user.phone_verified = False  # Verified when user messages the bot from this number
-    user.phone_otp = None
+    from app.services.phone_claims import claim_phone
+
+    verified_phone = user.phone if user.phone_verified else None
+    if user.phone and not user.phone_verified:
+        user.phone = None  # a legacy unproven number becomes a pending claim like any other
+    claim_phone(user, normalized_phone)
     db.commit()
-    from app.services.otp_service import remember_phone_claim
 
-    remember_phone_claim(user.id, normalized_phone)
-
-    # Security alert to the OLD number (best-effort): make a takeover attempt
-    # visible to the previous owner.
-    if is_change and old_phone:
+    # Security alert to the proven number (best-effort): make a takeover attempt
+    # visible to its owner.
+    if is_change and verified_phone:
         try:
             from app.bot.whatsapp_client import WhatsAppClient
 
             WhatsAppClient().send_text(
-                old_phone,
-                "⚠️ Your SuoOps login phone number was just changed. If this wasn't "
+                verified_phone,
+                "⚠️ Someone asked to change your SuoOps login phone number. If this wasn't "
                 "you, contact support@suoops.com immediately.",
             )
         except Exception:  # noqa: BLE001
             logger.exception("Failed to send phone-change alert to old number")
 
     logger.info(
-        "Phone saved (change=%s, pending verification) for user %s: %s",
+        "Phone claimed (change=%s, pending verification) for user %s: %s",
         is_change,
         current_user_id,
         mask_phone(normalized_phone),
     )
     return schemas.PhoneVerificationResponse(
-        detail="Phone number saved! Now message our WhatsApp bot to activate it.",
+        detail="Phone number saved! Now message our WhatsApp bot from this number to activate it.",
         phone=normalized_phone,
+    )
+
+
+@router.post("/me/phone/send-otp", response_model=schemas.MessageOut)
+@limiter.limit("3/minute")
+def send_phone_otp(
+    request: Request,
+    current_user_id: Annotated[int, Depends(get_current_user_id)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Send a WhatsApp code to the number this account is waiting to prove."""
+    user = db.query(models.User).filter(models.User.id == current_user_id).one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    phone = _claimed_phone(user)
+    if not phone:
+        return schemas.MessageOut(detail="Phone is already verified." if user.phone else "Save a phone number first.")
+    from app.services.otp_service import OTPRateLimitError, OTPService
+
+    try:
+        OTPService().send_code(phone, purpose="phone_verify")
+    except OTPRateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Failed to send phone verification code for user %s", current_user_id)
+        raise HTTPException(status_code=502, detail="Could not send your code. Please try again.") from exc
+    return schemas.MessageOut(detail="We sent a code to your WhatsApp.")
+
+
+@router.post("/me/phone/verify", response_model=schemas.PhoneVerificationResponse)
+@limiter.limit("10/minute")
+def verify_phone(
+    request: Request,
+    payload: schemas.PhoneVerificationVerify,
+    current_user_id: Annotated[int, Depends(get_current_user_id)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    """Prove the pending number with the code sent to it; the number then becomes this account's."""
+    user = db.query(models.User).filter(models.User.id == current_user_id).one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    phone = _claimed_phone(user)
+    if not phone:
+        if not user.phone:
+            raise HTTPException(status_code=400, detail="No phone number on account")
+        return schemas.PhoneVerificationResponse(detail="Phone is already verified.", phone=user.phone)
+    if _normalize_phone(payload.phone) != phone:
+        raise HTTPException(status_code=400, detail="This isn't the number you asked to link.")
+    from app.services.otp_service import OTPService
+    from app.services.phone_claims import confirm_phone
+
+    if not OTPService().verify_otp(phone, payload.otp, purpose="phone_verify"):
+        raise HTTPException(status_code=400, detail="Invalid or expired code.")
+    try:
+        confirm_phone(db, user, phone)
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="This phone number was just linked to another account.") from exc
+    return schemas.PhoneVerificationResponse(
+        detail="Phone verified successfully! You can now create invoices via WhatsApp.",
+        phone=phone,
     )
 
 
@@ -161,34 +246,9 @@ def request_phone_otp_legacy(
     current_user_id: Annotated[int, Depends(get_current_user_id)],
     db: Annotated[Session, Depends(get_db)],
 ):
-    """Legacy: save phone + auto-verify (no OTP sent)."""
+    """Legacy alias of POST /me/phone."""
     result = save_phone_number(request, payload, current_user_id, db)
     return schemas.MessageOut(detail=result.detail)
-
-
-@router.post("/me/phone/send-otp", response_model=schemas.MessageOut, include_in_schema=False)
-def send_phone_otp_legacy(
-    current_user_id: Annotated[int, Depends(get_current_user_id)],
-    db: Annotated[Session, Depends(get_db)],
-):
-    """Legacy: no-op, phone is already verified on save."""
-    return schemas.MessageOut(detail="Phone is already verified.")
-
-
-@router.post("/me/phone/verify", response_model=schemas.PhoneVerificationResponse, include_in_schema=False)
-def verify_phone_legacy(
-    payload: schemas.PhoneVerificationVerify,
-    current_user_id: Annotated[int, Depends(get_current_user_id)],
-    db: Annotated[Session, Depends(get_db)],
-):
-    """Legacy: phone is already verified on save, return current state."""
-    user = db.query(models.User).filter(models.User.id == current_user_id).one_or_none()
-    if not user or not user.phone:
-        raise HTTPException(status_code=400, detail="No phone number on account")
-    return schemas.PhoneVerificationResponse(
-        detail="Phone verified successfully! You can now create invoices via WhatsApp.",
-        phone=user.phone,
-    )
 
 
 @router.delete("/me/phone", response_model=schemas.MessageOut)
