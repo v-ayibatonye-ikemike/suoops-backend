@@ -118,6 +118,8 @@ class UserOut(BaseModel):
     usdt_invoice_enabled: bool = False
     storefront_enabled: bool = False
     has_invoiced: bool = False
+    business_niche: str | None = None
+    business_niche_confirmed: bool = False
 
 
 class TokenOut(BaseModel):

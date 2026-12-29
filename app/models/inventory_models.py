@@ -153,6 +153,23 @@ class Product(Base):
     )
     # Bookable services: how long one booking takes (None = the 60-minute default).
     duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Stays (fulfilment_type "stay"): selling_price is the nightly rate. Everything below
+    # is unused for other products. stay_address / stay_directions are private: only
+    # sent to a guest once their booking is paid.
+    units_available: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    weekend_price: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    min_nights: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_nights: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_guests: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    check_in_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    check_out_time: Mapped[str | None] = mapped_column(String(5), nullable=True)
+    caution_fee: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    cleaning_fee: Mapped[Decimal | None] = mapped_column(Numeric(15, 2), nullable=True)
+    house_rules: Mapped[str | None] = mapped_column(Text, nullable=True)
+    stay_address: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    stay_directions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Private iCal export feed token (/public/stays/ical/{token}.ics).
+    stay_ical_token: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
 
     # Media
     image_url: Mapped[str | None] = mapped_column(String(500), nullable=True)

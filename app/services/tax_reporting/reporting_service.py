@@ -244,11 +244,17 @@ class TaxReportingService:
             amount = Decimal(str(inv.amount))
             if inv.discount_amount:
                 amount -= Decimal(str(inv.discount_amount))
+            # Refundable caution deposits (stays) are a liability, not a taxable supply.
+            caution = min(Decimal(str(inv.caution_amount or 0)), max(amount, Decimal("0")))
+            gross = amount
+            amount -= caution
             cat = (inv.vat_category or "standard").lower()
 
             if cat in {"standard"}:
                 # Use stored VAT or compute on-the-fly for legacy invoices
                 vat_amt = Decimal(str(inv.vat_amount or 0))
+                if vat_amt and caution and gross > 0:
+                    vat_amt = (vat_amt * amount / gross).quantize(Decimal("0.01"))
                 if not vat_amt:
                     from app.services.fiscalization_service import VATCalculator
 
@@ -409,6 +415,9 @@ class TaxReportingService:
             amount = Decimal(str(inv.amount))
             if inv.discount_amount:
                 amount -= Decimal(str(inv.discount_amount))
+            # A stay's refundable caution deposit is owed back to the guest, not profit.
+            if inv.caution_amount:
+                amount -= min(Decimal(str(inv.caution_amount)), max(amount, Decimal("0")))
             total += amount
         return total
 

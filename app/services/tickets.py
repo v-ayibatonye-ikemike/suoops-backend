@@ -174,6 +174,10 @@ def hold_for_payment(
     """
     if invoice.status != "pending" or getattr(invoice, "invoice_type", "revenue") != "revenue":
         return
+    from app.services import stays
+
+    # Stays hold dates the same way: re-check them and refresh the hold (409 if lost).
+    stays.hold_for_payment(db, invoice, now, commit=commit, message=stays.hold_message(message))
     bought = _purchases(db, invoice)
     if not bought:
         return

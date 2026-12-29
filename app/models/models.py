@@ -235,6 +235,10 @@ class Invoice(Base):
     paid_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # When the buyer last started paying; event seats stay held for tickets.SEAT_HOLD after it.
     seats_held_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Refundable caution (security) deposit collected on this invoice for a stay. It is a
+    # liability owed back to the guest, so revenue and VAT reports exclude it; amounts the
+    # host keeps are moved out of it when the caution fee is settled.
+    caution_amount: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
     # Separate receipt PDF (with PAID watermark)
     receipt_pdf_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
@@ -390,6 +394,10 @@ class User(Base):
     )
     # Business bank account details (shown on invoices for customer payments)
     business_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # What kind of business this is (app.services.business_niche.NICHES); picks storefront
+    # wording and defaults. ``business_niche_confirmed_at`` is set when the owner chooses it.
+    business_niche: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    business_niche_confirmed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     bank_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     account_number: Mapped[str | None] = mapped_column(String(20), nullable=True)
     account_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -1248,4 +1256,4 @@ class SocialPost(Base):
 
 
 # Registers the wallet ledger, integrity alerts and their flush listener with every model import.
-from app.models import group_order_models, integrity_models, ticket_models  # noqa: E402,F401
+from app.models import group_order_models, integrity_models, stay_models, ticket_models  # noqa: E402,F401

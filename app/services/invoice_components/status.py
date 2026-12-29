@@ -500,6 +500,11 @@ class InvoiceStatusMixin:
 
         tickets.issue_safely(self.db, invoice)
 
+        # Stays: secure the booking and send the guest's check-in pack (idempotent; never blocks).
+        from app.services import stays
+
+        stays.on_invoice_paid(self.db, invoice)
+
         # Generate the receipt PDF up front. The WhatsApp receipt/invoice
         # templates have a REQUIRED document (PDF) header, so if the PDF link is
         # missing Meta rejects the template and the free-form fallback is blocked

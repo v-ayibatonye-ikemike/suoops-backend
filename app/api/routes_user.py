@@ -1,14 +1,14 @@
 """User profile and settings management endpoints."""
 
 import logging
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import CurrentUserDep, DataOwnerDep
+from app.api.dependencies import CurrentUserDep, DataOwnerDep, require_admin_role
 from app.api.rate_limit import limiter
 from app.api.routes_admin_auth import get_current_admin
 from app.api.routes_auth import get_current_user_id
@@ -92,6 +92,10 @@ class FeatureUsageOut(BaseModel):
     has_order_costs: bool = Field(description="At least one expense is linked to a sale/order to show its profit.")
     products_count: int = Field(description="Active products and services.")
     products_with_photo_count: int = Field(description="Active products and services that have a photo.")
+    has_stays: bool = Field(description="At least one active stay unit (shortlet/hotel room) exists.")
+    has_calendar_sync: bool = Field(description="At least one external calendar (Airbnb, Booking.com…) is imported.")
+    business_niche: str | None = Field(default=None, description="The business niche, if set.")
+    business_niche_set: bool = Field(default=False, description="The owner confirmed the business niche.")
     has_bookable_services: bool = Field(description="At least one active service item customers can book.")
     has_store: bool = Field(description="The public storefront is enabled and active.")
     storefront_orders_count: int = Field(description="Storefront order and booking requests, including logged orders.")
@@ -284,7 +288,51 @@ def get_profile(
         online_payments_enabled=user.online_payments_active,
         storefront_enabled=bool(getattr(user, "storefront_enabled", False)),
         has_invoiced=has_invoiced,
+        business_niche=user.business_niche,
+        business_niche_confirmed=user.business_niche_confirmed_at is not None,
     )
+
+
+class BusinessNicheOut(BaseModel):
+    business_niche: str | None = Field(description="The saved niche (null until chosen).")
+    business_niche_confirmed: bool = Field(description="The owner chose or confirmed the niche.")
+    business_niche_confirmed_at: str | None = None
+    suggested_niche: str | None = Field(description="The saved niche, else a keyword guess from the latest items.")
+    niches: list[str] = Field(description="Every allowed niche.")
+
+
+class BusinessNicheIn(BaseModel):
+    niche: Literal[
+        "beauty", "food", "fashion", "photo_events", "stays", "events",
+        "home_services", "laundry", "logistics", "retail", "other",
+    ]
+
+
+@router.get("/me/niche", response_model=BusinessNicheOut)
+def get_business_niche(data_owner_id: DataOwnerDep, db: Annotated[Session, Depends(get_db)]) -> BusinessNicheOut:
+    """The business's niche and a best guess for businesses that haven't chosen one (team members see the owner's)."""
+    from app.services import business_niche
+
+    owner = db.get(models.User, data_owner_id)
+    if owner is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return BusinessNicheOut(**business_niche.niche_out(db, owner))
+
+
+@router.put("/me/niche", response_model=BusinessNicheOut, dependencies=[Depends(require_admin_role)])
+@limiter.limit("20/minute")
+def set_business_niche(
+    request: Request, body: BusinessNicheIn, data_owner_id: DataOwnerDep, db: Annotated[Session, Depends(get_db)],
+) -> BusinessNicheOut:
+    """Choose or confirm the business niche (owner only)."""
+    from app.services import business_niche
+
+    owner = db.get(models.User, data_owner_id)
+    if owner is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    business_niche.set_niche(owner, body.niche)
+    db.commit()
+    return BusinessNicheOut(**business_niche.niche_out(db, owner))
 
 
 @router.get("/me/features", response_model=FeatureAccessOut)
