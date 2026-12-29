@@ -936,6 +936,8 @@ def invoice_merchant(
     period = f"{days[0]:%d %b %Y}" if days[0] == days[-1] else f"{days[0]:%d %b} – {days[-1]:%d %b %Y}"
     data = {
         "amount": amount, "lines": lines, "source_message_key": key,
+        # No exemptions: free or small totals are still invoiced and pay the minimum fee.
+        "below_minimum_sale": True,
         "customer_name": customer.name or "Merchant", "customer_phone": customer.phone,
         "customer_email": customer.email,
         "notes": f"Delivery fees for {len(rows)} deliver{'y' if len(rows) == 1 else 'ies'}, {period}. "

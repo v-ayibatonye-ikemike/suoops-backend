@@ -659,3 +659,26 @@ def test_board_flags_order_requests_without_an_invoice(client, db_session, manua
     db_session.commit()
     _act_as(monkeypatch, other.id)
     assert client.get(f"{INBOX}/{second['id']}").status_code == 404
+
+
+def test_free_deliveries_are_still_invoiced_and_pay_the_minimum_fee(client, db_session, manual_store):  # noqa: F811
+    owner, _, _, _ = manual_store
+    merchant_id, (free, small) = _merchant_jobs(
+        client, "7 Free Lane, Yaba, 08061112225, 3000, 0\n9 Awolowo Road, Ikoyi, 08061112224, 4000, 60",
+    )
+    _deliver(client, free, "3000")
+    totals = client.get(f"/ops/merchants/{merchant_id}/statement").json()["totals"]
+    assert totals["deliveries_not_invoiced"] == 1 and totals["invoice_fee"] == "50.00"
+    billed = client.post(f"/ops/merchants/{merchant_id}/invoice", json={})
+    assert billed.status_code == 200, billed.text
+    body = billed.json()
+    assert body["amount"] == "0.00" and body["deliveries"] == 1 and body["suoops_fee"] == "50.00"
+    assert _fees(db_session, owner.id) == {body["invoice_id"]: 5000}
+
+    _deliver(client, small, "4000")
+    small_bill = client.post(f"/ops/merchants/{merchant_id}/invoice", json={}).json()
+    assert small_bill["amount"] == "60.00" and small_bill["suoops_fee"] == "50.00"
+    # The public invoice form still enforces the ₦100 minimum.
+    public = client.post("/invoices/", json={"customer_name": "Kemi", "customer_phone": "08031234567", "amount": "60",
+                                              "below_minimum_sale": True})
+    assert public.status_code in (400, 422)
