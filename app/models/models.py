@@ -11,6 +11,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     Enum,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -841,6 +842,18 @@ class StorefrontRequest(Base):
     merchant_reminded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     # WhatsApp chat the buyer linked by messaging their tracking code; updates use the free 24-hour window.
     whatsapp_updates_to: Mapped[str | None] = mapped_column(String(20))
+    # "store": the buyer asked through the storefront; "seller": logged by the business from a DM or call.
+    source: Mapped[str] = mapped_column(String(10), default="store", server_default="store")
+    notes: Mapped[str | None] = mapped_column(String(500))
+    # Delivery jobs collect from ``pickup_address`` and drop off at ``delivery_address``.
+    pickup_address: Mapped[str | None] = mapped_column(String(200))
+    rider_name: Mapped[str | None] = mapped_column(String(100))
+    rider_phone: Mapped[str | None] = mapped_column(String(20), index=True)
+    # Capability link for the rider; revocable. Only the latest position is kept.
+    rider_token: Mapped[str | None] = mapped_column(String(64), unique=True)
+    rider_lat: Mapped[float | None] = mapped_column(Float)
+    rider_lng: Mapped[float | None] = mapped_column(Float)
+    rider_located_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
 
     invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[invoice_id])
     balance_invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[balance_invoice_id])

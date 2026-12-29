@@ -33,6 +33,7 @@ from app.models import models
 from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
+from app.services import order_ops
 from app.services import storefront_orders as orders
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
@@ -1725,6 +1726,7 @@ def list_store_requests(
                 "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
                 "has_photo": has_photo,
                 "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
+                **order_ops.inbox_extras(row),
             }
             for row, has_photo in rows
         ],
@@ -1816,6 +1818,7 @@ def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
             {"status": status, "label": orders.label(status, row.fulfilment_method)}
             for status in orders.next_statuses(row, invoice)
         ],
+        **order_ops.seller_extras(row),
     }
 
 
@@ -1883,6 +1886,8 @@ def update_order_progress(
         raise HTTPException(409, "This order can't move to that step. Refresh your orders.")
     row.fulfilment_status = payload.status
     row.fulfilment_updated_at = models.utcnow()
+    if payload.status == "completed":
+        order_ops.clear_location(row)
     owner = db.get(models.User, data_owner_id)
     store_name = owner.business_name or owner.name or "The seller"
     message = f"Update from {store_name}: {orders.label(payload.status, row.fulfilment_method)}."
@@ -2081,6 +2086,7 @@ def track_order(
         ],
         "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}" if due else None,
         "payment_confirmation": payment_confirmation(settled, db) if settled else None,
+        **order_ops.tracking_extras(row),
     }
 
 
