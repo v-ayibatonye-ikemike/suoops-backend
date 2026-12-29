@@ -10,7 +10,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import func
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.api.dependencies import get_data_owner_id
 from app.api.rate_limit import limiter
@@ -28,6 +28,7 @@ from app.models.inventory_models import PurchaseOrder
 from app.models.models import Invoice, User
 from app.services.expense_service import expense_invoice_to_out, record_expense_invoice
 from app.services.expense_verification import CONFIRMED, apply_review_policy
+from app.services.order_costs import resolve_link_target
 from app.services.tax_reporting.period_utils import calculate_period_range
 
 router = APIRouter(prefix="/expenses", tags=["expenses"])
@@ -78,6 +79,7 @@ def create_expense(
     For WhatsApp/email expenses, use the bot message handler.
     Expense is created under the data owner (team admin for members).
     """
+    link = resolve_link_target(db, data_owner_id, data.linked_invoice_id) if data.linked_invoice_id else None
     invoice = record_expense_invoice(
         db,
         user_id=data_owner_id,
@@ -91,6 +93,10 @@ def create_expense(
         notes=data.notes,
         created_by_user_id=current_user_id,
     )
+    if link is not None:
+        invoice.cost_for_invoice_id = link.id
+        db.commit()
+        db.refresh(invoice)
     return expense_invoice_to_out(invoice)
 
 
@@ -115,7 +121,7 @@ def list_expenses(
     date_col = func.coalesce(Invoice.due_date, Invoice.created_at)
     q = (
         db.query(Invoice)
-        .options(joinedload(Invoice.lines))
+        .options(joinedload(Invoice.lines), selectinload(Invoice.cost_for_invoice))
         .filter(
             Invoice.issuer_id == data_owner_id,
             Invoice.invoice_type == "expense",
@@ -188,6 +194,23 @@ def update_expense(
         raise HTTPException(status_code=404, detail="Expense not found")
 
     update_data = data.model_dump(exclude_unset=True)
+    # Linking to an order is bookkeeping only: allowed on confirmed expenses and never re-triggers review.
+    if "linked_invoice_id" in update_data:
+        target_id = update_data.pop("linked_invoice_id")
+        old_link = invoice.cost_for_invoice.invoice_id if invoice.cost_for_invoice_id else None
+        invoice.cost_for_invoice_id = resolve_link_target(db, data_owner_id, target_id).id if target_id else None
+        if not update_data:
+            db.commit()
+            db.refresh(invoice)
+            log_audit_event(
+                "expense.linked",
+                user_id=current_user_id,
+                expense_id=invoice.id,
+                data_owner_id=data_owner_id,
+                old_values={"linked_invoice_id": old_link},
+                new_values={"linked_invoice_id": target_id},
+            )
+            return expense_invoice_to_out(invoice)
     if invoice.expense_verification_status in CONFIRMED:
         raise HTTPException(status_code=409, detail="Confirmed expenses cannot be edited. Record a correction instead.")
     if any(key in update_data and update_data[key] is None for key in ("amount", "category", "expense_date")):
