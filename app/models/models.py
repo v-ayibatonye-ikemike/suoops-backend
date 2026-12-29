@@ -284,6 +284,10 @@ class Invoice(Base):
     expense_confirmation_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
     expense_confirmation_expires: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)  # Additional notes
+    # Expense only: the sale/order (revenue invoice) this cost was spent on, for profit per order.
+    cost_for_invoice_id: Mapped[int | None] = mapped_column(
+        ForeignKey("invoice.id", ondelete="SET NULL"), nullable=True, index=True
+    )
 
     # Track which user actually created the invoice (for team scenarios - allows confirmation only by creator)
     created_by_user_id: Mapped[int | None] = mapped_column(ForeignKey("user.id"), nullable=True, index=True)
@@ -305,6 +309,9 @@ class Invoice(Base):
         "FiscalInvoice",
         back_populates="invoice",
         uselist=False,
+    )  # type: ignore
+    cost_for_invoice: Mapped[Invoice | None] = relationship(
+        "Invoice", remote_side=[id], foreign_keys=[cost_for_invoice_id], passive_deletes=True
     )  # type: ignore
 
 

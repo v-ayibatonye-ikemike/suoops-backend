@@ -46,6 +46,9 @@ class ExpenseCreate(ExpenseBase):
     """Schema for creating an expense manually"""
 
     notes: str | None = Field(None, description="User notes")
+    linked_invoice_id: str | None = Field(
+        None, max_length=40, description="Optional sale/order (revenue invoice id) this cost was spent on"
+    )
 
     @field_validator("amount")
     @classmethod
@@ -65,6 +68,8 @@ class ExpenseUpdate(BaseModel):
     description: str | None = Field(None, max_length=500)
     merchant: str | None = Field(None, max_length=200)
     notes: str | None = None
+    # Set to null to unlink the expense from its sale/order.
+    linked_invoice_id: str | None = Field(None, max_length=40)
 
 
 class ExpenseOut(ExpenseBase):
@@ -84,6 +89,7 @@ class ExpenseOut(ExpenseBase):
     verification_reason: str | None = None
     possible_duplicate: bool
     possible_duplicate_of_id: int | None = None
+    linked_invoice_id: str | None = None
     notes: str | None
     created_at: datetime
     updated_at: datetime | None

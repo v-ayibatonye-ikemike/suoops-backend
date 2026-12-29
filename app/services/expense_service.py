@@ -208,6 +208,7 @@ def expense_invoice_to_out(inv: models.Invoice) -> dict:
         "verification_reason": verification_reason,
         "possible_duplicate": duplicate_of_id is not None,
         "possible_duplicate_of_id": duplicate_of_id,
+        "linked_invoice_id": inv.cost_for_invoice.invoice_id if inv.cost_for_invoice_id else None,
         "notes": inv.notes,
         "created_at": inv.created_at,
         "updated_at": inv.status_updated_at,
