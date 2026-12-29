@@ -264,9 +264,12 @@ class WalkInIn(BaseModel):
 
 
 @router.get("/front-desk")
-def front_desk(owner_id: OwnerId, db: Db, response: Response, date: dt.date | None = Query(None)) -> dict:
+def front_desk(
+    owner_id: OwnerId, user_id: UserId, db: Db, response: Response, date: dt.date | None = Query(None),
+) -> dict:
     response.headers["Cache-Control"] = PRIVATE
-    return hotel.front_desk(db, owner_id, date or stays.lagos_today())
+    return hotel.front_desk(db, owner_id, date or stays.lagos_today(),
+                            include_flags=not hotel.is_team_member(db, user_id))
 
 
 @router.post("/bookings/{booking_id}/rooms")

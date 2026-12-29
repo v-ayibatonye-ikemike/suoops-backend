@@ -361,7 +361,7 @@ def test_guest_register_is_owner_only_masked_and_purgeable(client, db_session, s
     assert files == {}
 
 
-def test_flagged_guest_shows_on_their_next_booking(client, db_session, stay_store):
+def test_flagged_guest_shows_on_their_next_booking(client, db_session, stay_store, monkeypatch):
     owner, unit, _, _ = stay_store
     monday = _monday()
     first = _seller_booking(db_session, owner, unit, monday, monday + dt.timedelta(days=2), phone="+2348055555555")
@@ -374,6 +374,10 @@ def test_flagged_guest_shows_on_their_next_booking(client, db_session, stay_stor
     assert client.get(f"/stays/bookings/{later.id}").json()["flags"][0]["note"] == "Broke the TV"
     assert client.get(f"/stays/bookings/{stranger.id}").json()["flags"] == []
     assert "Broke the TV" not in str(client.get("/public/store/teststore").json())
+    _member(db_session, owner, monkeypatch)  # housekeeping staff never see private flags
+    assert client.get(f"/stays/bookings/{later.id}").json()["flags"] == []
+    assert "Broke the TV" not in str(client.get("/stays/front-desk").json())
+    assert client.get("/stays/flags").status_code == 403
 
 
 # ── Nightly report & niche ────────────────────────────────────────────────────

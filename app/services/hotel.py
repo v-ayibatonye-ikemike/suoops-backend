@@ -448,9 +448,12 @@ def housekeeping(db: Session, owner_id: int, *, include_done: bool = False) -> l
 def finish_task(db: Session, task: StayHousekeepingTask, user_id: int | None, now: dt.datetime | None = None) -> None:
     now = now or stays.utcnow()
     task.status, task.done_at, task.done_by = "done", now, user_id
-    if task.room_id:
-        room = db.get(StayRoom, task.room_id)
-        if room is not None and room.status in ("dirty", "cleaning"):
+    room_ids = {task.room_id} if task.room_id else set()
+    if task.booking_id:
+        room_ids |= {rid for (rid,) in db.query(StayBookingRoom.room_id).filter(
+            StayBookingRoom.booking_id == task.booking_id)}
+    for room in db.query(StayRoom).filter(StayRoom.id.in_(room_ids)).all() if room_ids else []:
+        if room.status in ("dirty", "cleaning"):
             room.status, room.status_updated_at, room.status_updated_by = "clean", now, user_id
     db.flush()
 
@@ -576,7 +579,8 @@ def extend_stay(
     return invoice
 
 
-def front_desk(db: Session, owner_id: int, day: dt.date, now: dt.datetime | None = None) -> dict:
+def front_desk(db: Session, owner_id: int, day: dt.date, now: dt.datetime | None = None, *,
+               include_flags: bool = True) -> dict:
     """Today's arrivals (not yet in), guests in house, and departures (incl. overdue)."""
     rows = (
         db.query(StayBooking, StorefrontRequest, Invoice, Product)
@@ -609,7 +613,7 @@ def front_desk(db: Session, owner_id: int, day: dt.date, now: dt.datetime | None
             departures.append(out)
         else:
             in_house.append(out)
-    enrich(db, owner_id, arrivals + in_house + departures)
+    enrich(db, owner_id, arrivals + in_house + departures, include_flags=include_flags)
     board = room_board(db, owner_id, day, now)
     return {
         "date": day.isoformat(), "arrivals": arrivals, "in_house": in_house, "departures": departures,
@@ -646,10 +650,25 @@ def flag_out(flag: StayGuestFlag) -> dict:
     }
 
 
-def enrich(db: Session, owner_id: int, outs: list[dict]) -> list[dict]:
-    """Add assigned rooms and private guest flags to booking dicts, in a few queries."""
+def is_team_member(db: Session, user_id: int | None) -> bool:
+    """True for invited (non-admin) team members, e.g. housekeeping staff."""
+    from app.models.team_models import TeamMember
+
+    if user_id is None:
+        return False
+    return db.query(TeamMember.id).filter(TeamMember.user_id == user_id).first() is not None
+
+
+def enrich(db: Session, owner_id: int, outs: list[dict], *, include_flags: bool = True) -> list[dict]:
+    """Add assigned rooms and (for the owner and admins only) private guest flags to booking dicts."""
     ids = [o["id"] for o in outs]
     if not ids:
+        return outs
+    if not include_flags:
+        rooms = assigned_rooms(db, ids)
+        for out in outs:
+            out["rooms"] = [{"id": r.id, "name": r.name, "status": r.status} for r in rooms.get(out["id"], [])]
+            out["flags"] = []
         return outs
     rooms = assigned_rooms(db, ids)
     contacts = {
