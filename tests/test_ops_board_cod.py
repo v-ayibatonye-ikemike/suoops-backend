@@ -334,7 +334,11 @@ def test_cod_overpayment_is_capped_at_the_balance(client, db_session, manual_sto
     logged = _log(client, product.id)
     invoice = _invoice(client, logged)
     ride = _ride(client, logged["id"])
+    active = next(o for o in client.get(f"{INBOX}/active").json()["items"] if o["id"] == logged["id"])
+    assert active["cod_pending"] is False and active["cod_amount"] is None
     assert client.put(f"/ops/deliveries/{logged['id']}/cod", json={}).json()["code_required"] is False
+    active = next(o for o in client.get(f"{INBOX}/active").json()["items"] if o["id"] == logged["id"])
+    assert active["cod_pending"] is True and active["cod_amount"] == "19000.00"
     done = client.post(f"{ride}/deliver", json={"collected_amount": "20000", "method": "transfer"})
     assert done.status_code == 200 and done.json()["variance"] == "1000.00"
     saved = db_session.query(models.Invoice).filter_by(invoice_id=invoice["invoice_id"]).one()
@@ -406,3 +410,86 @@ def test_merchant_bulk_deliveries_statement_and_no_revenue(client, db_session, m
     assert client.get(f"/ops/merchants/{merchant_id}/statement").status_code == 404
     assert client.get("/ops/merchants").json()["merchants"] == []
 
+
+
+def _deposit_order(client, product_id):
+    logged = _log(client, product_id)
+    row = next(item for item in client.get(INBOX).json()["items"] if item["id"] == logged["id"])
+    response = client.post("/invoices/", json={
+        "customer_name": row["customer_name"], "amount": row["amount"], "lines": row["lines"],
+        "storefront_request_id": row["id"], "deposit_amount": "5000",
+    })
+    assert response.status_code == 200, response.text
+    return logged, response.json()
+
+
+def _order_payments(db_session, request_id):
+    row = db_session.get(models.StorefrontRequest, request_id)
+    db_session.refresh(row)
+    invoices = [inv for inv in (row.invoice, row.balance_invoice) if inv is not None]
+    for inv in invoices:
+        db_session.refresh(inv)
+    paid = sorted(p.amount for inv in invoices for p in db_session.query(models.InvoicePayment).filter_by(
+        invoice_id=inv.id))
+    return row, paid
+
+
+def test_cod_on_paid_deposit_creates_the_balance_invoice_and_records_cash_once(client, db_session, manual_store):  # noqa: F811
+    owner, product, _, _ = manual_store
+    logged, deposit = _deposit_order(client, product.id)
+    assert client.patch(f"/invoices/{deposit['invoice_id']}", json={"status": "paid"}).status_code == 200
+    ride = _ride(client, logged["id"])
+
+    response = client.put(f"/ops/deliveries/{logged['id']}/cod", json={})
+    assert response.status_code == 200, response.text
+    assert response.json()["cod_amount"] == "14000.00"
+    row = db_session.get(models.StorefrontRequest, logged["id"])
+    db_session.refresh(row)
+    assert row.balance_invoice is not None and row.balance_invoice.amount == Decimal("14000.00")
+    balance_id = row.balance_invoice.id
+    # Setting it again reuses the same balance invoice.
+    assert client.put(f"/ops/deliveries/{logged['id']}/cod", json={}).status_code == 200
+    db_session.refresh(row)
+    assert row.balance_invoice_id == balance_id
+
+    done = client.post(f"{ride}/deliver", json={"collected_amount": "14000", "method": "cash"})
+    assert done.status_code == 200, done.text
+    row, paid = _order_payments(db_session, logged["id"])
+    assert row.balance_invoice.status == "paid" and paid == [Decimal("14000.00")]
+    assert db_session.query(DeliveryCash).filter_by(request_id=row.id).one().recorded_payment == Decimal("14000.00")
+    assert db_session.query(models.Invoice).filter(models.Invoice.invoice_type == "revenue").count() == 2
+
+
+def test_cod_on_unpaid_deposit_pays_deposit_then_balance_without_double_counting(
+    client, db_session, manual_store,  # noqa: F811
+):
+    owner, product, _, _ = manual_store
+    logged, deposit = _deposit_order(client, product.id)
+    ride = _ride(client, logged["id"])
+    response = client.put(f"/ops/deliveries/{logged['id']}/cod", json={})
+    assert response.status_code == 200 and response.json()["cod_amount"] == "19000.00"
+
+    done = client.post(f"{ride}/deliver", json={"collected_amount": "20000", "method": "cash"})
+    assert done.status_code == 200, done.text
+    row, paid = _order_payments(db_session, logged["id"])
+    assert row.invoice.status == "paid" and row.balance_invoice.status == "paid"
+    assert paid == [Decimal("5000.00"), Decimal("14000.00")]  # the extra 1000 isn't booked as revenue
+    cash = db_session.query(DeliveryCash).filter_by(request_id=row.id).one()
+    assert cash.recorded_payment == Decimal("19000.00") and cash.collected_amount == Decimal("20000.00")
+
+
+def test_receiver_tracking_shows_what_to_pay_never_the_merchant_fee(client, db_session, manual_store):  # noqa: F811
+    merchant_id = client.post("/ops/merchants", json={"name": "Ada Fabrics", "default_fee": "2750"}).json()["id"]
+    text = "12 Allen Avenue, Ikeja, 08031234567, 15000, 2650\n3 Bode Thomas, Surulere, 08051112223, 0, 3150"
+    created = client.post(f"/ops/merchants/{merchant_id}/deliveries/bulk",
+                          json={"text": text, "dry_run": False}).json()["created"]
+    tracked = []
+    for request_id in created:
+        token = db_session.get(models.StorefrontRequest, request_id).tracking_token
+        response = client.get(f"/public/orders/{token}")
+        assert response.status_code == 200, response.text
+        assert "2650" not in response.text and "3150" not in response.text and "2750" not in response.text
+        tracked.append(response.json())
+    assert tracked[0]["merchant_job"] and tracked[0]["amount"] == "15000.00"
+    assert tracked[0]["cod_amount"] == "15000.00" and tracked[0]["already_paid"] is False
+    assert tracked[1]["amount"] == "0.00" and tracked[1]["cod_amount"] is None and tracked[1]["already_paid"] is True

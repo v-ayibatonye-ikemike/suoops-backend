@@ -165,13 +165,18 @@ def set_cod(
         raise CodError(409, "The rider already confirmed the cash for this delivery.")
     owner = db.get(User, owner_id)
     if cod and not orders.is_merchant_job(row):
+        if orders.payable(row, row.invoice) is None and orders.can_send_balance(row, row.invoice):
+            # Deposit paid, balance not invoiced yet: invoice it now so the cash has an invoice to land on.
+            ensure_balance_invoice(db, row, owner_id)
+            row = owned_delivery(db, owner_id, request_id)
+            cash = cash_for(db, row)
         due = orders.payable(row, row.invoice)
         if due is None:
             raise CodError(409, "This order has nothing left to pay." if orders.fully_paid(row, row.invoice)
                            else "Send the balance invoice first.")
         if not transfer_payable(due, owner):
             raise CodError(409, "This invoice is paid through online checkout, so cash on delivery isn't available.")
-        amount = money(amount if amount is not None else due.balance_due)
+        amount = money(amount if amount is not None else amount_owed(row))
     elif cod:
         if amount is None:
             raise CodError(422, "Enter the amount to collect.")
@@ -337,37 +342,101 @@ def rider_deliver(
             "variance": str(collected - money(cash.cod_amount)) if is_cod else None}
 
 
+def amount_owed(row: StorefrontRequest) -> Decimal:
+    """Everything the buyer still owes: the open invoice, plus a balance not invoiced yet."""
+    due = orders.payable(row, row.invoice)
+    owed = money(due.balance_due) if due is not None else Decimal("0")
+    if row.deposit_amount is not None and orders.balance_invoice(row) is None and row.order_total is not None:
+        owed += money(row.order_total) - money(row.deposit_amount)
+    return owed
+
+
+def ensure_balance_invoice(db: Session, row: StorefrontRequest, owner_id: int) -> None:
+    """Issue a deposit order's balance invoice through the normal invoice path (same terms and fee).
+
+    The buyer isn't sent it: the rider collects the balance at the door. Commits.
+    """
+    from fastapi import HTTPException
+
+    from app.core.exceptions import SuoOpsException
+    from app.services.invoice_service import build_invoice_service
+    from app.utils.feature_gate import check_invoice_limit
+
+    data = {
+        "invoice_type": "revenue", "currency": "NGN", "storefront_request_id": row.id, "request_balance": True,
+        "amount": money(row.order_total or 0) - money(row.deposit_amount or 0),
+        "customer_name": row.customer_name or "Customer", "customer_phone": row.customer_phone,
+        "customer_email": row.customer_email, "queue_whatsapp_delivery": False,
+    }
+    try:
+        check_invoice_limit(db, owner_id)
+        build_invoice_service(db, user_id=owner_id).create_invoice(
+            # Sync PDF: it falls back to async and never fails the call if rendering or the queue is down.
+            issuer_id=owner_id, data=data, async_pdf=False, created_by_user_id=owner_id,
+        )
+    except (ValueError, SuoOpsException) as exc:
+        db.rollback()
+        detail = getattr(exc, "message", None) or str(exc) or "Couldn't create the balance invoice."
+        raise CodError(409, f"Couldn't create the balance invoice: {detail}") from exc
+    except HTTPException as exc:
+        db.rollback()
+        raise CodError(exc.status_code if exc.status_code < 500 else 409, str(exc.detail)) from exc
+
+
 def _record_collection(db: Session, row: StorefrontRequest, cash: DeliveryCash, collected: Decimal,
                        method: str) -> None:
-    """Book the collection as a payment on the open invoice, up to its balance."""
+    """Book the collection as payments on the order's invoices, each up to its balance, at most once.
+
+    A deposit order whose balance isn't invoiced yet gets its balance invoice first, so cash over the
+    deposit lands on it instead of being lost (or counted twice).
+    """
     from app.services.invoice_payments import record_payment, transfer_payable
     from app.services.invoice_service import build_invoice_service
 
-    due = orders.payable(row, row.invoice)
     owner = db.get(User, row.user_id)
-    if due is None or owner is None or not transfer_payable(due, owner):
+    if owner is None:
         return
-    amount = min(collected, money(due.balance_due))
-    if amount <= 0:
-        return
+    request_id, cash_id, owner_id = row.id, cash.id, owner.id
     rider = row.rider_name or "the rider"
     note = f"Cash on delivery collected by {rider}" if method == "cash" else f"Paid by transfer at drop-off ({rider})"
-    request_id, cash_id = row.id, cash.id
-    try:
-        record_payment(
-            db, build_invoice_service(db, user_id=owner.id), issuer_id=owner.id, invoice_id=due.invoice_id,
-            amount=amount, recorded_by=owner.id, note=note,
-        )
-    except (ValueError, LookupError):
-        logger.warning("COD payment for order %s was not recorded", request_id)
-        return
-    except Exception:  # noqa: BLE001 - the delivery is complete; the seller can record it by hand
-        logger.exception("COD payment for order %s failed", request_id)
-        return
-    saved = db.get(DeliveryCash, cash_id)
-    if saved is not None:
-        saved.recorded_payment = amount
-        db.commit()
+    remaining, recorded, paid_ids = money(collected), Decimal("0"), set()
+    for _ in range(2):  # deposit invoice, then balance invoice
+        if remaining <= 0:
+            break
+        row = db.get(StorefrontRequest, request_id)
+        due = orders.payable(row, row.invoice)
+        if due is None and orders.can_send_balance(row, row.invoice):
+            try:
+                ensure_balance_invoice(db, row, owner_id)
+            except CodError:
+                logger.warning("Balance invoice for COD order %s could not be created", request_id)
+                break
+            row = db.get(StorefrontRequest, request_id)
+            due = orders.payable(row, row.invoice)
+        if due is None or due.id in paid_ids or not transfer_payable(due, db.get(User, owner_id)):
+            break
+        amount = min(remaining, money(due.balance_due))
+        if amount <= 0:
+            break
+        try:
+            record_payment(
+                db, build_invoice_service(db, user_id=owner_id), issuer_id=owner_id, invoice_id=due.invoice_id,
+                amount=amount, recorded_by=owner_id, note=note,
+            )
+        except (ValueError, LookupError):
+            logger.warning("COD payment for order %s was not recorded", request_id)
+            break
+        except Exception:  # noqa: BLE001 - the delivery is complete; the seller can record it by hand
+            logger.exception("COD payment for order %s failed", request_id)
+            break
+        paid_ids.add(due.id)
+        remaining -= amount
+        recorded += amount
+    if recorded > 0:
+        saved = db.get(DeliveryCash, cash_id)
+        if saved is not None:
+            saved.recorded_payment = recorded
+            db.commit()
 
 
 # ── Settlement ────────────────────────────────────────────────────────────────

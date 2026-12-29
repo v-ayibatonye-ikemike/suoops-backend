@@ -32,8 +32,9 @@ from app.db.session import get_db
 from app.models import models
 from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
+from app.models.ops_models import DeliveryCash
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
-from app.services import order_ops
+from app.services import cod, order_ops
 from app.services import storefront_orders as orders
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
@@ -1895,8 +1896,9 @@ def _active_orders(db: Session, owner_id: int):
     )
 
 
-def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
+def _order_out(row: models.StorefrontRequest, invoice: models.Invoice, cash: DeliveryCash | None = None) -> dict:
     current = orders.stage(row, invoice)
+    cod_pending = cash is not None and cash.cod_amount is not None and cash.collected_at is None
     return {
         "id": row.id, "customer_name": row.customer_name, "customer_phone": row.customer_phone,
         "customer_email": row.customer_email,
@@ -1917,6 +1919,8 @@ def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
             {"status": status, "label": orders.label(status, row.fulfilment_method)}
             for status in orders.next_statuses(row, invoice)
         ],
+        # Cash on delivery the rider hasn't confirmed collecting yet (a heads-up, not a block).
+        "cod_pending": cod_pending, "cod_amount": str(cash.cod_amount) if cod_pending else None,
         **order_ops.seller_extras(row),
     }
 
@@ -1931,7 +1935,9 @@ def list_active_orders(
     req = models.StorefrontRequest
     query = _active_orders(db, data_owner_id)
     rows = query.order_by(req.needed_by.is_(None), req.needed_by, req.id).offset(offset).limit(limit).all()
-    return {"total": query.count(), "items": [_order_out(row, invoice) for row, invoice in rows]}
+    ids = [row.id for row, _ in rows]
+    cash = {c.request_id: c for c in db.query(DeliveryCash).filter(DeliveryCash.request_id.in_(ids))} if ids else {}
+    return {"total": query.count(), "items": [_order_out(row, invoice, cash.get(row.id)) for row, invoice in rows]}
 
 
 @router.get("/storefront/requests/schedule")
@@ -2000,7 +2006,7 @@ def update_order_progress(
         orders.buyer_phones(row),
     )
     db.commit()
-    return _order_out(row, invoice)
+    return _order_out(row, invoice, cod.cash_for(db, row))
 
 
 def _asset_bytes(url: str | None) -> bytes | None:
@@ -2167,6 +2173,14 @@ def track_order(
     current = orders.stage(row, invoice)
     due = orders.payable(row, invoice)
     settled = orders.balance_invoice(row) or invoice
+    cash = cod.cash_for(db, row) if row.fulfilment_method == "delivery" else None
+    cod_amount = cash.cod_amount if cash is not None and cash.cod_amount is not None else None
+    merchant_job = orders.is_merchant_job(row)
+    if merchant_job:
+        # The receiver never sees the dispatch fee the merchant pays: only what they hand the rider.
+        amount = str(cod.money(cod_amount)) if cod_amount else "0.00"
+    else:
+        amount = str(row.order_total or (invoice.amount if invoice else row.amount))
     return {
         "store": {
             "name": owner.business_name or owner.name, "slug": owner.storefront_slug,
@@ -2177,8 +2191,12 @@ def track_order(
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "duration_minutes": row.duration_minutes,
         "created_at": _iso(row.created_at), "updated_at": _iso(row.fulfilment_updated_at),
-        "amount": str(row.order_total or (invoice.amount if invoice else row.amount)),
+        "amount": amount,
         "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
+        "merchant_job": merchant_job,
+        "cod_amount": (str(cod.money(cod_amount)) if cod_amount and (cash.collected_at is None or merchant_job)
+                       else None),
+        "already_paid": merchant_job and not cod_amount,
         "lines": [
             {"description": line["description"], "quantity": line["quantity"], "product_id": line.get("product_id")}
             for line in row.lines
