@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 from sqlalchemy.orm import Session, joinedload
 
-from app.api.dependencies import get_data_owner_id
+from app.api.dependencies import get_data_owner_id, require_admin_role
 from app.api.rate_limit import limiter
 from app.api.routes_order_ops import _normalise_phone
 from app.api.routes_tickets import _csv_cell
@@ -32,6 +32,8 @@ router = APIRouter(prefix="/group-orders", tags=["group-orders"])
 public_router = APIRouter(prefix="/public/group", tags=["group-orders"])
 
 OwnerId = Annotated[int, Depends(get_data_owner_id)]
+# Team members are read-only; only the owner or team admin may change groups.
+WriterId = Annotated[int, Depends(require_admin_role)]
 Db = Annotated[Session, Depends(get_db)]
 
 _ONE_LINE = r"^[^\r\n]+$"
@@ -181,7 +183,7 @@ def list_groups(owner_id: OwnerId, db: Db) -> dict:
 
 
 @router.post("", status_code=201, dependencies=[Depends(_private)])
-def create_group(payload: GroupCreate, owner_id: OwnerId, db: Db) -> dict:
+def create_group(payload: GroupCreate, owner_id: WriterId, db: Db) -> dict:
     from app.utils.feature_gate import MIN_SALE_NAIRA
 
     product = None
@@ -218,7 +220,7 @@ def get_group(group_id: int, owner_id: OwnerId, db: Db) -> dict:
 
 
 @router.patch("/{group_id}", dependencies=[Depends(_private)])
-def update_group(group_id: int, payload: GroupUpdate, owner_id: OwnerId, db: Db) -> dict:
+def update_group(group_id: int, payload: GroupUpdate, owner_id: WriterId, db: Db) -> dict:
     """Edits apply to people who join from now on; existing invoices keep their price."""
     from app.utils.feature_gate import MIN_SALE_NAIRA
 
