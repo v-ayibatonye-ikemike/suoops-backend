@@ -425,6 +425,8 @@ class User(Base):
     booking_capacity: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
     # Single editable promo/announcement banner shown atop the store.
     storefront_announcement: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    # Link-in-bio social/contact links, validated by app.services.storefront_links.
+    storefront_links: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # Discovery analytics — incremented on each public store view.
     storefront_views: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     # Opt-in: let SuoOps feature this store's products on SuoOps's own social
