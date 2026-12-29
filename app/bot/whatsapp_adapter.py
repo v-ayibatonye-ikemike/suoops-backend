@@ -281,7 +281,7 @@ class WhatsAppHandler:
 
             sender = message.get("from")
             if not sender:
-                logger.warning("Missing sender in message: %s", message)
+                logger.warning("Missing sender in message of type %s", message.get("type"))
                 return
             source_key = current_invoice_key()
             if source_key:
