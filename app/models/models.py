@@ -1256,4 +1256,10 @@ class SocialPost(Base):
 
 
 # Registers the wallet ledger, integrity alerts and their flush listener with every model import.
-from app.models import group_order_models, integrity_models, stay_models, ticket_models  # noqa: E402,F401
+from app.models import (  # noqa: E402,F401
+    group_order_models,
+    integrity_models,
+    job_models,  # noqa: E402,F401
+    stay_models,
+    ticket_models,
+)
