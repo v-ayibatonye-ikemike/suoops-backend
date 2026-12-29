@@ -184,3 +184,37 @@ def test_refunded_or_cancelled_tickets_are_void(client, db_session, manual_store
     db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).update({"status": "cancelled"})
     db_session.commit()
     assert client.get(f"/public/tickets/{ticket.code}").json()["status"] == "void"
+
+
+def test_unpaid_checkouts_hold_seats_so_the_last_seat_is_not_sold_twice(client, db_session, manual_store):  # noqa: F811
+    _, product, payload, _ = manual_store
+    _make_event(client, product.id)  # capacity 5
+    held = client.post("/invoices/", json={
+        "customer_name": "Ada Obi", "customer_email": "ada@example.com", "amount": 40000,
+        "lines": [{"description": product.name, "quantity": 4, "unit_price": 10000, "product_id": product.id}],
+    })
+    assert held.status_code == 200, held.text
+    blocked = client.post(REQUESTS, json=payload)
+    assert blocked.status_code == 409 and "only 1 ticket(s) left" in blocked.json()["detail"]
+
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=held.json()["invoice_id"]).one()
+    invoice.created_at = dt.datetime.now(dt.UTC) - tickets.SEAT_HOLD - dt.timedelta(minutes=1)
+    db_session.commit()
+    assert client.post(REQUESTS, json=payload).status_code == 201
+
+    invoice.status = "awaiting_confirmation"  # the buyer says they paid: their seats stay held
+    db_session.commit()
+    assert client.post(REQUESTS, json=payload).status_code == 409
+
+
+def test_a_mistaken_check_in_can_be_undone(client, db_session, manual_store):  # noqa: F811
+    _, product, payload, _ = manual_store
+    _make_event(client, product.id)
+    _paid_order(client, payload)
+    ticket = db_session.query(EventTicket).order_by(EventTicket.seq).first()
+    url = f"/tickets/events/{product.id}/check-in"
+    assert client.post(f"{url}/undo", json={"code": ticket.code}).json()["result"] == "not_checked_in"
+    assert client.post(url, json={"code": ticket.code}).json()["result"] == "valid"
+    assert client.post(f"{url}/undo", json={"code": ticket.code}).json()["result"] == "undone"
+    assert client.post(url, json={"code": ticket.code}).json()["result"] == "valid"
+    assert client.post(f"{url}/undo", json={"code": "NOPE"}).json() == {"result": "not_found"}

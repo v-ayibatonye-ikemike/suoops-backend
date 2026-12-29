@@ -329,7 +329,7 @@ def rider_status(
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     if payload.status not in orders.next_statuses(row, invoice):
         raise HTTPException(409, "This delivery can't move to that step. Refresh the page.")
-    order_ops.advance(db, row, invoice, payload.status, background_tasks)
+    order_ops.advance(db, row, invoice, payload.status, background_tasks, by_rider=True)
     db.commit()
     return {"stage": orders.stage(row, invoice), "sharing": order_ops.can_share_location(row)}
 

@@ -16,7 +16,7 @@ from collections import defaultdict
 from collections.abc import Iterable
 
 from fastapi import HTTPException
-from sqlalchemy import func, update
+from sqlalchemy import and_, func, or_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from zoneinfo import ZoneInfo
@@ -34,6 +34,8 @@ ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 CODE_LENGTH = 20  # 100 bits of randomness
 # Without an end time an event stops being listed this long after it starts.
 DEFAULT_LENGTH = dt.timedelta(hours=12)
+# An unpaid checkout keeps its seats this long so a buyer paying now isn't oversold.
+SEAT_HOLD = dt.timedelta(minutes=30)
 VOID_ESCROW = ("refunded", "refund_pending", "canceled")
 
 
@@ -102,12 +104,48 @@ def public_event(event: TicketEvent | None, product: Product, now: dt.datetime |
     }
 
 
-def check_cart(db: Session, products: dict[int, Product], now: dt.datetime | None = None) -> None:
-    """Refuse checkout for events that have started (sold-out is the normal stock check)."""
+def held_seats(db: Session, product_id: int, now: dt.datetime | None = None) -> int:
+    """Seats in recent unpaid checkouts, or ones whose buyer says they paid (stock drops only once paid)."""
+    since = (now or dt.datetime.now(dt.UTC)) - SEAT_HOLD
+    held = (
+        db.query(func.coalesce(func.sum(InvoiceLine.quantity), 0))
+        .join(Invoice, Invoice.id == InvoiceLine.invoice_id)
+        .filter(
+            InvoiceLine.product_id == product_id, Invoice.invoice_type == "revenue",
+            or_(
+                and_(Invoice.status == "pending", Invoice.created_at >= since),
+                Invoice.status == "awaiting_confirmation",
+            ),
+        )
+        .scalar()
+    )
+    return int(held or 0)
+
+
+def check_cart(
+    db: Session, products: dict[int, Product], quantities: dict[int, int] | None = None,
+    now: dt.datetime | None = None,
+) -> None:
+    """Refuse checkout for events that have started or whose seats are all paid for or held.
+
+    The event's product row is locked so two buyers can't both take the last seat.
+    """
     events = events_for_products(db, products)
     for product_id, event in events.items():
-        if sale_state(event, products[product_id], now) in ("started", "ended"):
-            raise HTTPException(409, f"{products[product_id].name}: ticket sales have closed.")
+        product = products[product_id]
+        if sale_state(event, product, now) in ("started", "ended"):
+            raise HTTPException(409, f"{product.name}: ticket sales have closed.")
+        wanted = (quantities or {}).get(product_id, 0)
+        if not product.track_stock or wanted <= 0:
+            continue
+        db.query(Product.id).filter(Product.id == product_id).with_for_update().one()
+        db.refresh(product, ["quantity_in_stock"])
+        left = product.quantity_in_stock - held_seats(db, product_id, now)
+        if wanted > left:
+            raise HTTPException(
+                409,
+                f"{product.name}: sold out." if left <= 0 else f"{product.name}: only {left} ticket(s) left.",
+            )
 
 
 # ── Issuance ──────────────────────────────────────────────────────────────────
@@ -342,6 +380,24 @@ def check_in(db: Session, owner_id: int, user_id: int, event: TicketEvent, raw_c
     if changed != 1:
         return {"result": "already_used", **info, "checked_in_at": _iso(ticket.checked_in_at)}
     return {"result": "valid", **info, "checked_in_at": _iso(ticket.checked_in_at)}
+
+
+def undo_check_in(db: Session, owner_id: int, event: TicketEvent, raw_code: str) -> dict:
+    """Reverse a mistaken check-in so the ticket can be scanned again: undone | not_checked_in | not_found."""
+    code = normalize_code(raw_code)
+    ticket = (
+        db.query(EventTicket).filter_by(code=code, user_id=owner_id, event_id=event.id).one_or_none()
+        if code else None
+    )
+    if ticket is None:
+        return {"result": "not_found"}
+    info = {"holder_name": ticket.holder_name, "code": display_code(ticket.code), "seq": ticket.seq}
+    if ticket.checked_in_at is None:
+        return {"result": "not_checked_in", **info}
+    ticket.checked_in_at = None
+    ticket.checked_in_by_user_id = None
+    db.commit()
+    return {"result": "undone", **info}
 
 
 def attendees(db: Session, event: TicketEvent) -> list[dict]:

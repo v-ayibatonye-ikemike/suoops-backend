@@ -193,6 +193,13 @@ def check_in(
     return tickets.check_in(db, owner_id, user_id, event, payload.code)
 
 
+@router.post("/events/{product_id}/check-in/undo")
+@limiter.limit("60/minute")
+def undo_check_in(request: Request, product_id: int, payload: CheckInIn, owner_id: OwnerId, db: Db) -> dict:
+    event, _ = _owned_event(db, owner_id, product_id)
+    return tickets.undo_check_in(db, owner_id, event, payload.code)
+
+
 # ── Public ────────────────────────────────────────────────────────────────────
 
 

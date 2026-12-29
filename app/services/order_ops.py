@@ -156,8 +156,13 @@ def tracking_extras(row: StorefrontRequest) -> dict:
     }}
 
 
-def advance(db, row: StorefrontRequest, invoice: Invoice | None, status: str, background_tasks) -> None:
-    """Move an order to its next fulfilment step and tell the buyer (as the seller's own update does)."""
+def advance(
+    db, row: StorefrontRequest, invoice: Invoice | None, status: str, background_tasks, *, by_rider: bool = False,
+) -> None:
+    """Move an order to its next fulfilment step and tell the buyer (as the seller's own update does).
+
+    When the rider makes the change, the seller is told the order was delivered too.
+    """
     from app.models.models import User as UserModel
 
     row.fulfilment_status = status
@@ -177,6 +182,21 @@ def advance(db, row: StorefrontRequest, invoice: Invoice | None, status: str, ba
     background_tasks.add_task(
         orders.notify_buyer, row.customer_email, name, message, orders.tracking_url(row.tracking_token),
         orders.buyer_phones(row),
+    )
+    if by_rider and status == "completed" and owner is not None:
+        background_tasks.add_task(
+            orders.notify_seller, owner.email, owner.phone if owner.phone_verified else None,
+            "Order delivered", delivered_message(row),
+        )
+
+
+def delivered_message(row: StorefrontRequest) -> str:
+    rider = (row.rider_name or "Your rider").strip()
+    customer = (row.customer_name or "the customer").strip()
+    when = utcnow().astimezone(dt.timezone(dt.timedelta(hours=1))).strftime("%-I:%M %p")
+    return (
+        f"✅ {rider} marked order #{row.id} for {customer} as delivered at {when}.\n"
+        f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/storefront/orders"
     )
 
 
