@@ -18,6 +18,7 @@ from app.api.routes_auth import get_current_user_id
 from app.db.session import get_db
 from app.models import models
 from app.models.job_models import JobCard, JobCardEvent, JobCardIdentifier, JobCardPhoto, Quote
+from app.models.schemas import InvoiceLineIn
 from app.models.team_models import Team, TeamMember
 from app.services import job_cards as jobs
 
@@ -325,8 +326,16 @@ def set_status(
     job_id: int, payload: StatusIn, background_tasks: BackgroundTasks, owner_id: OwnerId, user_id: UserId, db: Db,
 ) -> dict:
     job = _job(db, owner_id, job_id, lock=True)
+    warning = None
+    note = payload.note or None
+    if payload.status == "collected" and job.status != "collected":
+        invoiced = jobs.job_invoice_quote(db, job)
+        # Never blocks the handover: the owner may trust the customer to pay later.
+        warning = jobs.unpaid_warning(jobs.invoice_state(invoiced) if invoiced else None)
+        if warning:
+            note = "; ".join(filter(None, [note, "Handed over before the invoice was fully paid"]))[:300]
     try:
-        changed = jobs.change_status(db, job, payload.status, user_id, payload.note or None)
+        changed = jobs.change_status(db, job, payload.status, user_id, note)
     except jobs.JobError as exc:
         db.rollback()
         _raise(exc)
@@ -337,7 +346,7 @@ def set_status(
     if changed and payload.status == "ready" and payload.notify and (job.customer_phone or job.customer_email):
         background_tasks.add_task(jobs.notify_ready, job.id)
     db.refresh(job)
-    return _detail(db, job)
+    return {**_detail(db, job), "warning": warning if changed else None}
 
 
 @router.post("/{job_id}/notes")
@@ -444,9 +453,17 @@ class DecisionIn(BaseModel):
 
 
 class ConvertIn(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     deposit_amount: Decimal | None = Field(default=None, gt=0, le=100_000_000, decimal_places=2)
     due_date: dt.datetime | None = None
+    # Every invoice is sent to the buyer; fill in a contact here if the quote has none.
+    customer_phone: str | None = Field(default=None, max_length=24)
+    customer_email: EmailStr | None = Field(default=None, max_length=255)
+
+    @field_validator("customer_phone")
+    @classmethod
+    def _valid_phone(cls, value: str | None) -> str | None:
+        return _phone(value)
 
 
 def _quote(db: Session, owner_id: int, quote_id: int, *, lock: bool = False) -> Quote:
@@ -618,6 +635,18 @@ def cancel_quote(quote_id: int, owner_id: OwnerId, db: Db) -> dict:
     return jobs.quote_detail(quote)
 
 
+SEND_REQUIRED = (
+    "Add the customer's WhatsApp number or email. Every invoice is sent to the buyer so they can pay on it, "
+    "even when they pay cash."
+)
+
+
+class _InvoiceLine(InvoiceLineIn):
+    """A job or quote line on its invoice. Customer-supplied parts and free work stay listed at ₦0."""
+
+    unit_price: Decimal = Field(ge=0)
+
+
 @quotes_router.post("/{quote_id}/invoice")
 @limiter.limit("20/minute")
 async def convert_to_invoice(
@@ -626,10 +655,17 @@ async def convert_to_invoice(
 ) -> dict:
     """Turn an approved quote into an invoice, through the normal invoice flow.
 
-    Priced lines carry over, labelled Parts or Labour. Free lines (customer-supplied parts)
-    are listed in the invoice notes. With ``deposit_amount`` the quote becomes a logged order
-    whose first invoice asks for the deposit; the balance invoice is sent later from Orders.
+    Every line carries over, labelled Parts or Labour; customer-supplied parts at ₦0.
+    With ``deposit_amount`` the quote becomes a logged order whose first invoice asks for
+    the deposit; the balance invoice is sent later from Orders.
     """
+    return await _convert(request, quote_id, payload, background_tasks, owner_id, user_id, db)
+
+
+async def _convert(
+    request: Request, quote_id: int, payload: ConvertIn, background_tasks: BackgroundTasks,
+    owner_id: int, user_id: int, db: Session,
+) -> dict:
     from app.api.routes_invoice import create_invoice as create_invoice_route
     from app.models import schemas
     from app.services import storefront_orders as orders
@@ -639,15 +675,23 @@ async def convert_to_invoice(
         raise HTTPException(409, "This quote already has an invoice.")
     if quote.status != "approved":
         raise HTTPException(409, "Only an approved quote can become an invoice. Record the customer's approval first.")
+    if payload.customer_phone or payload.customer_email:
+        quote.customer_phone = payload.customer_phone or quote.customer_phone
+        quote.customer_email = payload.customer_email or quote.customer_email
+        job = quote.job
+        if job is not None and not (job.customer_phone or job.customer_email):
+            job.customer_phone, job.customer_email = quote.customer_phone, quote.customer_email
+            job.contact_key = jobs.contact_key(job.customer_phone, job.customer_email)
+    if not (quote.customer_phone or quote.customer_email):
+        # No silent invoices: the buyer must receive it (bank details or pay link) to pay on it.
+        raise HTTPException(422, SEND_REQUIRED)
     lines = jobs.invoice_lines(quote)
     data: dict = {
-        "amount": quote.total, "lines": lines, "customer_name": quote.customer_name,
+        "amount": quote.total, "lines": [_InvoiceLine(**line) for line in lines], "customer_name": quote.customer_name,
         "customer_phone": quote.customer_phone, "customer_email": quote.customer_email,
         "notes": jobs.invoice_notes(quote, quote.job), "due_date": payload.due_date,
     }
     if payload.deposit_amount is not None:
-        if not (quote.customer_phone or quote.customer_email):
-            raise HTTPException(422, "Add the customer's phone or email to ask for a deposit.")
         row = models.StorefrontRequest(
             user_id=owner_id, source="seller", status="pending", customer_name=quote.customer_name,
             customer_phone=quote.customer_phone, customer_email=quote.customer_email, amount=quote.total,
@@ -673,12 +717,61 @@ async def convert_to_invoice(
     invoice = db.query(models.Invoice).filter_by(invoice_id=result.invoice_id, issuer_id=owner_id).one()
     quote = _quote(db, owner_id, quote_id, lock=True)
     quote.status, quote.invoice_id = "invoiced", invoice.id
+    if quote.job is not None:
+        label = jobs.quote_label(quote.quote_number)
+        jobs.add_note(db, quote.job, f"Invoice {invoice.invoice_id} created from quote {label}", user_id)
     db.commit()
     db.refresh(quote)
     return {
         **jobs.quote_detail(quote), "invoice_id": invoice.invoice_id, "invoice_amount": str(invoice.amount),
         "delivery_status": getattr(result, "delivery_status", None),
     }
+
+
+class JobInvoiceIn(ConvertIn):
+    lines: list[QuoteLine] | None = Field(default=None, min_length=1, max_length=50)
+
+
+@router.post("/{job_id}/invoice")
+@limiter.limit("20/minute")
+async def invoice_job(
+    request: Request, job_id: int, payload: JobInvoiceIn, background_tasks: BackgroundTasks,
+    owner_id: OwnerId, user_id: UserId, db: Db,
+) -> dict:
+    """Invoice a job before handover.
+
+    Without ``lines`` the job's approved quote becomes the invoice. With ``lines`` (work done
+    without a quote) they are saved as a quote approved by the business, then invoiced, so the
+    job keeps a priced record of what was charged.
+    """
+    job = _job(db, owner_id, job_id, lock=True)
+    if jobs.job_invoice_quote(db, job) is not None:
+        raise HTTPException(409, "This job already has an invoice.")
+    if job.status == "cancelled":
+        raise HTTPException(409, "Reopen the job before invoicing it.")
+    convert = ConvertIn.model_construct(**payload.model_dump(exclude={"lines"}))
+    if payload.lines is None:
+        quote = (
+            db.query(Quote).filter_by(job_id=job.id, user_id=owner_id, status="approved")
+            .order_by(Quote.id.desc()).first()
+        )
+        if quote is None:
+            raise HTTPException(422, "Add what you are charging for, or get the quote approved first.")
+    else:
+        priced, total = _priced(payload.lines)
+        quote = Quote(
+            user_id=owner_id, quote_number=jobs.next_quote_number(db, owner_id), job_id=job.id,
+            customer_name=job.customer_name, customer_phone=job.customer_phone, customer_email=job.customer_email,
+            title=job.item_description, lines=priced, total=total, status="approved",
+            decided_at=dt.datetime.now(dt.UTC), decided_by="business",
+            decision_note="Invoiced straight from the job card", public_token=jobs.new_token(),
+            created_by_user_id=user_id,
+        )
+        db.add(quote)
+        db.flush()
+    result = await _convert(request, quote.id, convert, background_tasks, owner_id, user_id, db)
+    db.refresh(job)
+    return {**_detail(db, job), "invoice_id": result["invoice_id"], "delivery_status": result["delivery_status"]}
 
 
 # ── Public: customer links ────────────────────────────────────────────────────

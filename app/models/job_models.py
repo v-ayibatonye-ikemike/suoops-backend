@@ -160,3 +160,4 @@ class Quote(Base):
 
     job: Mapped[JobCard | None] = relationship("JobCard")
     invoice = relationship("Invoice", foreign_keys=[invoice_id])
+    storefront_request = relationship("StorefrontRequest", foreign_keys=[storefront_request_id])

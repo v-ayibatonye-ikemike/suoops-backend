@@ -1,6 +1,6 @@
 import datetime as dt
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -33,6 +33,7 @@ def shop(manual_store, monkeypatch):  # noqa: F811
         "app.services.notification_service.NotificationService.send_invoice_notification",
         AsyncMock(return_value={"email": True, "whatsapp": False}),
     )
+    monkeypatch.setattr("app.workers.tasks.generate_invoice_pdf_async.delay", Mock())
     return owner, notify
 
 
@@ -77,14 +78,63 @@ def test_status_rules_and_ready_notification(client, shop, db_session):
     assert bad.status_code == 409
     for status in ("diagnosing", "in_progress"):
         assert client.post(f"/jobs/{job['id']}/status", json={"status": status}).status_code == 200
+    blocked = client.post(f"/jobs/{job['id']}/status", json={"status": "ready"})
+    assert blocked.status_code == 409 and "Create the invoice before handing over" in blocked.text
+    assert client.post(f"/jobs/{job['id']}/invoice", json={}).status_code == 422  # nothing to invoice yet
+    invoiced = client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES})
+    assert invoiced.status_code == 200, invoiced.text
+    assert invoiced.json()["invoice"]["paid"] is False
     ready = client.post(f"/jobs/{job['id']}/status", json={"status": "ready", "note": "Road tested"}).json()
-    assert [h["status"] for h in ready["history"]] == ["received", "diagnosing", "in_progress", "ready"]
+    assert [h["status"] for h in ready["history"]][-1] == "ready" and ready["warning"] is None
     assert ready["history"][-1]["note"] == "Road tested"
     db_session.expire_all()
     assert db_session.get(JobCard, job["id"]).ready_notified_at is not None
     assert any("ready for collection" in str(call) for call in notify.call_args_list)
     counts = client.get("/jobs", params={"status": "all"}).json()["counts"]
     assert counts["ready"] == 1 and counts["received"] == 0
+
+
+def test_invoice_this_job_and_unpaid_handover_warning(client, shop, db_session):
+    owner, _ = shop
+    job = _job(client)
+    client.post(f"/jobs/{job['id']}/status", json={"status": "in_progress"})
+    done = client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES}).json()
+    assert done["invoice"]["amount"] == "40000.00" and done["status"] == "in_progress"
+    assert done["quotes"][0]["status"] == "invoiced"
+    assert "Invoice" in done["history"][-1]["note"]
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=done["invoice_id"]).one()
+    assert invoice.issuer_id == owner.id and invoice.amount == Decimal("40000")
+    assert client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES}).status_code == 409  # once only
+
+    client.post(f"/jobs/{job['id']}/status", json={"status": "ready"})
+    collected = client.post(f"/jobs/{job['id']}/status", json={"status": "collected"})
+    assert collected.status_code == 200  # warned, not blocked
+    assert done["invoice_id"] in collected.json()["warning"]
+    assert "before the invoice was fully paid" in collected.json()["history"][-1]["note"]
+
+    # Paid invoice: no warning. A cancelled invoice blocks the handover again.
+    client.post(f"/jobs/{job['id']}/status", json={"status": "ready"})
+    invoice.status = "paid"
+    db_session.commit()
+    assert client.post(f"/jobs/{job['id']}/status", json={"status": "collected"}).json()["warning"] is None
+    other = _job(client)
+    client.post(f"/jobs/{other['id']}/invoice", json={"lines": LINES[:1]})
+    row = db_session.query(Quote).filter_by(job_id=other["id"]).one()
+    row.invoice.status = "cancelled"
+    db_session.commit()
+    assert client.post(f"/jobs/{other['id']}/status", json={"status": "ready"}).status_code == 409
+    assert client.get(f"/jobs/{other['id']}").json()["invoice"] is None
+
+
+def test_job_invoice_uses_the_approved_quote(client, shop, db_session):
+    job = _job(client)
+    quote = client.post("/quotes", json={"job_id": job["id"], "lines": LINES}).json()
+    client.post(f"/quotes/{quote['id']}/decision", json={"decision": "approved"})
+    assert client.get(f"/jobs/{job['id']}").json()["approved_quote_id"] == quote["id"]
+    done = client.post(f"/jobs/{job['id']}/invoice", json={})
+    assert done.status_code == 200, done.text
+    assert done.json()["invoice"]["quote_id"] == quote["id"] and done.json()["approved_quote_id"] is None
+    assert client.post(f"/jobs/{job['id']}/status", json={"status": "ready"}).status_code == 200
 
 
 def test_jobs_and_quotes_are_private_to_their_business(client, shop, db_session, monkeypatch):
@@ -192,9 +242,12 @@ def test_approved_quote_becomes_invoice_once(client, shop, db_session):
     invoice = db_session.query(models.Invoice).filter_by(invoice_id=body["invoice_id"]).one()
     assert invoice.issuer_id == owner.id and invoice.amount == Decimal("40000")
     assert sorted((line.description, line.quantity, line.unit_price) for line in invoice.lines) == [
-        ("Labour: Brake service", 1, Decimal("10000")), ("Parts: Brake pads", 2, Decimal("15000")),
+        ("Labour: Brake service", 1, Decimal("10000")),
+        ("Parts (customer's own): Customer's own disc", 1, Decimal("0")),
+        ("Parts: Brake pads", 2, Decimal("15000")),
     ]
-    assert "Customer's own disc" in invoice.notes and "JC-0001" in invoice.notes
+    assert "JC-0001" in invoice.notes and "Customer's own disc" not in invoice.notes
+    assert "Invoice" in client.get(f"/jobs/{job['id']}").json()["history"][-1]["note"]
     assert client.post(f"/quotes/{quote['id']}/invoice", json={}).status_code == 409
     assert client.patch(f"/quotes/{quote['id']}", json={"notes": "x"}).status_code == 409
 
@@ -266,3 +319,25 @@ def test_repair_niches_are_suggested(db_session, name, expected):
     db_session.commit()
     assert business_niche.suggest(db_session, owner.id) == expected
     assert expected in business_niche.NICHES
+
+
+def test_every_job_invoice_is_sent_to_the_buyer(client, shop, db_session):
+    from app.services.notification_service import NotificationService
+
+    walk_in = client.post("/quotes", json={"customer_name": "Cash buyer", "lines": LINES}).json()
+    client.post(f"/quotes/{walk_in['id']}/decision", json={"decision": "approved"})
+    silent = client.post(f"/quotes/{walk_in['id']}/invoice", json={})
+    assert silent.status_code == 422 and "WhatsApp number or email" in silent.text
+    assert client.get(f"/quotes/{walk_in['id']}").json()["status"] == "approved"
+
+    job = _job(client, customer_phone=None, customer_email=None)
+    assert client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES}).status_code == 422
+    sent = client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES, "customer_email": "cash@example.com"})
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["customer_email"] == "cash@example.com"
+    assert sent.json()["delivery_status"]["email"] == "accepted"
+    send = NotificationService.send_invoice_notification
+    assert send.await_args.kwargs["customer_email"] == "cash@example.com"
+    assert send.await_args.kwargs["invoice"].invoice_id == sent.json()["invoice_id"]
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=sent.json()["invoice_id"]).one()
+    assert {line.description for line in invoice.lines} >= {"Parts (customer's own): Customer's own disc"}

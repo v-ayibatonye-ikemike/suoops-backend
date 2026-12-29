@@ -43,6 +43,11 @@ QUOTE_STATUSES = ("draft", "sent", "approved", "declined", "invoiced", "cancelle
 LINE_KINDS = ("parts", "labour", "other")
 KIND_LABELS = {"parts": "Parts", "labour": "Labour", "other": "Other"}
 MAX_PHOTOS = 6
+# Every sale goes through a SuoOps invoice: a job can't be handed over until it has one.
+HANDOVER_STATUSES = ("ready", "collected")
+INVOICE_REQUIRED = (
+    "Create the invoice before handing over. Turn the approved quote into an invoice, or use Invoice this job."
+)
 
 
 class JobError(Exception):
@@ -151,10 +156,52 @@ def change_status(
         return False
     if not force and status not in TRANSITIONS[job.status]:
         raise JobError(f"A job that is {LABELS[job.status].lower()} can't move to {LABELS[status].lower()}.")
+    if not force and status in HANDOVER_STATUSES and job_invoice_quote(db, job) is None:
+        raise JobError(INVOICE_REQUIRED)
     db.add(JobCardEvent(job_id=job.id, from_status=job.status, status=status, note=note, actor_user_id=actor_id))
     job.status = status
     job.status_changed_at = dt.datetime.now(dt.UTC)
     return True
+
+
+def job_invoice_quote(db: Session, job: JobCard) -> Quote | None:
+    """The job's invoiced quote whose invoice is still live (not cancelled), newest first."""
+    from app.models.models import Invoice
+
+    return (
+        db.query(Quote).join(Invoice, Invoice.id == Quote.invoice_id)
+        .filter(
+            Quote.job_id == job.id, Quote.user_id == job.user_id, Quote.status == "invoiced",
+            Invoice.status != "cancelled",
+        )
+        .order_by(Quote.id.desc()).first()
+    )
+
+
+def invoice_state(quote: Quote) -> dict:
+    """Invoice summary for a job. With a deposit, it is paid only once the balance invoice is paid."""
+    invoice = quote.invoice
+    order = quote.storefront_request
+    if order is not None and order.deposit_amount is not None:
+        balance = order.balance_invoice
+        paid = invoice.status == "paid" and balance is not None and balance.status == "paid"
+        total = order.order_total or quote.total
+    else:
+        paid = invoice.status == "paid"
+        total = invoice.amount
+    return {
+        "invoice_id": invoice.invoice_id, "amount": str(total), "status": invoice.status, "paid": paid,
+        "quote_id": quote.id,
+    }
+
+
+def unpaid_warning(state: dict | None) -> str | None:
+    if state is None or state["paid"]:
+        return None
+    return (
+        f"Invoice {state['invoice_id']} (₦{Decimal(state['amount']):,.2f}) is not fully paid yet. "
+        "Collect the payment or follow up from Invoices."
+    )
 
 
 def add_note(db: Session, job: JobCard, note: str, actor_id: int | None) -> None:
@@ -199,12 +246,18 @@ def quote_state(quote: Quote) -> str:
 
 
 def invoice_lines(quote: Quote) -> list[dict]:
-    """Billable invoice lines: each priced line, labelled with its kind; free lines are left out."""
+    """Invoice lines for every quote line, labelled with its kind.
+
+    Customer-supplied parts and free lines stay on the invoice at ₦0 so the
+    invoice is a full record of the job.
+    """
     out = []
     for line in quote.lines:
-        if Decimal(line["unit_price"]) <= 0:
-            continue
-        prefix = f"{KIND_LABELS[line['kind']]}: " if line.get("kind") in ("parts", "labour") else ""
+        kind = line.get("kind")
+        if line.get("customer_supplied"):
+            prefix = "Parts (customer's own): "
+        else:
+            prefix = f"{KIND_LABELS[kind]}: " if kind in ("parts", "labour") else ""
         out.append({
             "description": f"{prefix}{line['description']}"[:200], "quantity": int(line["quantity"]),
             "unit_price": Decimal(line["unit_price"]), "product_id": None,
@@ -216,9 +269,6 @@ def invoice_notes(quote: Quote, job: JobCard | None) -> str:
     parts = [f"From quote {quote_label(quote.quote_number)}"]
     if job is not None:
         parts[0] += f" for job {tag_label(job.tag_number)}"
-    supplied = [line["description"] for line in quote.lines if line.get("customer_supplied")]
-    if supplied:
-        parts.append("Customer-supplied parts (no charge): " + ", ".join(supplied))
     if quote.notes:
         parts.append(quote.notes)
     return (". ".join(parts) + ".")[:1000]
@@ -292,6 +342,8 @@ def job_detail(db: Session, job: JobCard, photo_ids: list[int], staff: dict[int,
             for event in job.events
         ],
         "photo_ids": photo_ids, "quotes": [quote_summary(q) for q in quotes],
+        "invoice": invoice_state(invoiced) if (invoiced := job_invoice_quote(db, job)) else None,
+        "approved_quote_id": next((q.id for q in reversed(quotes) if q.status == "approved"), None),
         "customer_notes": notes, "customer_previous_jobs": previous,
     }
 
