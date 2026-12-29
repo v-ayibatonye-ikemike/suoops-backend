@@ -12,7 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy.orm import Session
 
-from app.api.dependencies import get_data_owner_id
+from app.api.dependencies import get_data_owner_id, require_admin_role
 from app.api.rate_limit import limiter
 from app.api.routes_auth import get_current_user_id
 from app.db.session import get_db
@@ -111,7 +111,7 @@ def get_event(product_id: int, owner_id: OwnerId, db: Db) -> dict:
     return _event_out(db, event, product)
 
 
-@router.put("/events/{product_id}")
+@router.put("/events/{product_id}", dependencies=[Depends(require_admin_role)])
 def save_event(product_id: int, payload: EventIn, owner_id: OwnerId, db: Db) -> dict:
     product = _owned_product(db, owner_id, product_id)
     if not product.is_active:
@@ -141,7 +141,7 @@ def save_event(product_id: int, payload: EventIn, owner_id: OwnerId, db: Db) -> 
     return _event_out(db, event, product)
 
 
-@router.delete("/events/{product_id}", status_code=204)
+@router.delete("/events/{product_id}", status_code=204, dependencies=[Depends(require_admin_role)])
 def remove_event(product_id: int, owner_id: OwnerId, db: Db) -> Response:
     event, _ = _owned_event(db, owner_id, product_id)
     if db.query(EventTicket.id).filter_by(event_id=event.id).first():
@@ -160,8 +160,10 @@ def list_attendees(product_id: int, owner_id: OwnerId, db: Db) -> dict:
 
 def _csv_cell(value: object) -> str:
     text = "" if value is None else str(value)
-    # Stop spreadsheet apps from running buyer-supplied names as formulas.
-    return f"'{text}" if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+    # Stop spreadsheet apps from running buyer-supplied names as formulas, even
+    # behind leading whitespace or newlines (which spreadsheets skip).
+    risky = text[:1] in ("\t", "\r") or text.lstrip()[:1] in ("=", "+", "-", "@")
+    return f"'{text}" if risky else text
 
 
 @router.get("/events/{product_id}/attendees.csv")

@@ -5,7 +5,6 @@ import time
 import redis
 from limits.storage import MemoryStorage, RedisStorage
 from slowapi import Limiter
-from slowapi.util import get_remote_address
 from starlette.requests import Request
 
 try:  # pragma: no cover
@@ -18,6 +17,22 @@ from app.api.rate_limit_strategies import get_plan_from_token
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+
+def get_rate_limit_ip(request: Request) -> str:
+    """Real client IP for rate-limit keys.
+
+    Behind Cloudflare + Caddy ``request.client.host`` is the proxy, which would
+    put every user in one bucket. Cloudflare sets ``CF-Connecting-IP`` to the
+    true client (overwriting any client-supplied value), so prefer it, then the
+    trusted-hop X-Forwarded-For logic shared with the admin allowlist.
+    """
+    from app.core.admin_security import get_client_ip
+
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    return get_client_ip(request) or "127.0.0.1"
 
 
 def get_user_identifier(request: Request) -> str:
@@ -34,7 +49,7 @@ def get_user_identifier(request: Request) -> str:
         '192.168.1.1:pro'  # Authenticated PRO user
         '10.0.0.1:free'    # Unauthenticated (treated as free)
     """
-    ip_address = get_remote_address(request)
+    ip_address = get_rate_limit_ip(request)
 
     # Extract Bearer token from Authorization header
     auth_header = request.headers.get("Authorization", "")

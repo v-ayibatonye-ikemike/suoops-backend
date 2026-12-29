@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from zoneinfo import ZoneInfo
 
 from app.core.config import settings
-from app.models.inventory_models import Product
+from app.models.inventory_models import Product, StockMovement, StockMovementType
 from app.models.models import Invoice, InvoiceLine, StorefrontOrderEscrow, StorefrontRequest
 from app.models.ticket_models import EventTicket, TicketEvent
 
@@ -188,6 +188,68 @@ def _insert_ticket(db: Session, invoice: Invoice, event: TicketEvent, seq: int, 
     raise RuntimeError("Could not generate a unique ticket code")
 
 
+def _seats_for(db: Session, invoice: Invoice, product_id: int, wanted: int) -> int:
+    """Seats this invoice may have, re-checked under a lock on the event's product row.
+
+    Paying deducts stock, so the seats this invoice paid for are its recorded sale
+    movements. Units with no movement (the payment-time deduction found too few seats)
+    take whatever seats are still left; the rest are not issued.
+    """
+    product = (
+        db.query(Product).filter(Product.id == product_id, Product.user_id == invoice.issuer_id)
+        .populate_existing().with_for_update().first()
+    )
+    if product is None or not product.track_stock:
+        return wanted
+    recorded = -int(
+        db.query(func.coalesce(func.sum(StockMovement.quantity), 0)).filter(
+            StockMovement.product_id == product_id,
+            StockMovement.movement_type == StockMovementType.SALE,
+            StockMovement.reference_type == "invoice",
+            StockMovement.reference_id == invoice.invoice_id,
+        ).scalar() or 0
+    )
+    missing = wanted - recorded
+    if missing <= 0:
+        return wanted
+    take = min(missing, max(product.quantity_in_stock, 0))
+    if take > 0:
+        from app.services.inventory import build_inventory_service
+
+        build_inventory_service(db, invoice.issuer_id).record_sale(
+            product_id=product_id, quantity=take, unit_price=product.selling_price,
+            reference_id=invoice.invoice_id, commit=False,
+        )
+    return max(recorded, 0) + take
+
+
+def _report_oversold(invoice: Invoice, short: dict[str, int]) -> None:
+    """Tell the seller once that a paid buyer got fewer tickets than they paid for."""
+    logger.warning("Event over capacity on invoice %s; tickets not issued: %s", invoice.invoice_id, short)
+    try:
+        from app.db.redis_client import get_redis_client
+
+        if not get_redis_client().set(f"tickets:oversold:{invoice.invoice_id}", "1", nx=True, ex=7 * 86400):
+            return
+    except Exception:  # noqa: BLE001 - fail open: telling the seller matters more than a duplicate
+        pass
+    from app.services.storefront_orders import notify_seller
+
+    issuer = invoice.issuer
+    detail = ", ".join(f"{count} × {name}" for name, count in short.items())
+    message = (
+        f"Invoice {invoice.invoice_id} was paid after your event sold out, so {detail} "
+        "could not be issued. Please refund the buyer for the missing ticket(s) or add capacity."
+    )
+    try:
+        notify_seller(
+            issuer.email if issuer else None, issuer.phone if issuer else None,
+            f"Event sold out — refund needed for {invoice.invoice_id}", message,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Over-capacity notification failed for invoice %s", invoice.invoice_id)
+
+
 def issue_for_invoice(db: Session, invoice: Invoice, *, notify: bool = True) -> list[EventTicket]:
     """Issue any missing tickets for a paid invoice. Safe to call repeatedly or concurrently."""
     if invoice.status != "paid" or getattr(invoice, "invoice_type", "revenue") != "revenue":
@@ -206,14 +268,23 @@ def issue_for_invoice(db: Session, invoice: Invoice, *, notify: bool = True) -> 
         .filter(EventTicket.invoice_id == invoice.id)
     }
     issued: list[EventTicket] = []
+    short: dict[str, int] = {}
     for product_id, event in events.items():
-        for seq in range(1, bought[product_id] + 1):
+        wanted = bought[product_id]
+        if all((product_id, seq) in existing for seq in range(1, wanted + 1)):
+            continue
+        seats = _seats_for(db, invoice, product_id, wanted)
+        if seats < wanted:
+            short[event.product.name if event.product else f"product {product_id}"] = wanted - seats
+        for seq in range(1, seats + 1):
             if (product_id, seq) in existing:
                 continue
             ticket = _insert_ticket(db, invoice, event, seq, holder)
             if ticket is not None:
                 issued.append(ticket)
     db.commit()
+    if short:
+        _report_oversold(invoice, short)
     if issued:
         logger.info("Issued %d ticket(s) for invoice %s", len(issued), invoice.invoice_id)
         if notify:

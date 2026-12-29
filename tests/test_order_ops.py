@@ -34,6 +34,12 @@ def _order(product_id, **extra):
     }
 
 
+def _mark_paid(db_session, invoice_id):
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).one()
+    invoice.status = "paid"
+    db_session.commit()
+
+
 def _invoice(client, row):
     response = client.post("/invoices/", json={
         "customer_name": row["customer_name"], "amount": row["amount"], "lines": row["lines"],
@@ -96,7 +102,7 @@ def test_rider_link_runs_the_delivery_and_shares_only_the_latest_location(client
     assert view["pickup_address"].startswith("12 Herbert") and view["customer_phone"] == "+2348031234567"
     assert client.post(f"{ride}/location", json={"lat": 6.5, "lng": 3.3}).status_code == 409
 
-    _invoice(client, client.get(INBOX).json()["items"][0])
+    invoice = _invoice(client, client.get(INBOX).json()["items"][0])
     assert client.get(ride).json()["actions"] == ["out_for_delivery", "completed"]
     assert client.post(f"{ride}/status", json={"status": "out_for_delivery"}).json()["sharing"] is True
     assert client.post(f"{ride}/location", json={"lat": 6.4281, "lng": 3.4219}).json()["saved"] is True
@@ -111,6 +117,9 @@ def test_rider_link_runs_the_delivery_and_shares_only_the_latest_location(client
     new = client.post(f"{INBOX}/{logged['id']}/rider-link", json={"regenerate": True}).json()["rider_url"]
     assert client.get(ride).status_code == 404
     ride = "/public/ride/" + new.rsplit("/", 1)[1]
+    unpaid = client.post(f"{ride}/status", json={"status": "completed"})
+    assert unpaid.status_code == 409 and "isn't paid yet" in unpaid.json()["detail"]
+    _mark_paid(db_session, invoice["invoice_id"])
     assert client.post(f"{ride}/status", json={"status": "completed"}).status_code == 200
     stored = db_session.get(models.StorefrontRequest, logged["id"])
     db_session.refresh(stored)
@@ -125,18 +134,20 @@ def test_rider_link_runs_the_delivery_and_shares_only_the_latest_location(client
     assert client.get(ride).status_code == 404
 
 
-def test_seller_is_told_when_the_rider_marks_the_order_delivered(client, manual_store, monkeypatch):  # noqa: F811
+def test_seller_is_told_when_the_rider_marks_the_order_delivered(client, db_session, manual_store, monkeypatch):  # noqa: F811,E501
     from app.services import storefront_orders
 
     alerts = Mock(return_value=True)
     monkeypatch.setattr(storefront_orders, "notify_seller", alerts)
     owner, product, _, _ = manual_store
     logged = client.post(LOG, json=_order(product.id, rider_name="Musa Bello", rider_phone="08051112222")).json()
-    _invoice(client, client.get(INBOX).json()["items"][0])
+    invoice = _invoice(client, client.get(INBOX).json()["items"][0])
     token = client.post(f"{INBOX}/{logged['id']}/rider-link", json={}).json()["rider_url"].rsplit("/", 1)[1]
 
-    client.post(f"/public/ride/{token}/status", json={"status": "out_for_delivery"})
+    assert client.post(f"/public/ride/{token}/status", json={"status": "out_for_delivery"}).status_code == 200
+    assert client.post(f"/public/ride/{token}/status", json={"status": "completed"}).status_code == 409
     alerts.assert_not_called()
+    _mark_paid(db_session, invoice["invoice_id"])
     client.post(f"/public/ride/{token}/status", json={"status": "completed"})
     alerts.assert_called_once()
     email, _phone, subject, message = alerts.call_args.args
@@ -246,7 +257,7 @@ def _job(client, product_id, customer: str, needed_by: str | None = None) -> dic
     return logged
 
 
-async def test_rider_whatsapp_pin_starts_the_next_job_then_updates_every_job_on_the_way(
+async def test_rider_whatsapp_pin_never_starts_a_job_and_updates_every_job_on_the_way(
     client, db_session, manual_store,  # noqa: F811
 ):
     _, product, _, _ = manual_store
@@ -255,7 +266,17 @@ async def test_rider_whatsapp_pin_starts_the_next_job_then_updates_every_job_on_
     sooner = _job(client, product.id, "Bola Ade", soon.isoformat())
     req = models.StorefrontRequest
 
-    # Not on the way yet: the pin starts only the job needed soonest.
+    # Not on the way yet: a pin (which anyone could send from the rider's number) starts nothing.
+    send = await _deliver(db_session, _pin(6.4281, 3.4219))
+    assert "Out for delivery" in send.call_args.args[1] and "Location updated" not in send.call_args.args[1]
+    db_session.expire_all()
+    for job_id in (sooner["id"], later["id"]):
+        row = db_session.get(req, job_id)
+        assert row.fulfilment_status is None and row.rider_lat is None
+
+    # Started from the rider link: a pin only updates the job that is on the way.
+    db_session.get(req, sooner["id"]).fulfilment_status = "out_for_delivery"
+    db_session.commit()
     send = await _deliver(db_session, _pin(6.4281, 3.4219))
     assert send.call_args.args == (f"+{RIDER}", "Location updated for Bola's delivery. "
                                    "Send your current location again anytime to update it.")
@@ -300,3 +321,23 @@ def test_rider_link_message_and_page_mention_whatsapp_location(client, manual_st
     assert "send%20your%20current%20location%20to%20SuoOps%20on%20WhatsApp" in link["share_url"]
     view = client.get("/public/ride/" + link["rider_url"].rsplit("/", 1)[1]).json()
     assert view["suoops_whatsapp"] == "2348106865807"
+
+
+def test_read_only_team_member_cannot_log_orders_or_manage_rider_links(client, db_session, manual_store):  # noqa: F811
+    from app.api.main import app
+    from app.api.routes_auth import get_current_user_id
+    from app.models.team_models import Team, TeamMember
+
+    owner, product, _, _ = manual_store
+    logged = client.post(LOG, json=_order(product.id)).json()
+    member = models.User(name="Member", phone="+2348012345699")
+    team = Team(name="Shop team", admin_user_id=owner.id)
+    db_session.add_all([member, team])
+    db_session.flush()
+    db_session.add(TeamMember(user_id=member.id, team_id=team.id))
+    db_session.commit()
+    app.dependency_overrides[get_current_user_id] = lambda: member.id
+    assert client.get(INBOX).status_code == 200
+    assert client.post(LOG, json=_order(product.id, customer_name="Other")).status_code == 403
+    assert client.post(f"{INBOX}/{logged['id']}/rider-link", json={}).status_code == 403
+    assert client.delete(f"{INBOX}/{logged['id']}/rider-link").status_code == 403

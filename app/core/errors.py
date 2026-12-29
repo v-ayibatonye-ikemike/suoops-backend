@@ -57,6 +57,12 @@ def register_error_handlers(app):
         logger.error("Application server failure cid=%s code=%s", correlation_id, exc.code)
         return await server_error(request, correlation_id, status_code=exc.status_code)
 
+    from app.services.otp_service import OTPRateLimitError
+
+    @app.exception_handler(OTPRateLimitError)
+    async def otp_rate_limited(request: Request, exc: OTPRateLimitError):
+        return JSONResponse(status_code=429, content={"detail": str(exc)})
+
     @app.exception_handler(HTTPException)
     async def http_error(request: Request, exc: HTTPException):
         # Preserve deliberate public checkout/operational error contracts.

@@ -39,3 +39,26 @@ def test_two_trusted_hops(monkeypatch):
 def test_falls_back_to_peer_without_xff(monkeypatch):
     monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1, raising=False)
     assert get_client_ip(_req(peer="8.8.8.8")) == "8.8.8.8"
+
+
+def test_rate_limit_key_prefers_cf_connecting_ip(monkeypatch):
+    from app.api.rate_limit import get_rate_limit_ip, get_user_identifier
+
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1, raising=False)
+    req = Request(
+        {
+            "type": "http",
+            "headers": [(b"cf-connecting-ip", b"41.58.1.2"), (b"x-forwarded-for", b"41.58.1.2, 172.70.0.1")],
+            "client": ("10.0.0.5", 5555),
+        }
+    )
+    assert get_rate_limit_ip(req) == "41.58.1.2"
+    assert get_user_identifier(req).startswith("41.58.1.2:")
+
+
+def test_rate_limit_key_uses_xff_then_peer(monkeypatch):
+    from app.api.rate_limit import get_rate_limit_ip
+
+    monkeypatch.setattr(settings, "TRUSTED_PROXY_HOPS", 1, raising=False)
+    assert get_rate_limit_ip(_req(xff="203.0.113.9, 41.58.1.2", peer="10.0.0.5")) == "41.58.1.2"
+    assert get_rate_limit_ip(_req(peer="8.8.8.8")) == "8.8.8.8"

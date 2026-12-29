@@ -22,3 +22,8 @@ def mask_phone(phone: str | None) -> str:
         return "-"
     digits = "".join(ch for ch in phone if ch.isdigit())
     return f"***{digits[-4:]}" if len(digits) >= 4 else "***"
+
+
+def mask_identifier(value: str | None) -> str:
+    """Mask a login identifier that may be an email or a phone number."""
+    return mask_email(value) if value and "@" in value else mask_phone(value)
