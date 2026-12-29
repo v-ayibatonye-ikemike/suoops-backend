@@ -180,7 +180,8 @@ def test_quote_totals_customer_supplied_parts_are_free(client, shop):
     assert quote["totals"] == {"parts": "30000.00", "labour": "10000.00", "other": "0.00"}
     assert client.post("/quotes", json={"lines": LINES}).status_code == 422  # no customer
     free = [{"description": "Own part", "unit_price": "0", "customer_supplied": True}]
-    assert client.post("/quotes", json={"customer_name": "A", "lines": free}).status_code == 422
+    free_quote = client.post("/quotes", json={"customer_name": "A", "lines": free})
+    assert free_quote.status_code == 201 and Decimal(free_quote.json()["total"]) == 0
 
 
 def test_customer_approves_on_link_and_job_moves_to_work(client, shop, db_session):
@@ -351,11 +352,8 @@ def test_job_invoices_always_pay_the_fee(client, shop, db_session):
     fee = platform_fee_kobo(Decimal("40000"), "manual")
     preview = client.get("/quotes/invoice-fee", params={"amount": "40000"}).json()
     assert preview["kobo"] == fee and preview["paid_from"] == "wallet" and "₦0" in preview["note"]
-    # Free work alone is not a fee-free invoice: it must sit on an invoice of at least the minimum sale.
     free = [{"description": "Free check", "kind": "labour", "unit_price": "0"}]
-    assert client.post("/quotes", json={"customer_name": "A", "lines": free}).status_code == 422
     job = _job(client)
-    assert client.post(f"/jobs/{job['id']}/invoice", json={"lines": free}).status_code == 422
 
     before = db_session.get(models.User, owner.id).wallet_balance_kobo
     made = client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES + free})
@@ -378,3 +376,50 @@ def test_job_invoices_always_pay_the_fee(client, shop, db_session):
     blocked = client.post(f"/jobs/{job['id']}/invoice", json={"lines": LINES})
     assert blocked.status_code >= 400
     assert client.get(f"/jobs/{job['id']}").json()["invoice"] is None
+
+
+def test_free_and_small_jobs_are_invoiced_with_the_minimum_fee(client, shop, db_session):
+    from app.models.integrity_models import WalletEntry
+    from app.utils.feature_gate import MANUAL_INVOICE_MIN_FEE_KOBO
+
+    owner, _ = shop
+    preview = client.get("/quotes/invoice-fee", params={"amount": "0"}).json()
+    assert preview["kobo"] == MANUAL_INVOICE_MIN_FEE_KOBO and preview["paid_from"] == "wallet"
+
+    # A fully free job: ₦0 invoice, minimum fee from the wallet, then it can be handed over.
+    job = _job(client)
+    before = db_session.get(models.User, owner.id).wallet_balance_kobo
+    free = [{"description": "Warranty recheck", "kind": "labour", "unit_price": "0"}]
+    made = client.post(f"/jobs/{job['id']}/invoice", json={"lines": free})
+    assert made.status_code == 200, made.text
+    invoice_id = made.json()["invoice_id"]
+    assert made.json()["invoice_fee"]["kobo"] == MANUAL_INVOICE_MIN_FEE_KOBO
+    db_session.expire_all()
+    assert db_session.get(models.User, owner.id).wallet_balance_kobo == before - MANUAL_INVOICE_MIN_FEE_KOBO
+    entry = db_session.query(WalletEntry).filter_by(reference=invoice_id, kind="invoice_fee").one()
+    assert entry.amount_kobo == -MANUAL_INVOICE_MIN_FEE_KOBO
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).one()
+    assert invoice.amount == 0 and invoice.platform_fee_kobo == MANUAL_INVOICE_MIN_FEE_KOBO
+    assert client.post(f"/jobs/{job['id']}/status", json={"status": "ready", "notify": False}).status_code == 200
+    collected = client.post(f"/jobs/{job['id']}/status", json={"status": "collected"})
+    assert collected.status_code == 200 and collected.json()["warning"] is None
+
+    # Under ₦100 with online payments on: still invoiced, as a manual invoice with the minimum wallet fee.
+    user = db_session.get(models.User, owner.id)
+    user.online_terms_v1_at, user.online_payments_opt_in = dt.datetime.now(dt.UTC), True
+    user.account_name = user.account_name or "Shop"
+    db_session.commit()
+    assert user.online_payments_active
+    small = client.post("/quotes", json={"customer_name": "B", "customer_email": "b@example.com",
+                                         "lines": [{"description": "Lace", "unit_price": "50"}]}).json()
+    client.post(f"/quotes/{small['id']}/decision", json={"decision": "approved"})
+    converted = client.post(f"/quotes/{small['id']}/invoice", json={})
+    assert converted.status_code == 200, converted.text
+    row = db_session.query(models.Invoice).filter_by(invoice_id=converted.json()["invoice_id"]).one()
+    assert row.amount == Decimal("50") and row.online_fee_kobo is None
+    assert row.platform_fee_kobo == MANUAL_INVOICE_MIN_FEE_KOBO
+
+    # The normal invoice form keeps its minimum; the job-only flag can't be smuggled in.
+    plain = {"amount": "50", "customer_name": "C", "below_minimum_sale": True,
+             "lines": [{"description": "x", "quantity": 1, "unit_price": "50"}]}
+    assert client.post("/invoices/", json=plain).status_code in (400, 422)

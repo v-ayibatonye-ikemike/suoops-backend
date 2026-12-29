@@ -18,7 +18,7 @@ from app.api.routes_auth import get_current_user_id
 from app.db.session import get_db
 from app.models import models
 from app.models.job_models import JobCard, JobCardEvent, JobCardIdentifier, JobCardPhoto, Quote
-from app.models.schemas import InvoiceLineIn
+from app.models.schemas import InvoiceCreate, InvoiceLineIn
 from app.models.team_models import Team, TeamMember
 from app.services import job_cards as jobs
 
@@ -477,13 +477,8 @@ def _quote(db: Session, owner_id: int, quote_id: int, *, lock: bool = False) -> 
 
 
 def _priced(lines: list[QuoteLine]) -> tuple[list[dict], Decimal]:
-    priced, total = jobs.price_lines([line.model_dump() for line in lines])
-    from app.utils.feature_gate import MIN_SALE_NAIRA
-
-    if total < MIN_SALE_NAIRA:
-        # Free work still goes on an invoice (as ₦0 lines) next to something charged; no fee-free invoices.
-        raise HTTPException(422, f"The total must be at least ₦{MIN_SALE_NAIRA}, the smallest invoice SuoOps can send.")
-    return priced, total
+    # Free or small jobs are allowed: their invoice still pays the minimum SuoOps fee.
+    return jobs.price_lines([line.model_dump() for line in lines])
 
 
 @quotes_router.get("")
@@ -659,6 +654,13 @@ class _InvoiceLine(InvoiceLineIn):
     unit_price: Decimal = Field(ge=0)
 
 
+class _JobInvoiceCreate(InvoiceCreate):
+    """Job/quote invoices may total ₦0 or less than the minimum sale; they still pay the minimum fee."""
+
+    amount: Decimal = Field(..., ge=0)
+    below_minimum_sale: bool = True
+
+
 @quotes_router.post("/{quote_id}/invoice")
 @limiter.limit("20/minute")
 async def convert_to_invoice(
@@ -715,7 +717,7 @@ async def _convert(
         data |= {"storefront_request_id": row.id, "deposit_amount": payload.deposit_amount}
         quote.storefront_request_id = row.id
     try:
-        invoice_in = schemas.InvoiceCreate(**data)
+        invoice_in = (schemas.InvoiceCreate if "deposit_amount" in data else _JobInvoiceCreate)(**data)
     except ValueError as exc:
         db.rollback()
         raise HTTPException(422, str(exc)) from exc

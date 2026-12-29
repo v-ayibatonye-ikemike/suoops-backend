@@ -210,10 +210,11 @@ def fee_preview(db: Session, owner_id: int, amount: Decimal) -> dict:
     from app.utils.feature_gate import MIN_SALE_NAIRA, paid_this_month, platform_fee_kobo
     from app.utils.invoice_delivery import online_invoice_fee
 
-    amount = max(Decimal(amount), Decimal(MIN_SALE_NAIRA))
+    amount = Decimal(amount)
     paid_count = paid_this_month(db, owner_id)
     owner = db.get(User, owner_id)
-    online = bool(owner and owner.online_payments_active)
+    # Below the minimum sale the invoice is manual and pays the minimum wallet fee.
+    online = bool(owner and owner.online_payments_active) and amount >= MIN_SALE_NAIRA
     if online:
         kobo = online_invoice_fee(int(amount * 100), paid_count=paid_count)
     else:
@@ -225,7 +226,7 @@ def fee_preview(db: Session, owner_id: int, amount: Decimal) -> dict:
 
 
 def unpaid_warning(state: dict | None) -> str | None:
-    if state is None or state["paid"]:
+    if state is None or state["paid"] or Decimal(state["amount"]) == 0:
         return None
     return (
         f"Invoice {state['invoice_id']} (₦{Decimal(state['amount']):,.2f}) is not fully paid yet. "
