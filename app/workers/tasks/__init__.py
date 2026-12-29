@@ -74,6 +74,7 @@ from .stay_tasks import (
     run_stay_automation,
     send_checkin_pack,
     send_stay_morning_summary,
+    send_stay_nightly_report,
     sync_stay_calendars,
 )
 from .tax_tasks import (
@@ -93,6 +94,7 @@ __all__ = [
     "run_stay_automation",
     "send_checkin_pack",
     "send_stay_morning_summary",
+    "send_stay_nightly_report",
     "sync_stay_calendars",
     "refresh_merchants",
     # PDF tasks

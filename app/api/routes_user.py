@@ -94,6 +94,11 @@ class FeatureUsageOut(BaseModel):
     products_with_photo_count: int = Field(description="Active products and services that have a photo.")
     has_stays: bool = Field(description="At least one active stay unit (shortlet/hotel room) exists.")
     has_calendar_sync: bool = Field(description="At least one external calendar (Airbnb, Booking.com…) is imported.")
+    has_rooms: bool = Field(default=False, description="At least one named hotel room is set up.")
+    has_guest_register: bool = Field(default=False, description="At least one guest register entry exists.")
+    has_stay_settings: bool = Field(
+        default=False, description="Stay price rules, discounts, deposit or ID check are set on a unit.",
+    )
     business_niche: str | None = Field(default=None, description="The business niche, if set.")
     business_niche_set: bool = Field(default=False, description="The owner confirmed the business niche.")
     has_bookable_services: bool = Field(description="At least one active service item customers can book.")

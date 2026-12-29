@@ -27,6 +27,8 @@ from app.api.routes_expense_verification import router as expense_verification_r
 from app.api.routes_group_orders import public_router as group_orders_public_router
 from app.api.routes_group_orders import router as group_orders_router
 from app.api.routes_health import router as health_router
+from app.api.routes_hotel import public_router as hotel_public_router
+from app.api.routes_hotel import router as hotel_router
 from app.api.routes_inventory import router as inventory_router
 from app.api.routes_invoice import router as invoice_router
 from app.api.routes_invoice_interpretation import router as invoice_interpretation_router
@@ -281,6 +283,8 @@ def create_app() -> FastAPI:
     app.include_router(tickets_public_router)
     app.include_router(stays_router)
     app.include_router(stays_public_router)
+    app.include_router(hotel_router)
+    app.include_router(hotel_public_router)
     app.include_router(group_orders_router)
     app.include_router(group_orders_public_router)
     app.include_router(support_router, tags=["support"])

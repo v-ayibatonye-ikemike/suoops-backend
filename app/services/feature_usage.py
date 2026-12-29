@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app.models.ai_models import AICollectionDraft
 from app.models.group_order_models import GroupOrder
+from app.models.hotel_models import StayGuestRegister, StayRoom, StayUnitSettings
 from app.models.inventory_models import Product
 from app.models.models import Invoice, InvoicePayment, StorefrontRequest, StorefrontReview, User
 from app.models.stay_models import StayCalendarSource
@@ -73,6 +74,9 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
             _exists(Product, *active_product, Product.fulfilment_type == "service").label("has_bookable_services"),
             _exists(Product, *active_product, Product.fulfilment_type == "stay").label("has_stays"),
             _exists(StayCalendarSource, StayCalendarSource.user_id == owner_id).label("has_calendar_sync"),
+            _exists(StayRoom, StayRoom.user_id == owner_id, StayRoom.is_active.is_(True)).label("has_rooms"),
+            _exists(StayGuestRegister, StayGuestRegister.user_id == owner_id).label("has_guest_register"),
+            _exists(StayUnitSettings, StayUnitSettings.user_id == owner_id).label("has_stay_settings"),
             _count(StorefrontRequest, *order).label("storefront_orders_count"),
             _exists(StorefrontRequest, *order, StorefrontRequest.source == "seller").label("has_logged_order"),
             _exists(StorefrontRequest, *order, StorefrontRequest.rider_token.isnot(None)).label("has_rider_link"),

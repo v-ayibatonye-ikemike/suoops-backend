@@ -62,3 +62,12 @@ def send_stay_morning_summary() -> int:
 
     with session_scope() as db:
         return stay_automation.morning_summary(db)
+
+
+@celery_app.task(name="stays.nightly_report", soft_time_limit=900, time_limit=960)
+def send_stay_nightly_report() -> int:
+    """23:00 Lagos: each hotel's occupancy, moves, revenue and balances, once per night."""
+    from app.services import hotel
+
+    with session_scope() as db:
+        return hotel.send_nightly_reports(db)

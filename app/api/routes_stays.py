@@ -16,7 +16,7 @@ from app.db.session import get_db
 from app.models.inventory_models import Product
 from app.models.models import Invoice, StorefrontRequest, User
 from app.models.stay_models import StayBlock, StayBooking, StayCalendarSource
-from app.services import stay_calendar, stays
+from app.services import stay_calendar, stay_pricing, stays
 
 router = APIRouter(prefix="/stays", tags=["stays"])
 public_router = APIRouter(prefix="/public/stays", tags=["stays"])
@@ -88,14 +88,22 @@ def occupancy_calendar(
 ) -> dict:
     """Bookings (with guest names), blocks and imported events across units for ``[start, end)``."""
     response.headers["Cache-Control"] = "private, no-store"
+    from app.services import hotel
+
     start, end = _range(start, end)
-    return stays.occupancy(db, owner_id, start, end)
+    result = stays.occupancy(db, owner_id, start, end)
+    hotel.enrich(db, owner_id, result["bookings"])
+    return result
 
 
 @router.get("/today")
 def arrivals_departures(owner_id: OwnerId, db: Db, response: Response, date: dt.date | None = Query(None)) -> dict:
     response.headers["Cache-Control"] = "private, no-store"
-    return stays.today_moves(db, owner_id, date or stays.lagos_today())
+    from app.services import hotel
+
+    result = stays.today_moves(db, owner_id, date or stays.lagos_today())
+    hotel.enrich(db, owner_id, result["arrivals"] + result["departures"])
+    return result
 
 
 @router.get("/bookings/{booking_id}")
@@ -104,7 +112,9 @@ def get_booking(booking_id: int, owner_id: OwnerId, db: Db, response: Response) 
     booking = _booking(db, owner_id, booking_id)
     request = booking.request
     invoice = request.invoice if request is not None else None
-    return stays.booking_out(booking, request, invoice, booking.product)
+    from app.services import hotel
+
+    return hotel.enrich(db, owner_id, [stays.booking_out(booking, request, invoice, booking.product)])[0]
 
 
 def _booking(db: Session, owner_id: int, booking_id: int, *, lock: bool = False) -> StayBooking:
@@ -328,6 +338,7 @@ def public_rules(product: Product) -> dict:
         "cleaning_fee": str(product.cleaning_fee) if product.cleaning_fee else None,
         "caution_fee": str(product.caution_fee) if product.caution_fee else None,
         "house_rules": product.house_rules,
+        **stay_pricing.public_terms(product),
     }
 
 
@@ -383,7 +394,8 @@ def booking_out_public(booking: StayBooking, request: StorefrontRequest, invoice
     product = booking.product
     state = stays.booking_state(booking, request, invoice)
     overbooked = booking.overbooked_at is not None
-    secured = state == "secured" and not overbooked
+    # With an ID check on, the address waits for the host to approve the guest's ID.
+    secured = state == "secured" and not overbooked and stays.id_cleared(booking)
     return {
         "unit_name": product.name if product else None, "check_in": booking.check_in.isoformat(),
         "check_out": booking.check_out.isoformat(), "nights": (booking.check_out - booking.check_in).days,
@@ -399,4 +411,15 @@ def booking_out_public(booking: StayBooking, request: StorefrontRequest, invoice
         "caution_fee": str(booking.caution_fee or 0), "caution_status": booking.caution_status,
         "address": product.stay_address if secured and product else None,
         "directions": product.stay_directions if secured and product else None,
+        "id_check": {
+            "status": booking.id_status, "note": booking.id_note if booking.id_status == "rejected" else None,
+        } if booking.id_status else None,
+        "balance": _public_balance(booking, request, invoice, product),
     }
+
+
+def _public_balance(
+    booking: StayBooking, request: StorefrontRequest, invoice: Invoice | None, product: Product | None,
+) -> dict | None:
+    info = stays.balance_info(booking, request, invoice, product)
+    return {k: info[k] for k in ("status", "amount", "due_at")} if info else None
