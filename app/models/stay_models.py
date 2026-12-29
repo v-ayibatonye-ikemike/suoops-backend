@@ -87,6 +87,9 @@ class StayBooking(Base):
     balance_nudge_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     balance_reminder_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     balance_overdue_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Balance invoice created automatically after the deposit was paid (claimed once).
+    balance_auto_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    balance_waived_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     # Invoice numbers raised for stay extensions: ["INV-...", ...].
     extra_invoice_ids: Mapped[list[str] | None] = mapped_column(JSON)
 

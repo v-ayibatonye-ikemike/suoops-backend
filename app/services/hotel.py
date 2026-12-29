@@ -174,10 +174,19 @@ def add_rooms(db: Session, product: Product, names: list[str]) -> list[StayRoom]
 
 
 def room_out_of_order_on(room: StayRoom, start: dt.date, end: dt.date) -> bool:
+    """The out-of-order period (``from`` inclusive, ``until`` exclusive) touches ``[start, end)``."""
     return bool(
-        room.status == "out_of_order" and room.out_of_order_from is not None
+        room.out_of_order_from is not None
         and room.out_of_order_from < end and (room.out_of_order_until is None or room.out_of_order_until > start)
     )
+
+
+def effective_status(room: StayRoom, day: dt.date) -> str:
+    """What the room is on ``day``: out of order only during its period. A planned period
+    leaves the housekeeping status alone; a room whose period has ended needs a check first."""
+    if room_out_of_order_on(room, day, day + dt.timedelta(days=1)):
+        return "out_of_order"
+    return "dirty" if room.status == "out_of_order" else room.status
 
 
 def room_bookings(
@@ -257,9 +266,10 @@ def assign_rooms(
         if problem:
             raise StayError(problem, 409)
     warnings = []
-    not_ready = [r for r in rooms if r.status != "ready"]
-    if not_ready and booking.check_in <= stays.lagos_today(now):
-        names = ", ".join(f"{r.name} ({STATUS_LABELS[r.status].lower()})" for r in not_ready)
+    today = stays.lagos_today(now)
+    not_ready = [r for r in rooms if effective_status(r, today) != "ready"]
+    if not_ready and booking.check_in <= today:
+        names = ", ".join(f"{r.name} ({STATUS_LABELS[effective_status(r, today)].lower()})" for r in not_ready)
         if not override:
             raise StayError(f"Room {names} isn't ready yet. Assign anyway?", 412)
         warnings.append(f"Room {names} wasn't ready when assigned.")
@@ -294,7 +304,8 @@ def auto_assign(db: Session, owner_id: int, booking: StayBooking, user_id: int |
         r for r in candidates
         if not busy.get(r.id) and not room_out_of_order_on(r, booking.check_in, booking.check_out)
     ]
-    free.sort(key=lambda r: (STATUS_ORDER.get(r.status, 9), r.sort_order, r.name))
+    today = stays.lagos_today(now)
+    free.sort(key=lambda r: (STATUS_ORDER.get(effective_status(r, today), 9), r.sort_order, r.name))
     chosen = free[:need]
     for room in chosen:
         booking.rooms.append(StayBookingRoom(user_id=owner_id, room_id=room.id, assigned_at=now, assigned_by=user_id))
@@ -305,8 +316,13 @@ def auto_assign(db: Session, owner_id: int, booking: StayBooking, user_id: int |
 def set_room_status(
     db: Session, room: StayRoom, status: str, user_id: int | None, *, reason: str | None = None,
     start: dt.date | None = None, until: dt.date | None = None, now: dt.datetime | None = None,
+    cancel_out_of_order: bool = False,
 ) -> list[str]:
-    """Move a room along dirty → cleaning → clean → ready, or take it out of order. Flushes."""
+    """Move a room along dirty → cleaning → clean → ready, or take it out of order. Flushes.
+
+    Out of order is a date period. A period starting later is only planned: the room keeps
+    its housekeeping status (and stays bookable) until then. Updating the housekeeping status
+    keeps a planned period unless ``cancel_out_of_order``; a current period ends."""
     now = now or stays.utcnow()
     if status not in STATUS_LABELS:
         raise StayError("Unknown room status.")
@@ -328,7 +344,8 @@ def set_room_status(
                 "Move them to another room.",
             )
         product = db.get(Product, room.product_id)
-        room.status = status
+        if start <= stays.lagos_today(now):
+            room.status = status
         db.flush()
         taken = stays.taken_nights(db, [room.product_id], start, horizon, now)[room.product_id]
         over = sorted(night for night, count in taken.items() if count > stays.units_of(product))
@@ -339,8 +356,11 @@ def set_room_status(
                 + ". Existing bookings are kept; move a guest or fix the room sooner.",
             )
     else:
+        today = stays.lagos_today(now)
+        planned = room.out_of_order_from is not None and room.out_of_order_from > today
         room.status = status
-        room.out_of_order_reason = room.out_of_order_from = room.out_of_order_until = None
+        if cancel_out_of_order or not planned:
+            room.out_of_order_reason = room.out_of_order_from = room.out_of_order_until = None
         if status in ("clean", "ready"):
             db.query(StayHousekeepingTask).filter(
                 StayHousekeepingTask.room_id == room.id, StayHousekeepingTask.status == "open",
@@ -350,10 +370,12 @@ def set_room_status(
     return warnings
 
 
-def room_out(room: StayRoom, occupant: dict | None = None) -> dict:
+def room_out(room: StayRoom, occupant: dict | None = None, day: dt.date | None = None) -> dict:
+    status = effective_status(room, day or stays.lagos_today())
     return {
-        "id": room.id, "product_id": room.product_id, "name": room.name, "status": room.status,
-        "status_label": STATUS_LABELS.get(room.status, room.status), "sort_order": room.sort_order,
+        "id": room.id, "product_id": room.product_id, "name": room.name, "status": status,
+        "status_label": STATUS_LABELS.get(status, status), "sort_order": room.sort_order,
+        "out_of_order_planned": bool(room.out_of_order_from and room.out_of_order_from > (day or stays.lagos_today())),
         "out_of_order_reason": room.out_of_order_reason,
         "out_of_order_from": room.out_of_order_from.isoformat() if room.out_of_order_from else None,
         "out_of_order_until": room.out_of_order_until.isoformat() if room.out_of_order_until else None,
@@ -375,11 +397,11 @@ def room_board(db: Session, owner_id: int, day: dt.date, now: dt.datetime | None
             "booking_id": guest.id, "guest_name": names.get(guest.request_id) or "Guest",
             "check_out": guest.check_out.isoformat(), "checked_in": guest.checked_in_at is not None,
         } if guest is not None else None
-        board.append(room_out(room, occupant))
+        board.append(room_out(room, occupant, day))
     return {
         "date": day.isoformat(),
         "units": [{"product_id": p.id, "name": p.name, "units_available": stays.units_of(p)} for p in products],
-        "rooms": board, "counts": dict(Counter(r.status for r in rooms)),
+        "rooms": board, "counts": dict(Counter(r["status"] for r in board)),
     }
 
 
@@ -416,8 +438,9 @@ def ensure_cleaning_task(db: Session, booking: StayBooking, now: dt.datetime | N
                 user_id=booking.user_id, product_id=booking.product_id,
                 room_id=rooms[0].id if rooms else None, booking_id=booking.id, status="open", created_at=now,
             ))
+            today = stays.lagos_today(now)
             for room in rooms:
-                if room.status != "out_of_order":
+                if effective_status(room, today) != "out_of_order":
                     room.status, room.status_updated_at = "dirty", now
     except IntegrityError:
         db.rollback()
@@ -453,12 +476,93 @@ def finish_task(db: Session, task: StayHousekeepingTask, user_id: int | None, no
         room_ids |= {rid for (rid,) in db.query(StayBookingRoom.room_id).filter(
             StayBookingRoom.booking_id == task.booking_id)}
     for room in db.query(StayRoom).filter(StayRoom.id.in_(room_ids)).all() if room_ids else []:
-        if room.status in ("dirty", "cleaning"):
+        if effective_status(room, stays.lagos_today(now)) in ("dirty", "cleaning"):
             room.status, room.status_updated_at, room.status_updated_by = "clean", now, user_id
     db.flush()
 
 
 # ── Front desk ────────────────────────────────────────────────────────────────
+
+
+PAYMENT_METHODS = ("cash", "transfer", "pos")
+
+
+def can_invoice_unpaid(owner: User) -> bool:
+    """An unpaid invoice must tell the guest where to pay."""
+    return bool(owner.online_payments_active or (owner.bank_name and owner.account_number))
+
+
+def invoice_booking(
+    db: Session, owner: User, booking: StayBooking, user_id: int | None, *, paid_via: str | None = None,
+    notify: bool = True,
+) -> Invoice:
+    """Every stay sale goes through a SuoOps invoice. Commits.
+
+    Creates the booking's invoice through the normal order-request path when it has none
+    (re-checking the dates and recording the caution fee), and when the host says the guest
+    already paid, marks it paid (cash / transfer / POS). Paying the invoice is what secures
+    the booking and sends the check-in pack.
+    """
+    from app.services import stay_automation
+    from app.services.invoice_service import build_invoice_service
+    from app.utils.feature_gate import check_invoice_limit
+
+    request = booking.request
+    if request is None:
+        raise StayError("This booking has no order to invoice.", 409)
+    if paid_via is not None and paid_via not in PAYMENT_METHODS:
+        raise StayError("Choose cash, transfer or POS.")
+    svc = build_invoice_service(db)
+    invoice = request.invoice
+    if invoice is not None and invoice.status == "cancelled":
+        raise StayError("This booking's invoice was cancelled.", 409)
+    created = invoice is None
+    if paid_via is not None and owner.online_payments_active and (invoice is None or invoice.status != "paid"):
+        raise StayError(
+            "Online payments are on, so the guest pays through the invoice link and it confirms itself. "
+            "Send the invoice instead of recording a payment.", 409,
+        )
+    if invoice is None:
+        if request.status != "pending":
+            raise StayError("This booking's order was declined.", 409)
+        if paid_via is None and not can_invoice_unpaid(owner):
+            raise StayError(
+                "Add your bank details in Settings so the guest knows where to pay, or record the payment.", 400,
+            )
+        check_invoice_limit(db, owner.id)
+        lines = [
+            {"description": line["description"], "quantity": int(line.get("quantity") or 1),
+             "unit_price": Decimal(str(line["unit_price"])), "product_id": line.get("product_id")}
+            for line in (request.lines or [])
+        ]
+        total = sum((line["unit_price"] * line["quantity"] for line in lines), Decimal("0"))
+        try:
+            invoice = svc.create_invoice(
+                owner.id,
+                {
+                    "invoice_type": "revenue", "currency": "NGN", "storefront_request_id": request.id,
+                    "amount": total, "lines": lines, "customer_name": request.customer_name or "Guest",
+                    "customer_phone": request.customer_phone, "customer_email": request.customer_email,
+                    "payment_method": paid_via,
+                },
+                async_pdf=False, created_by_user_id=user_id or owner.id,
+            )
+        except ValueError as exc:
+            db.rollback()
+            raise StayError(str(exc), 409) from exc
+    if created and notify:
+        # The guest always receives the invoice (lines, PDF, bank details or pay link), paid or not.
+        stay_automation.send_invoice(db, invoice)
+    if paid_via is not None and invoice.status != "paid":
+        invoice = db.get(Invoice, invoice.id)
+        invoice.payment_method = paid_via
+        db.flush()
+        try:
+            invoice = svc.update_status(owner.id, invoice.invoice_id, "paid", updated_by_user_id=user_id or owner.id)
+        except ValueError as exc:
+            db.rollback()
+            raise StayError(str(exc), 409) from exc
+    return invoice
 
 
 def check_in(
@@ -478,11 +582,18 @@ def check_in(
         warnings += assign_rooms(db, owner_id, booking, room_ids, user_id, override=override, now=now)
     elif rooms_of(db, [booking.product_id]):
         chosen = auto_assign(db, owner_id, booking, user_id, now)
-        not_ready = [r.name for r in chosen if r.status != "ready"]
+        not_ready = [r.name for r in chosen if effective_status(r, today) != "ready"]
         if not_ready:
             warnings.append(f"Room {', '.join(not_ready)} isn't marked ready yet.")
         if len(booking.rooms) < (booking.units or 1):
             warnings.append("No free room to assign. Pick one on the room board.")
+    request = booking.request
+    if request is None or request.invoice is None:
+        # No stay without an invoice: bill it now and send it (the rooms chosen above commit with it).
+        booking_id = booking.id
+        invoice_booking(db, db.get(User, owner_id), booking, user_id)
+        booking = db.get(StayBooking, booking_id)
+        warnings.append("An invoice was created and sent to the guest. It's confirmed once they pay.")
     if booking.secured_at is None:
         booking.secured_at = now
         if booking.caution_fee and not booking.caution_status:
@@ -494,17 +605,134 @@ def check_in(
     return warnings
 
 
+def unused_nights(booking: StayBooking, today: dt.date) -> tuple[dt.date, int, Decimal]:
+    """Leaving early: (new check-out, unused nights, their share of the nights total).
+
+    A guest who leaves on arrival day still used that night. The amount is a share of what
+    was actually charged for the nights (so overrides and long-stay discounts carry through).
+    """
+    cut = max(today, booking.check_in + dt.timedelta(days=1))
+    if cut >= booking.check_out:
+        return booking.check_out, 0, Decimal("0")
+    nightly = booking.nightly or []
+    weights = {n["date"]: Decimal(str(n.get("price") or 0)) for n in nightly}
+    total_weight = sum(weights.values(), Decimal("0"))
+    unused = [d for d in stays.nights_of(cut, booking.check_out)]
+    nights_total = Decimal(booking.nights_total or 0)
+    if total_weight > 0:
+        share = sum((weights.get(d.isoformat(), Decimal("0")) for d in unused), Decimal("0")) / total_weight
+    else:
+        share = Decimal(len(unused)) / Decimal(max((booking.check_out - booking.check_in).days, 1))
+    return cut, len(unused), (nights_total * share).quantize(Decimal("0.01"))
+
+
 def check_out(db: Session, owner_id: int, booking: StayBooking, user_id: int | None,
-              now: dt.datetime | None = None) -> None:
+              now: dt.datetime | None = None, *, release_unused: bool = False) -> dict:
+    """Check the guest out. Leaving early reports the unused nights; with ``release_unused``
+    the nights are freed and the bill is corrected on the stay's own invoices (see
+    :func:`_credit_unused`), never off-system. Commits."""
     now = now or stays.utcnow()
     if booking.checked_out_at is not None:
         raise StayError("This guest has already checked out.", 409)
     if booking.status != "active" or (booking.checked_in_at is None and booking.check_in > stays.lagos_today(now)):
         raise StayError("Only a guest who has arrived can check out.", 409)
+    cut, nights, amount = unused_nights(booking, stays.lagos_today(now))
+    result: dict = {"unused_nights": nights, "unused_amount": str(amount), "released": False,
+                    "credited": "0.00", "refund_due": "0.00", "adjustments": []}
+    if release_unused and nights:
+        booking_id = booking.id
+        credited, adjustments = _credit_unused(db, db.get(User, owner_id), booking, cut, amount, user_id, now)
+        booking = db.get(StayBooking, booking_id)
+        result.update(released=True, credited=str(credited), refund_due=str(amount - credited),
+                      adjustments=adjustments)
     booking.checked_out_at = now
     db.flush()
     ensure_cleaning_task(db, booking, now)
     db.commit()
+    return result
+
+
+def _credit_unused(
+    db: Session, owner: User, booking: StayBooking, cut: dt.date, amount: Decimal, user_id: int | None,
+    now: dt.datetime,
+) -> tuple[Decimal, list[str]]:
+    """Free the unused nights and take them off what the guest still owes, on the invoices.
+
+    Unpaid money is corrected first: unpaid extension invoices are cancelled, then an unpaid
+    balance is lowered (reissued and sent), then an unpaid stay invoice is reissued for the
+    nights used (and sent). Whatever was already paid is returned as ``refund_due`` for the
+    host to refund; paid invoices are never edited.
+    """
+    from app.services import storefront_orders as orders
+    from app.services.invoice_service import build_invoice_service
+    from app.utils.feature_gate import MIN_SALE_NAIRA
+
+    svc = build_invoice_service(db)
+    booking_id = booking.id
+    units = booking.units or 1
+    remaining = amount
+    notes: list[str] = []
+    # 1. Free the nights now (the guest has gone), so they can be sold again.
+    booking.check_out = cut
+    booking.nightly = [n for n in (booking.nightly or []) if n.get("date", "") < cut.isoformat()]
+    booking.nights_total = Decimal(booking.nights_total or 0) - amount
+    db.commit()
+    # 2. Unpaid extension invoices, newest first, when wholly unused.
+    for invoice_id in reversed(list(booking.extra_invoice_ids or [])):
+        if remaining <= 0:
+            break
+        invoice = db.query(Invoice).filter_by(invoice_id=invoice_id, issuer_id=owner.id).one_or_none()
+        if invoice is None or invoice.status != "pending" or Decimal(invoice.amount) > remaining:
+            continue
+        svc.update_status(owner.id, invoice.invoice_id, "cancelled", updated_by_user_id=user_id)
+        remaining -= Decimal(invoice.amount)
+        notes.append(f"Cancelled unpaid extension invoice {invoice.invoice_id}.")
+    booking = db.get(StayBooking, booking_id)
+    request = booking.request
+    main = request.invoice if request is not None else None
+    # 3. An unpaid balance (deposit stays): lower it, keeping the caution fee and the minimum.
+    if remaining > 0 and request is not None and request.deposit_amount is not None and main is not None \
+            and main.status == "paid":
+        live = orders.balance_invoice(request)
+        if live is None or live.status == "pending":
+            current = Decimal(request.order_total) - Decimal(request.deposit_amount)
+            floor = max(MIN_SALE_NAIRA, Decimal(booking.caution_fee or 0))
+            cut_by = min(remaining, current - floor)
+            if cut_by > 0:
+                try:
+                    change_balance(db, owner, booking, amount=current - cut_by, waive=False, user_id=user_id,
+                                   now=now)
+                    remaining -= cut_by
+                    notes.append(f"Lowered the balance by ₦{cut_by:,.2f} and sent the new balance invoice.")
+                except StayError as exc:
+                    notes.append(f"Balance unchanged: {exc}")
+            booking = db.get(StayBooking, booking_id)
+            request = booking.request
+            main = request.invoice
+    # 4. An unpaid stay (or deposit) invoice: reissue it in full for the nights used, and send it.
+    if remaining > 0 and request is not None and main is not None and main.status == "pending" and request.lines:
+        lines = [dict(line) for line in request.lines]
+        per_unit = Decimal(str(lines[0]["unit_price"]))
+        new_per_unit = per_unit - (remaining / units).quantize(Decimal("0.01"))
+        if new_per_unit > 0:
+            svc.update_status(owner.id, main.invoice_id, "cancelled", updated_by_user_id=user_id)
+            booking = db.get(StayBooking, booking_id)
+            request = booking.request
+            lines[0]["unit_price"] = str(new_per_unit)
+            request.lines = lines
+            request.amount = sum((Decimal(str(line["unit_price"])) * int(line.get("quantity") or 1)
+                                  for line in lines), Decimal("0"))
+            request.status, request.invoice = "pending", None
+            request.deposit_amount = request.order_total = None
+            db.flush()
+            new = invoice_booking(db, owner, booking, user_id)
+            remaining -= (per_unit - new_per_unit) * units
+            notes.append(f"Reissued the stay invoice as {new.invoice_id} for the nights used and sent it.")
+    remaining = max(remaining, Decimal("0"))
+    if remaining > 0:
+        notes.append(f"₦{remaining:,.2f} was already paid for the unused nights. Refund it if your policy allows.")
+    db.refresh(booking)
+    return amount - remaining, notes
 
 
 def extend_stay(
@@ -576,7 +804,94 @@ def extend_stay(
     booking = db.get(StayBooking, booking_id)
     booking.extra_invoice_ids = [*(booking.extra_invoice_ids or []), invoice.invoice_id]
     db.commit()
+    from app.services import stay_automation
+
+    stay_automation.send_invoice(db, invoice)
     return invoice
+
+
+def change_balance(
+    db: Session, owner: User, booking: StayBooking, *, amount: Decimal | None, waive: bool,
+    user_id: int | None, now: dt.datetime | None = None,
+) -> Invoice | None:
+    """Host edits or waives the balance of a deposit stay. Commits.
+
+    The open (unpaid) balance invoice is cancelled and, when editing, reissued for the new
+    amount through the normal balance-invoice path, so nothing is counted twice. The
+    refundable caution fee rides on the balance, so it can't be waived or cut into.
+    """
+    from app.services import stay_automation
+    from app.services import storefront_orders as orders
+    from app.services.invoice_service import build_invoice_service
+    from app.utils.feature_gate import MIN_SALE_NAIRA
+
+    now = now or stays.utcnow()
+    request = booking.request
+    invoice = request.invoice if request is not None else None
+    if request is None or request.deposit_amount is None or invoice is None or invoice.status != "paid":
+        raise StayError("Only a stay with a paid deposit has a balance to change.", 400)
+    if booking.status != "active" or booking.checked_out_at is not None:
+        raise StayError("This booking is closed.", 409)
+    if orders.fully_paid(request, invoice):
+        raise StayError("The balance is already paid.", 409)
+    live = orders.balance_invoice(request)
+    if live is not None and live.status != "pending":
+        raise StayError("The guest says they've paid the balance. Confirm or reject that payment first.", 409)
+    caution = Decimal(booking.caution_fee or 0)
+    on_deposit, on_balance = stays._caution_split(request, caution)
+    if waive:
+        if on_balance > 0:
+            raise StayError(
+                f"The balance includes the ₦{on_balance:,.2f} refundable caution fee. "
+                "Lower the balance to that amount instead of waiving it.",
+            )
+    else:
+        if amount is None or amount < MIN_SALE_NAIRA:
+            raise StayError(f"The balance must be at least ₦{MIN_SALE_NAIRA}.")
+        if caution > 0 and on_deposit > 0:
+            raise StayError("This balance can't be changed because part of the caution fee is on the deposit.")
+        if amount < caution:
+            raise StayError(f"The balance must still cover the ₦{caution:,.2f} refundable caution fee.")
+    svc = build_invoice_service(db)
+    booking_id = booking.id
+    if live is not None:
+        svc.update_status(owner.id, live.invoice_id, "cancelled", updated_by_user_id=user_id)
+    booking = db.get(StayBooking, booking_id)
+    request = booking.request
+    # Never let the automation issue its own balance invoice after the host decided.
+    booking.balance_auto_at = booking.balance_auto_at or now
+    if waive:
+        booking.balance_waived_at = now
+        db.commit()
+        return None
+    booking.balance_waived_at = None
+    booking.balance_reminder_sent_at = booking.balance_overdue_sent_at = None
+    request.order_total = Decimal(request.deposit_amount) + Decimal(amount)
+    db.flush()
+    try:
+        new = svc.create_invoice(
+            owner.id,
+            {
+                "invoice_type": "revenue", "currency": "NGN", "storefront_request_id": request.id,
+                "request_balance": True, "amount": Decimal(amount),
+                "customer_name": request.customer_name or "Guest",
+                "customer_phone": request.customer_phone, "customer_email": request.customer_email,
+            },
+            async_pdf=False, created_by_user_id=user_id,
+        )
+    except ValueError as exc:
+        db.rollback()
+        raise StayError(str(exc)) from exc
+    stay_automation.send_invoice(db, new)
+    booking = db.get(StayBooking, booking_id)
+    when = stay_automation._balance_due_text(booking)
+    stay_automation.notify_guest(
+        booking.request, owner,
+        f"Your balance for {booking.product.name} is now ₦{Decimal(new.amount):,.2f}, due by {when}. "
+        f"Pay here: {stay_automation._pay_url(new)}",
+        f"Your stay balance was updated. It's due by {when}. Open your booking link to pay.",
+    )
+    return new
 
 
 def front_desk(db: Session, owner_id: int, day: dt.date, now: dt.datetime | None = None, *,

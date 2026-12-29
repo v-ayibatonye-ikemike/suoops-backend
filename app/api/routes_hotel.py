@@ -10,6 +10,7 @@ for the owner and team admins only. The guest register and ID files are never on
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -146,6 +147,7 @@ class RoomStatusIn(BaseModel):
     reason: str | None = Field(default=None, max_length=200)
     start: dt.date | None = None
     until: dt.date | None = None
+    cancel_out_of_order: bool = False
 
 
 @router.get("/rooms")
@@ -197,7 +199,7 @@ def update_room_status(room_id: int, payload: RoomStatusIn, owner_id: OwnerId, u
     room = _room(db, owner_id, room_id)
     warnings = _run(
         hotel.set_room_status, db, room, payload.status, user_id, reason=payload.reason,
-        start=payload.start, until=payload.until,
+        start=payload.start, until=payload.until, cancel_out_of_order=payload.cancel_out_of_order,
     )
     db.commit()
     return {"room": hotel.room_out(room), "warnings": warnings}
@@ -255,6 +257,8 @@ class WalkInIn(BaseModel):
     room_ids: list[int] | None = Field(default=None, max_length=50)
     override: bool = False
     notes: str | None = Field(default=None, max_length=500)
+    # How the guest paid at the desk; None sends them the invoice to pay (transfer or pay link).
+    paid_via: Literal["cash", "transfer", "pos"] | None = None
 
     @model_validator(mode="after")
     def need_contact(self) -> WalkInIn:
@@ -290,11 +294,28 @@ def check_in(booking_id: int, payload: CheckInIn, owner_id: OwnerId, admin_id: A
     return {**_booking_full(db, owner_id, booking), "warnings": warnings}
 
 
+class CheckOutIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Leaving early: free the unused nights and take them off the stay's unpaid invoices.
+    release_unused_nights: bool = False
+
+
 @router.post("/bookings/{booking_id}/check-out")
-def check_out(booking_id: int, owner_id: OwnerId, admin_id: AdminId, db: Db) -> dict:
+def check_out(
+    booking_id: int, owner_id: OwnerId, admin_id: AdminId, db: Db, payload: CheckOutIn | None = None,
+) -> dict:
+    from app.core.exceptions import InvoiceBalanceExhaustedError
+
     booking = _booking(db, owner_id, booking_id, lock=True)
-    _run(hotel.check_out, db, owner_id, booking, admin_id)
-    return _booking_full(db, owner_id, booking)
+    release = bool(payload and payload.release_unused_nights)
+    try:
+        early = _run(hotel.check_out, db, owner_id, booking, admin_id, release_unused=release)
+    except InvoiceBalanceExhaustedError as exc:
+        raise HTTPException(402, "Top up your invoice balance to reissue the stay invoice.") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    booking = db.get(StayBooking, booking_id)
+    return {**_booking_full(db, owner_id, booking), "early_checkout": early}
 
 
 @router.post("/bookings/{booking_id}/extend")
@@ -318,9 +339,47 @@ def extend(booking_id: int, payload: ExtendIn, owner_id: OwnerId, admin_id: Admi
             "extra_amount": str(invoice.amount)}
 
 
+class BalanceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    amount: Decimal | None = Field(default=None, gt=0, le=100_000_000, decimal_places=2)
+    waive: bool = False
+
+    @model_validator(mode="after")
+    def _one(self) -> BalanceIn:
+        if self.waive == (self.amount is not None):
+            raise ValueError("Send a new amount or waive: true.")
+        return self
+
+
+@router.post("/bookings/{booking_id}/balance")
+def change_balance(booking_id: int, payload: BalanceIn, owner_id: OwnerId, admin_id: AdminId, db: Db) -> dict:
+    """Edit (reissue) or waive the balance invoice of a deposit stay."""
+    from app.core.exceptions import InvoiceBalanceExhaustedError
+    from app.utils.feature_gate import check_invoice_limit
+
+    owner = db.get(User, owner_id)
+    booking = _booking(db, owner_id, booking_id, lock=True)
+    if not payload.waive:
+        check_invoice_limit(db, owner_id)
+    try:
+        invoice = hotel.change_balance(db, owner, booking, amount=payload.amount, waive=payload.waive,
+                                       user_id=admin_id)
+    except stays.StayError as exc:
+        _raise(exc)
+    except InvoiceBalanceExhaustedError as exc:
+        raise HTTPException(402, "Top up your invoice balance to send the new balance invoice.") from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    booking = db.get(StayBooking, booking_id)
+    return {**_booking_full(db, owner_id, booking), "balance_invoice_id": invoice.invoice_id if invoice else None}
+
+
 @router.post("/front-desk/walk-in", status_code=201)
 def walk_in(payload: WalkInIn, owner_id: OwnerId, admin_id: AdminId, db: Db) -> dict:
-    """Book a guest standing at the desk from today and check them straight in."""
+    """Book a guest standing at the desk from today and check them straight in.
+
+    The stay is always billed on an invoice sent to the guest: marked paid when they paid at the
+    desk (cash / transfer / POS), otherwise left for them to pay by transfer or pay link."""
     from app.api.routes_order_ops import LoggedItem, LogOrderIn, log_order
 
     product = _unit(db, owner_id, payload.product_id)
@@ -339,7 +398,7 @@ def walk_in(payload: WalkInIn, owner_id: OwnerId, admin_id: AdminId, db: Db) -> 
         problems = [p for r in rooms if (p := hotel._room_problem(db, r, today, payload.check_out, None, now))]
         if problems:
             raise HTTPException(409, problems[0])
-        not_ready = [r.name for r in rooms if r.status != "ready"]
+        not_ready = [r.name for r in rooms if hotel.effective_status(r, today) != "ready"]
         if not_ready and not payload.override:
             raise HTTPException(412, f"Room {', '.join(not_ready)} isn't ready yet. Assign anyway?")
     unit_price = payload.unit_price
@@ -352,7 +411,8 @@ def walk_in(payload: WalkInIn, owner_id: OwnerId, admin_id: AdminId, db: Db) -> 
             customer_name=payload.customer_name, customer_phone=payload.customer_phone,
             customer_email=payload.customer_email,
             items=[LoggedItem(product_id=product.id, quantity=payload.units, unit_price=unit_price)],
-            check_in=today, check_out=payload.check_out, guests=payload.guests, confirmed=True,
+            check_in=today, check_out=payload.check_out, guests=payload.guests,
+            confirmed=payload.paid_via is not None, paid_via=payload.paid_via,
             notes=payload.notes or "Walk-in guest",
         )
     except ValueError as exc:
@@ -380,9 +440,12 @@ class IdReviewIn(BaseModel):
 
 
 def _queue_pack(booking_id: int) -> None:
-    from app.api.routes_order_ops import _queue_checkin_pack
+    try:
+        from app.workers.tasks.stay_tasks import send_checkin_pack
 
-    _queue_checkin_pack(booking_id)
+        send_checkin_pack.delay(booking_id)
+    except Exception:  # noqa: BLE001 - the automation sweep sends it otherwise
+        logging.getLogger(__name__).warning("Could not queue check-in pack for stay booking %s", booking_id)
 
 
 @router.get("/bookings/{booking_id}/guest-id")

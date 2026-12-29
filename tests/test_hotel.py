@@ -50,9 +50,12 @@ def _member(db, owner, monkeypatch):
 
 
 def _seller_booking(db, owner, unit, ci, co, *, name="Ada", phone="+2348011111111", units=1):
+    lines = [{**line, "unit_price": str(line["unit_price"])}
+             for line in stays.quote(unit, ci, co, 1, units, enforce_rules=False).lines()]
     request = models.StorefrontRequest(
         user_id=owner.id, source="seller", status="pending", customer_name=name, customer_phone=phone,
-        amount=1, lines=[], tracking_token=f"tok-{name}-{ci.isoformat()}-{units}".ljust(24, "x"),
+        amount=sum(Decimal(line["unit_price"]) * line["quantity"] for line in lines), lines=lines,
+        tracking_token=f"tok-{name}-{ci.isoformat()}-{units}".ljust(24, "x"),
     )
     db.add(request)
     db.flush()
@@ -129,7 +132,20 @@ def test_out_of_order_room_reduces_availability_without_cancelling(client, db_se
     report = hotel.nightly_report(db_session, owner.id, monday)
     assert report["sellable"] == 1 and report["out_of_order"][0]["reason"] == "AC broken"
 
+    # A planned (future) period: the room is usable today, with a note, and out of order only then.
+    board = client.get("/stays/rooms", params={"date": (monday - dt.timedelta(days=1)).isoformat()}).json()
+    room = next(r for r in board["rooms"] if r["id"] == first)
+    assert room["status"] != "out_of_order" and room["out_of_order_planned"] is True
+    assert room["out_of_order_from"] == monday.isoformat()
+    during = client.get("/stays/rooms", params={"date": monday.isoformat()}).json()
+    assert next(r for r in during["rooms"] if r["id"] == first)["status"] == "out_of_order"
+
+    # Marking it ready keeps a planned period; cancelling it frees the nights again.
     assert client.patch(f"/stays/rooms/{first}/status", json={"status": "ready"}).status_code == 200
+    db_session.expire_all()
+    assert not stays.is_available(db_session, unit, monday + dt.timedelta(days=2), monday + dt.timedelta(days=3), 2)
+    assert client.patch(f"/stays/rooms/{first}/status",
+                        json={"status": "ready", "cancel_out_of_order": True}).status_code == 200
     db_session.expire_all()
     assert stays.is_available(db_session, unit, monday + dt.timedelta(days=2), monday + dt.timedelta(days=3), 2)
 
@@ -156,6 +172,7 @@ def test_a_room_is_never_given_to_two_overlapping_bookings(client, db_session, s
 
 def test_front_desk_check_in_auto_assigns_and_check_out_makes_a_cleaning_task(client, db_session, stay_store):
     owner, unit, _, _ = stay_store
+    owner.wallet_balance_kobo = 10_000_000
     unit.units_available = 2
     db_session.commit()
     r101, r102 = _rooms(client, unit, "101", "102")
@@ -191,6 +208,8 @@ def test_walk_in_books_and_checks_in_and_extend_bills_extra_nights(client, db_se
 
     monkeypatch.setattr(stay_tasks.send_checkin_pack, "delay", lambda booking_id: None)
     owner, unit, _, _ = stay_store
+    owner.wallet_balance_kobo = 10_000_000
+    db_session.commit()
     (r101,) = _rooms(client, unit, "101")
     today = stays.lagos_today()
     walk = client.post("/stays/front-desk/walk-in", json={
@@ -292,6 +311,7 @@ def test_balance_reminders_are_sent_once_each(db_session, stay_store, monkeypatc
     booking, _ = stays.reserve(db_session, owner, unit, monday, monday + dt.timedelta(days=2), 2,
                                request=request, now=created, secured=True)
     booking.checkin_pack_sent_at = booking.pre_arrival_sent_at = created
+    booking.balance_auto_at = created  # the automatic balance invoice couldn't be made: the host is nudged
     db_session.commit()
     due = _lagos(monday, 14) - dt.timedelta(hours=48)
 
@@ -409,3 +429,145 @@ def test_hotel_niche_is_suggested_from_hotel_words(db_session):
     assert "hotel" in business_niche.NICHES
     assert business_niche.suggest(db_session, owner.id) == "hotel"
     assert db_session.query(StayHousekeepingTask).count() == 0
+
+
+# ── Every stay sale goes through a sent, fee-charged invoice ──────────────────
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    from app.workers.tasks import stay_tasks
+
+    monkeypatch.setattr(stay_tasks.send_checkin_pack, "delay", lambda booking_id: None)
+    out: list[str] = []
+    monkeypatch.setattr(stay_automation, "send_invoice", lambda db, invoice: out.append(invoice.invoice_id) or {})
+    return out
+
+
+def _stay_invoices(db, owner):
+    db.expire_all()
+    return db.query(models.Invoice).filter_by(issuer_id=owner.id).order_by(models.Invoice.id).all()
+
+
+def test_paid_deposit_creates_and_sends_the_balance_invoice_once(client, db_session, stay_store, monkeypatch, sent):
+    owner, unit, _, _ = stay_store
+    owner.wallet_balance_kobo = 10_000_000
+    db_session.commit()
+    monday = _monday()
+    assert client.post(REQUESTS, json=_request_payload(unit, monday, monday + dt.timedelta(days=2))).status_code == 201
+    deposit_id = _invoice(client, monkeypatch, _request_id(db_session), deposit_amount="50000").json()["invoice_id"]
+    assert client.patch(f"/invoices/{deposit_id}", json={"status": "paid"}).status_code == 200
+    booking = db_session.query(StayBooking).one()
+    wallet = db_session.get(models.User, owner.id).wallet_balance_kobo
+
+    first = stay_automation.create_balance_invoice(db_session, booking.id, notify=False)
+    assert stay_automation.create_balance_invoice(db_session, booking.id, notify=False) is None
+    stay_automation.run(db_session)  # the sweep never makes a second one
+    balances = [i for i in _stay_invoices(db_session, owner) if i.invoice_id != deposit_id]
+    assert [b.invoice_id for b in balances] == [first.invoice_id] and sent == [first.invoice_id]
+    assert balances[0].amount == Decimal("75000") and balances[0].caution_amount == Decimal("20000")
+    assert db_session.get(models.User, owner.id).wallet_balance_kobo < wallet  # the normal invoice fee applies
+
+    url = f"/stays/bookings/{booking.id}/balance"
+    assert client.post(url, json={"waive": True}).status_code == 422  # the caution fee rides on the balance
+    assert client.post(url, json={"amount": "10000"}).status_code == 422
+    edited = client.post(url, json={"amount": "30000"})
+    assert edited.status_code == 200, edited.text
+    rows = {i.invoice_id: i for i in _stay_invoices(db_session, owner)}
+    assert rows[first.invoice_id].status == "cancelled"
+    new = rows[edited.json()["balance_invoice_id"]]
+    assert new.amount == Decimal("30000") and new.status == "pending" and sent[-1] == new.invoice_id
+    assert edited.json()["balance"]["amount"] == "30000.00"
+
+
+def _log_body(unit, day, **extra):
+    return {
+        "customer_name": "Caller", "customer_phone": "+2348011111111",
+        "items": [{"product_id": unit.id, "quantity": 1, "unit_price": "90000"}],
+        "check_in": day.isoformat(), "check_out": (day + dt.timedelta(days=1)).isoformat(), "guests": 2, **extra,
+    }
+
+
+def test_logged_stays_are_always_invoiced_and_sent(client, db_session, stay_store, sent):
+    owner, unit, _, _ = stay_store
+    owner.wallet_balance_kobo = 10_000_000
+    db_session.commit()
+    monday = _monday()
+    unpaid = client.post("/inventory/storefront/requests/log", json=_log_body(unit, monday))
+    assert unpaid.status_code == 201, unpaid.text
+    (invoice,) = _stay_invoices(db_session, owner)
+    assert invoice.status == "pending" and invoice.amount == Decimal("115000") and sent == [invoice.invoice_id]
+    assert db_session.query(StayBooking).one().secured_at is None  # secured once the guest pays
+
+    paid = client.post("/inventory/storefront/requests/log", json=_log_body(
+        unit, monday + dt.timedelta(days=3), confirmed=True, paid_via="cash"))
+    assert paid.status_code == 201, paid.text
+    cash = _stay_invoices(db_session, owner)[-1]
+    assert cash.status == "paid" and cash.payment_method == "cash" and sent[-1] == cash.invoice_id
+    assert db_session.query(StayBooking).filter_by(request_id=paid.json()["id"]).one().secured_at
+    bad = client.post("/inventory/storefront/requests/log", json=_log_body(unit, monday, paid_via="cash"))
+    assert bad.status_code == 422  # a payment method only with a confirmed (paid) stay
+
+    owner.online_terms_v1_at = dt.datetime.now(dt.timezone.utc)
+    owner.online_payments_opt_in = True
+    owner.account_name = owner.account_name or "Test Store"
+    db_session.commit()
+    assert owner.online_payments_active
+    online = client.post("/inventory/storefront/requests/log", json=_log_body(
+        unit, monday + dt.timedelta(days=6), confirmed=True, paid_via="transfer"))
+    assert online.status_code == 409 and "invoice link" in online.json()["detail"]
+    assert len(_stay_invoices(db_session, owner)) == 2 and db_session.query(StayBooking).count() == 2
+
+
+def test_walk_ins_are_invoiced_and_early_check_out_adjusts_the_invoice(client, db_session, stay_store, sent):
+    owner, unit, _, _ = stay_store
+    owner.wallet_balance_kobo = 10_000_000
+    unit.units_available = 2
+    db_session.commit()
+    today = stays.lagos_today()
+    walk = {"product_id": unit.id, "customer_name": "Tunde", "customer_phone": "08022222222",
+            "check_out": (today + dt.timedelta(days=3)).isoformat(), "unit_price": "120000"}
+    unpaid = client.post("/stays/front-desk/walk-in", json=walk)
+    assert unpaid.status_code == 201, unpaid.text
+    assert unpaid.json()["checked_in_at"]
+    (first,) = _stay_invoices(db_session, owner)
+    assert first.status == "pending" and sent == [first.invoice_id]
+    paid = client.post("/stays/front-desk/walk-in", json=walk | {"customer_name": "Bola", "paid_via": "pos"})
+    assert paid.status_code == 201, paid.text
+    pos = _stay_invoices(db_session, owner)[-1]
+    assert pos.status == "paid" and pos.payment_method == "pos" and sent[-1] == pos.invoice_id
+
+    # Leaving after one night: the unpaid invoice is reissued (and sent) for the night used.
+    report = client.post(f"/stays/bookings/{unpaid.json()['id']}/check-out", json={})
+    assert report.status_code == 200 and report.json()["early_checkout"]["unused_nights"] == 2
+    assert report.json()["early_checkout"]["released"] is False
+    booking = db_session.get(StayBooking, paid.json()["id"])
+    db_session.expire_all()
+    out = client.post(f"/stays/bookings/{booking.id}/check-out", json={"release_unused_nights": True}).json()
+    early = out["early_checkout"]
+    assert early["released"] and early["unused_amount"] == "80000.00" and early["refund_due"] == "80000.00"
+    assert out["check_out"] == (today + dt.timedelta(days=1)).isoformat()
+    assert _stay_invoices(db_session, owner)[-1].status == "paid"  # paid invoices are never edited
+    assert stays.is_available(db_session, unit, today + dt.timedelta(days=1), today + dt.timedelta(days=3), 1)
+
+
+def test_early_check_out_reissues_an_unpaid_stay_invoice(client, db_session, stay_store, sent):
+    owner, unit, _, _ = stay_store
+    owner.wallet_balance_kobo = 10_000_000
+    db_session.commit()
+    today = stays.lagos_today()
+    walk = client.post("/stays/front-desk/walk-in", json={
+        "product_id": unit.id, "customer_name": "Tunde", "customer_phone": "08022222222",
+        "check_out": (today + dt.timedelta(days=3)).isoformat(), "unit_price": "120000",
+    }).json()
+    (old,) = _stay_invoices(db_session, owner)
+    wallet = db_session.get(models.User, owner.id).wallet_balance_kobo
+    out = client.post(f"/stays/bookings/{walk['id']}/check-out", json={"release_unused_nights": True})
+    assert out.status_code == 200, out.text
+    early = out.json()["early_checkout"]
+    assert early["credited"] == "80000.00" and early["refund_due"] == "0.00"
+    rows = _stay_invoices(db_session, owner)
+    assert rows[0].status == "cancelled" and rows[1].status == "pending"
+    assert rows[1].amount == old.amount - Decimal("80000") and sent[-1] == rows[1].invoice_id
+    # The reissued invoice is charged like any other; cancelling the first never refunds its fee.
+    assert db_session.get(models.User, owner.id).wallet_balance_kobo < wallet

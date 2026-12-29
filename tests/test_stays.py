@@ -355,6 +355,8 @@ def test_seller_logs_a_stay_with_clash_checks(client, db_session, stay_store, mo
     booking = db_session.query(StayBooking).one()
     assert booking.source == "seller" and booking.secured_at and booking.nights_total == Decimal("90000")
     assert queued == [booking.id]  # a confirmed booking gets its check-in pack right away
+    invoice = db_session.query(models.Invoice).filter_by(issuer_id=owner.id).one()  # never secured without one
+    assert invoice.status == "paid" and invoice.payment_method == "transfer" and invoice.amount == Decimal("115000")
     clash = client.post("/inventory/storefront/requests/log", json=body | {"customer_name": "Second"})
     assert clash.status_code == 409
     assert client.post("/inventory/storefront/requests/log", json={

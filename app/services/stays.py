@@ -350,7 +350,7 @@ def out_of_order_rooms(db: Session, product_ids: list[int], start: dt.date, end:
     from app.models.hotel_models import StayRoom
 
     return db.query(StayRoom).filter(
-        StayRoom.product_id.in_(product_ids), StayRoom.is_active.is_(True), StayRoom.status == "out_of_order",
+        StayRoom.product_id.in_(product_ids), StayRoom.is_active.is_(True),
         StayRoom.out_of_order_from.isnot(None), StayRoom.out_of_order_from < end,
         (StayRoom.out_of_order_until.is_(None)) | (StayRoom.out_of_order_until > start),
     ).all()
@@ -428,6 +428,7 @@ def balance_info(
     """Deposit/balance status for a stay paid in two parts; ``None`` when there is no deposit.
 
     status: deposit_unpaid | not_sent (deposit paid, balance invoice not sent yet) | due | overdue | paid
+    | waived (the host let the guest off the balance)
     """
     from app.services import storefront_orders as orders
 
@@ -439,6 +440,8 @@ def balance_info(
     balance = orders.balance_invoice(request)
     if orders.fully_paid(request, invoice):
         status = "paid"
+    elif booking.balance_waived_at is not None and invoice.status == "paid":
+        status = "waived"
     elif invoice.status != "paid":
         status = "deposit_unpaid"
     elif balance is None:

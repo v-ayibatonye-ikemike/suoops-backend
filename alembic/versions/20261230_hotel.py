@@ -25,6 +25,8 @@ _BOOKING_COLUMNS = (
     ("balance_nudge_sent_at", _TS),
     ("balance_reminder_sent_at", _TS),
     ("balance_overdue_sent_at", _TS),
+    ("balance_auto_at", _TS),
+    ("balance_waived_at", _TS),
     ("extra_invoice_ids", sa.JSON()),
 )
 
