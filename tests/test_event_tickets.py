@@ -1,0 +1,186 @@
+import datetime as dt
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.api.dependencies import get_data_owner_id
+from app.api.main import app
+from app.api.routes_auth import get_current_user_id
+from app.db.session import SessionLocal
+from app.models import models
+from app.models.inventory_models import Product
+from app.models.ticket_models import EventTicket, TicketEvent
+from app.services import tickets
+from tests.test_storefront_checkout_safety import INBOX, REQUESTS
+from tests.test_storefront_checkout_safety import manual_store as manual_store  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def _quiet_invoice_delivery(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.notification_service.NotificationService.send_invoice_notification",
+        AsyncMock(return_value={"email": True, "whatsapp": False}),
+    )
+
+
+def _future(days=7):
+    return (dt.datetime.now(dt.UTC) + dt.timedelta(days=days)).isoformat()
+
+
+def _make_event(client, product_id, **extra):
+    body = {"starts_at": _future(), "venue": "Eko Hotel, Lagos", "capacity": 5, **extra}
+    response = client.put(f"/tickets/events/{product_id}", json=body)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _paid_order(client, payload):
+    assert client.post(REQUESTS, json=payload).status_code == 201
+    row = client.get(INBOX).json()["items"][0]
+    invoice = client.post("/invoices/", json={
+        "customer_name": "Ada Obi", "customer_email": row["customer_email"],
+        "amount": row["amount"], "lines": row["lines"], "storefront_request_id": row["id"],
+    })
+    assert invoice.status_code == 200, invoice.text
+    invoice_id = invoice.json()["invoice_id"]
+    assert client.patch(f"/invoices/{invoice_id}", json={"status": "paid"}).status_code == 200
+    return invoice_id
+
+
+def _as(owner_id, monkeypatch):
+    for dep in (get_current_user_id, get_data_owner_id):
+        monkeypatch.setitem(app.dependency_overrides, dep, lambda: owner_id)
+
+
+def test_paid_invoice_issues_one_ticket_per_unit_exactly_once(client, db_session, manual_store):  # noqa: F811
+    owner, product, payload, notify = manual_store
+    event = _make_event(client, product.id)
+    assert event["remaining"] == 5 and event["sale_state"] == "on_sale"
+    listed = client.get("/public/store/teststore").json()["products"][0]
+    assert listed["in_stock"] and listed["event"]["venue"] == "Eko Hotel, Lagos"
+
+    invoice_id = _paid_order(client, payload)
+    issued = db_session.query(EventTicket).all()
+    assert sorted(t.seq for t in issued) == [1, 2]
+    assert len({t.code for t in issued}) == 2 and all(len(t.code) == 20 for t in issued)
+    assert any("/ticket/" in str(call) for call in notify.call_args_list)
+
+    invoice = db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).one()
+    assert tickets.issue_for_invoice(db_session, invoice) == []
+    assert tickets.sync_event(db_session, db_session.query(TicketEvent).one()) == 0
+    assert db_session.query(EventTicket).count() == 2
+
+    assert client.get(f"/public/invoices/{invoice_id}").json()["has_tickets"] is True
+    links = client.get(f"/public/tickets/invoice/{invoice_id}").json()["items"]
+    assert len(links) == 2 and links[0]["event_name"] == product.name
+    page = client.get(f"/public/tickets/{links[0]['display_code']}")
+    body = page.json()
+    assert page.status_code == 200 and page.headers["X-Robots-Tag"].startswith("noindex")
+    assert body["status"] == "valid" and body["holder_first_name"] == "Ada" and body["qr_png"]
+    assert "Obi" not in page.text and "buyer@example.com" not in page.text
+
+    attendees = client.get(f"/tickets/events/{product.id}/attendees").json()
+    assert attendees["event"]["sold"] == 2 and attendees["event"]["remaining"] == 3
+    assert client.get(f"/tickets/events/{product.id}/attendees.csv").text.count("\n") == 3
+
+
+def test_missing_tickets_are_healed_without_duplicates(client, db_session, manual_store, monkeypatch):  # noqa: F811
+    _, product, payload, _ = manual_store
+    _make_event(client, product.id)
+    monkeypatch.setattr(tickets, "issue_for_invoice", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("down")))
+    invoice_id = _paid_order(client, payload)
+    assert db_session.query(EventTicket).count() == 0
+    monkeypatch.undo()
+    _as(product.user_id, monkeypatch)
+    assert len(client.get(f"/tickets/events/{product.id}/attendees").json()["items"]) == 2
+    assert len(client.get(f"/public/tickets/invoice/{invoice_id}").json()["items"]) == 2
+    assert db_session.query(EventTicket).count() == 2
+
+
+def test_check_in_is_single_use_even_when_racing(client, db_session, manual_store):  # noqa: F811
+    _, product, payload, _ = manual_store
+    _make_event(client, product.id)
+    _paid_order(client, payload)
+    first, second = db_session.query(EventTicket).order_by(EventTicket.seq).all()
+    url = f"/tickets/events/{product.id}/check-in"
+
+    scanned = f"https://suoops.com/ticket/{first.code}"
+    ok = client.post(url, json={"code": scanned}).json()
+    assert ok["result"] == "valid" and ok["holder_name"] == "Ada Obi" and ok["checked_in_at"]
+    again = client.post(url, json={"code": tickets.display_code(first.code).lower()}).json()
+    assert again["result"] == "already_used" and again["checked_in_at"] == ok["checked_in_at"]
+    assert client.post(url, json={"code": "NOPE"}).json() == {"result": "not_found"}
+
+    # A second door scanner loaded the ticket before the first one checked it in.
+    stale = SessionLocal()
+    try:
+        event = stale.get(TicketEvent, second.event_id)
+        stale.query(EventTicket).filter_by(id=second.id).one()
+        assert client.post(url, json={"code": second.code}).json()["result"] == "valid"
+        assert tickets.check_in(stale, product.user_id, product.user_id, event, second.code)["result"] == "already_used"
+    finally:
+        stale.close()
+    assert client.get(f"/tickets/events/{product.id}/attendees").json()["event"]["checked_in"] == 2
+
+
+def test_tickets_are_scoped_to_their_owner_and_event(client, db_session, manual_store, monkeypatch):  # noqa: F811
+    owner, product, payload, _ = manual_store
+    _make_event(client, product.id)
+    other_event = Product(user_id=owner.id, sku="GALA-2", name="Gala night", selling_price=5000, is_active=True)
+    db_session.add(other_event)
+    db_session.commit()
+    _make_event(client, other_event.id)
+    _paid_order(client, payload)
+    code = db_session.query(EventTicket).first().code
+    wrong = client.post(f"/tickets/events/{other_event.id}/check-in", json={"code": code}).json()
+    assert wrong["result"] == "wrong_event" and wrong["event_name"] == product.name
+
+    rival = models.User(phone="+2348160000099", name="Rival", business_name="Rival Events")
+    db_session.add(rival)
+    db_session.commit()
+    rival_product = Product(user_id=rival.id, sku="R-1", name="Rival show", selling_price=5000, is_active=True)
+    db_session.add(rival_product)
+    db_session.commit()
+    _as(rival.id, monkeypatch)
+    assert client.get(f"/tickets/events/{product.id}/attendees").status_code == 404
+    assert client.post(f"/tickets/events/{product.id}/check-in", json={"code": code}).status_code == 404
+    assert client.put(f"/tickets/events/{product.id}", json={"starts_at": _future(), "venue": "X"}).status_code == 404
+    _make_event(client, rival_product.id)
+    assert client.post(f"/tickets/events/{rival_product.id}/check-in", json={"code": code}).json() == {
+        "result": "not_found"
+    }
+    assert client.get("/tickets/events").json()["items"][0]["product_id"] == rival_product.id
+    assert db_session.query(EventTicket).filter(EventTicket.checked_in_at.isnot(None)).count() == 0
+
+
+def test_sales_close_once_the_event_starts(client, db_session, manual_store):  # noqa: F811
+    _, product, payload, _ = manual_store
+    _make_event(client, product.id)
+    event = db_session.query(TicketEvent).one()
+    event.starts_at = dt.datetime.now(dt.UTC) - dt.timedelta(minutes=5)
+    db_session.commit()
+    listed = client.get("/public/store/teststore").json()["products"][0]
+    assert not listed["in_stock"] and listed["event"]["sale_state"] == "started"
+    closed = client.post(REQUESTS, json=payload)
+    assert closed.status_code == 409 and "sales have closed" in closed.json()["detail"]
+    event.starts_at = dt.datetime.now(dt.UTC) - dt.timedelta(days=1)
+    db_session.commit()
+    assert client.get("/public/store/teststore").json()["products"] == []
+
+
+def test_refunded_or_cancelled_tickets_are_void(client, db_session, manual_store):  # noqa: F811
+    _, product, payload, _ = manual_store
+    _make_event(client, product.id)
+    invoice_id = _paid_order(client, payload)
+    ticket = db_session.query(EventTicket).first()
+    db_session.add(models.StorefrontOrderEscrow(
+        invoice_id=ticket.invoice_id, seller_id=product.user_id, gross_kobo=1, status="refunded",
+    ))
+    db_session.commit()
+    assert client.post(f"/tickets/events/{product.id}/check-in", json={"code": ticket.code}).json()["result"] == "void"
+    page = client.get(f"/public/tickets/{ticket.code}").json()
+    assert page["status"] == "void" and page["qr_png"] is None
+    db_session.query(models.StorefrontOrderEscrow).delete()
+    db_session.query(models.Invoice).filter_by(invoice_id=invoice_id).update({"status": "cancelled"})
+    db_session.commit()
+    assert client.get(f"/public/tickets/{ticket.code}").json()["status"] == "void"

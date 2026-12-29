@@ -281,6 +281,7 @@ class InvoicePublicOut(BaseModel):
     payment_confirmation: str | None = None
     # Buyer's order status link when the invoice came from a storefront request.
     tracking_url: str | None = None
+    has_tickets: bool = False
     # True when the issuer has an active Paystack subaccount (can be paid online).
     online_payments_enabled: bool = False
     usdt_checkout_available: bool = False
