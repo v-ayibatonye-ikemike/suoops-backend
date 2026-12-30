@@ -110,6 +110,9 @@ class FeatureUsageOut(BaseModel):
     has_bank_match: bool = Field(description="A payment was recorded by matching a bank alert.")
     has_reviews: bool = Field(description="The store has at least one customer review.")
     has_sent_reminder: bool = Field(description="A reviewed payment reminder has been sent from Collections.")
+    has_job_cards: bool = Field(default=False, description="At least one job card (item left for repair) exists.")
+    has_quotes: bool = Field(default=False, description="At least one quote exists.")
+    has_approved_quote: bool = Field(default=False, description="An approved quote is waiting to be invoiced.")
     online_payments_enabled: bool = Field(description="Online payments are active.")
     has_logo: bool = Field(description="A business logo is saved.")
     whatsapp_connected: bool = Field(description="The signed-in user's own WhatsApp number is verified.")
@@ -308,6 +311,7 @@ class BusinessNicheIn(BaseModel):
     niche: Literal[
         "beauty", "food", "fashion", "photo_events", "stays", "events",
         "home_services", "laundry", "logistics", "retail", "other",
+        "auto_repair", "device_repair", "shoes_leather",
     ]
 
 

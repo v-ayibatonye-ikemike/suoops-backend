@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from app.models.ai_models import AICollectionDraft
 from app.models.group_order_models import GroupOrder
 from app.models.inventory_models import Product
+from app.models.job_models import JobCard, Quote
 from app.models.models import Invoice, InvoicePayment, StorefrontRequest, StorefrontReview, User
 from app.models.ops_models import BoardCard, DeliveryCash, DispatchMerchant
 from app.models.stay_models import StayCalendarSource
@@ -87,6 +88,9 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
             _exists(InvoicePayment, *payment, InvoicePayment.source_hash.is_(None)).label("has_part_payment"),
             _exists(InvoicePayment, *payment, InvoicePayment.source_hash.isnot(None)).label("has_bank_match"),
             _exists(StorefrontReview, StorefrontReview.user_id == owner_id).label("has_reviews"),
+            _exists(JobCard, JobCard.user_id == owner_id).label("has_job_cards"),
+            _exists(Quote, Quote.user_id == owner_id).label("has_quotes"),
+            _exists(Quote, Quote.user_id == owner_id, Quote.status == "approved").label("has_approved_quote"),
             _exists(
                 AICollectionDraft, AICollectionDraft.data_owner_id == owner_id, AICollectionDraft.sent_at.isnot(None)
             ).label("has_sent_reminder"),
