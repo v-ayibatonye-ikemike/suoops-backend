@@ -522,6 +522,7 @@ def test_logged_stays_are_always_invoiced_and_sent(client, db_session, stay_stor
 def test_walk_ins_are_invoiced_and_early_check_out_adjusts_the_invoice(client, db_session, stay_store, sent):
     owner, unit, _, _ = stay_store
     owner.wallet_balance_kobo = 10_000_000
+    unit.weekend_price = None  # same price every night, so the result doesn't depend on today's weekday
     unit.units_available = 2
     db_session.commit()
     today = stays.lagos_today()
@@ -554,6 +555,7 @@ def test_walk_ins_are_invoiced_and_early_check_out_adjusts_the_invoice(client, d
 def test_early_check_out_reissues_an_unpaid_stay_invoice(client, db_session, stay_store, sent):
     owner, unit, _, _ = stay_store
     owner.wallet_balance_kobo = 10_000_000
+    unit.weekend_price = None  # same price every night, so the result doesn't depend on today's weekday
     db_session.commit()
     today = stays.lagos_today()
     walk = client.post("/stays/front-desk/walk-in", json={
