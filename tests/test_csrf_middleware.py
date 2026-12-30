@@ -71,6 +71,7 @@ def test_safe_methods_remain_available_without_csrf(method):
     "/public/ride/rider-token/location",
     "/public/group/group-token/join",
     "/public/repeats/repeat-token/skip",
+    "/public/stays/bookings/stay-token/guest-id",
 ])
 def test_existing_exempt_routes_remain_available(path):
     client, calls = make_client()
@@ -82,3 +83,11 @@ def test_disabled_middleware_preserves_nonproduction_behavior():
     client, calls = make_client(enabled=False)
     assert client.post("/protected").status_code == 200
     assert calls == ["protected"]
+
+
+@pytest.mark.parametrize("path", ["/public/quotes/quote-token/approve", "/public/quotes/quote-token/decline"])
+def test_quote_decision_links_work_without_a_session(path):
+    # Customers approve or decline by the unguessable token in the link; they have no CSRF cookie.
+    client, calls = make_client()
+    assert client.post(path, headers={"Origin": "https://suoops.com"}).status_code == 200
+    assert calls == [path.lstrip("/")]

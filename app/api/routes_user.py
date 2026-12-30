@@ -94,19 +94,34 @@ class FeatureUsageOut(BaseModel):
     products_with_photo_count: int = Field(description="Active products and services that have a photo.")
     has_stays: bool = Field(description="At least one active stay unit (shortlet/hotel room) exists.")
     has_calendar_sync: bool = Field(description="At least one external calendar (Airbnb, Booking.com…) is imported.")
+    has_rooms: bool = Field(default=False, description="At least one named hotel room is set up.")
+    has_guest_register: bool = Field(default=False, description="At least one guest register entry exists.")
+    has_stay_settings: bool = Field(
+        default=False, description="Stay price rules, discounts, deposit or ID check are set on a unit.",
+    )
     business_niche: str | None = Field(default=None, description="The business niche, if set.")
     business_niche_set: bool = Field(default=False, description="The owner confirmed the business niche.")
     has_bookable_services: bool = Field(description="At least one active service item customers can book.")
+    has_rebook_nudges: bool = Field(
+        default=False, description="At least one active service reminds customers to rebook after some weeks.",
+    )
+    has_booking_policy: bool = Field(default=False, description="A written cancellation policy is saved for bookings.")
     has_store: bool = Field(description="The public storefront is enabled and active.")
     storefront_orders_count: int = Field(description="Storefront order and booking requests, including logged orders.")
     has_logged_order: bool = Field(description="The seller has logged an order from chat or a call.")
     has_rider_link: bool = Field(description="A rider link has been created for a delivery.")
     has_group_order: bool = Field(description="At least one group order exists.")
+    has_board_card: bool = Field(default=False, description="A job on the production board was moved or assigned.")
+    has_cod: bool = Field(default=False, description="A delivery was marked cash on delivery.")
+    has_dispatch_merchant: bool = Field(default=False, description="A merchant was added for dispatch deliveries.")
     has_ticket_event: bool = Field(description="At least one ticketed event exists.")
     has_part_payment: bool = Field(description="A part payment has been recorded by hand.")
     has_bank_match: bool = Field(description="A payment was recorded by matching a bank alert.")
     has_reviews: bool = Field(description="The store has at least one customer review.")
     has_sent_reminder: bool = Field(description="A reviewed payment reminder has been sent from Collections.")
+    has_job_cards: bool = Field(default=False, description="At least one job card (item left for repair) exists.")
+    has_quotes: bool = Field(default=False, description="At least one quote exists.")
+    has_approved_quote: bool = Field(default=False, description="An approved quote is waiting to be invoiced.")
     online_payments_enabled: bool = Field(description="Online payments are active.")
     has_logo: bool = Field(description="A business logo is saved.")
     whatsapp_connected: bool = Field(description="The signed-in user's own WhatsApp number is verified.")
@@ -305,6 +320,7 @@ class BusinessNicheIn(BaseModel):
     niche: Literal[
         "beauty", "food", "fashion", "photo_events", "stays", "events",
         "home_services", "laundry", "logistics", "retail", "other",
+        "auto_repair", "device_repair", "shoes_leather",
     ]
 
 

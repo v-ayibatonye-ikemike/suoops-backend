@@ -28,7 +28,7 @@ CHECKS = {
     "uncredited_topup": "Verified top-up payment was not credited",
     "fee_mismatch": "Recorded invoice fee differs from wallet debits",
 }
-FEE_KINDS = ("invoice_fee", "invoice_fee_on_confirm", "fee_refund")
+FEE_KINDS = ("invoice_fee", "invoice_fee_on_confirm", "invoice_fee_on_cancel", "fee_refund")
 
 
 @dataclass

@@ -445,6 +445,13 @@ class User(Base):
     storefront_hours: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # How many bookings the business can serve at the same time (chairs, staff, rooms).
     booking_capacity: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    # Appointment (time-slot booking) policy: reminders, self-service reschedule window and
+    # the cancellation terms shown to customers before they book.
+    appt_reminders_enabled: Mapped[bool] = mapped_column(default=True, server_default="true", nullable=False)
+    reschedule_cutoff_hours: Mapped[int] = mapped_column(Integer, default=24, server_default="24", nullable=False)
+    max_reschedules: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    cancellation_policy: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    cancel_keeps_deposit: Mapped[bool] = mapped_column(default=True, server_default="true", nullable=False)
     # Single editable promo/announcement banner shown atop the store.
     storefront_announcement: Mapped[str | None] = mapped_column(String(200), nullable=True)
     # Link-in-bio social/contact links, validated by app.services.storefront_links.
@@ -857,6 +864,9 @@ class StorefrontRequest(Base):
     merchant_reminded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     # WhatsApp chat the buyer linked by messaging their tracking code; updates use the free 24-hour window.
     whatsapp_updates_to: Mapped[str | None] = mapped_column(String(20))
+    # The invoice the seller reviews and issues: {"amount", "lines"}. A draft costs nothing; the fee is
+    # charged when it's issued. Cleared when the request is invoiced, declined or expires.
+    draft_invoice: Mapped[dict | None] = mapped_column(JSON)
     # "store": the buyer asked through the storefront; "seller": logged by the business from a DM or call.
     source: Mapped[str] = mapped_column(String(10), default="store", server_default="store")
     notes: Mapped[str | None] = mapped_column(String(500))
@@ -869,6 +879,17 @@ class StorefrontRequest(Base):
     rider_lat: Mapped[float | None] = mapped_column(Float)
     rider_lng: Mapped[float | None] = mapped_column(Float)
     rider_located_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Appointment reminders for slot bookings; each sent-at is claimed atomically before sending.
+    appt_day_before_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    appt_soon_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    appt_seller_alerted_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    appt_confirmed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    appt_cancelled_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Seller marked the customer as not turning up; the deposit follows the cancellation policy.
+    appt_no_show_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    appt_reschedule_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    rebook_nudge_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    rebook_opt_out: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
 
     # Set when a repeat order created this request; one request per repeat per run date.
     repeat_order_id: Mapped[int | None] = mapped_column(
@@ -1266,6 +1287,8 @@ class SocialPost(Base):
 from app.models import (  # noqa: E402,F401
     group_order_models,
     integrity_models,
+    job_models,
+    ops_models,
     repeat_models,
     stay_models,
     ticket_models,

@@ -21,20 +21,28 @@ from app.api.routes_admin_integrity import router as admin_integrity_router
 from app.api.routes_admin_share import router as admin_share_router
 from app.api.routes_ai import router as ai_router
 from app.api.routes_analytics import router as analytics_router
+from app.api.routes_appointments import public_router as appointments_public_router
+from app.api.routes_appointments import router as appointments_router
 from app.api.routes_auth import router as auth_router
 from app.api.routes_expense import router as expense_router
 from app.api.routes_expense_verification import router as expense_verification_router
 from app.api.routes_group_orders import public_router as group_orders_public_router
 from app.api.routes_group_orders import router as group_orders_router
 from app.api.routes_health import router as health_router
+from app.api.routes_hotel import public_router as hotel_public_router
+from app.api.routes_hotel import router as hotel_router
 from app.api.routes_inventory import router as inventory_router
 from app.api.routes_invoice import router as invoice_router
 from app.api.routes_invoice_interpretation import router as invoice_interpretation_router
 from app.api.routes_invoice_public import router as invoice_public_router
+from app.api.routes_jobs import public_router as jobs_public_router
+from app.api.routes_jobs import quotes_router
+from app.api.routes_jobs import router as jobs_router
 from app.api.routes_merchant_verification import router as merchant_verification_router
 from app.api.routes_metrics import router as metrics_router
 from app.api.routes_oauth import router as oauth_router
 from app.api.routes_ocr import router as ocr_router
+from app.api.routes_ops import router as ops_router
 from app.api.routes_order_costs import router as order_costs_router
 from app.api.routes_order_ops import public_router as order_ops_public_router
 from app.api.routes_order_ops import router as order_ops_router
@@ -280,11 +288,19 @@ def create_app() -> FastAPI:
     app.include_router(order_ops_public_router, prefix="/public", tags=["orders"])
     app.include_router(repeat_orders_router, prefix="/inventory", tags=["orders"])
     app.include_router(repeat_orders_public_router, prefix="/public", tags=["orders"])
+    app.include_router(appointments_router, prefix="/inventory", tags=["appointments"])
+    app.include_router(appointments_public_router, prefix="/public", tags=["appointments"])
+    app.include_router(ops_router)
     app.include_router(team_router, tags=["team"])
     app.include_router(tickets_router)
     app.include_router(tickets_public_router)
     app.include_router(stays_router)
     app.include_router(stays_public_router)
+    app.include_router(hotel_router)
+    app.include_router(hotel_public_router)
+    app.include_router(jobs_router)
+    app.include_router(quotes_router)
+    app.include_router(jobs_public_router)
     app.include_router(group_orders_router)
     app.include_router(group_orders_public_router)
     app.include_router(support_router, tags=["support"])

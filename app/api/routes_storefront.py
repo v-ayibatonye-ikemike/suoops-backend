@@ -21,7 +21,7 @@ from urllib.parse import quote_plus
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_data_owner_id
@@ -32,8 +32,9 @@ from app.db.session import get_db
 from app.models import models
 from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
+from app.models.ops_models import DeliveryCash
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
-from app.services import order_ops
+from app.services import appointments, cod, order_ops
 from app.services import storefront_orders as orders
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
@@ -156,6 +157,12 @@ class StorefrontUpdateIn(BaseModel):
     # default — see User.social_promotion_opt_in.
     social_promotion_opt_in: bool | None = None
     booking_capacity: int | None = Field(default=None, ge=1, le=50)
+    # Appointment policy for time-slot bookings (see app.services.appointments).
+    appt_reminders_enabled: bool | None = None
+    reschedule_cutoff_hours: int | None = Field(default=None, ge=0, le=168)
+    max_reschedules: int | None = Field(default=None, ge=0, le=5)
+    cancellation_policy: str | None = Field(default=None, max_length=500)
+    cancel_keeps_deposit: bool | None = None
     # Link-in-bio social/contact links; replaces the saved set when provided.
     links: StorefrontLinksIn | None = None
 
@@ -184,6 +191,11 @@ class StorefrontOut(BaseModel):
     social_promotion_opt_in: bool = False
     booking_capacity: int = 1
     links: dict = Field(default_factory=dict)
+    appt_reminders_enabled: bool = True
+    reschedule_cutoff_hours: int = 24
+    max_reschedules: int = 1
+    cancellation_policy: str | None = None
+    cancel_keeps_deposit: bool = True
 
 
 def _storefront_out(db: Session, user) -> StorefrontOut:
@@ -212,6 +224,11 @@ def _storefront_out(db: Session, user) -> StorefrontOut:
         social_promotion_opt_in=bool(user.social_promotion_opt_in),
         booking_capacity=user.booking_capacity or 1,
         links=stored_links(user.storefront_links),
+        appt_reminders_enabled=bool(user.appt_reminders_enabled),
+        reschedule_cutoff_hours=user.reschedule_cutoff_hours,
+        max_reschedules=user.max_reschedules,
+        cancellation_policy=user.cancellation_policy,
+        cancel_keeps_deposit=bool(user.cancel_keeps_deposit),
     )
 
 
@@ -277,7 +294,7 @@ class StoreRequestIn(StoreCart):
     delivery_address: str | None = Field(default=None, min_length=4, max_length=200)
     reference_photo: str | None = Field(default=None, max_length=600_000)
     customer_phone: str | None = Field(default=None, max_length=24)
-    expected_total_kobo: int = Field(gt=0)
+    expected_total_kobo: int = Field(ge=0)  # 0 only for free event registrations
     fulfilment_method: Literal["pickup", "delivery"] | None = None
     needed_by: datetime | None = None
 
@@ -453,6 +470,11 @@ def _apply_storefront_profile(db: Session, user, payload: StorefrontUpdateIn) ->
         user.social_promotion_opt_in = payload.social_promotion_opt_in
     if payload.booking_capacity is not None:
         user.booking_capacity = payload.booking_capacity
+    for field in ("appt_reminders_enabled", "reschedule_cutoff_hours", "max_reschedules", "cancel_keeps_deposit"):
+        if getattr(payload, field) is not None:
+            setattr(user, field, getattr(payload, field))
+    if payload.cancellation_policy is not None:
+        user.cancellation_policy = payload.cancellation_policy.strip() or None
     if payload.links is not None:
         try:
             user.storefront_links = clean_links(payload.links.model_dump())
@@ -1180,6 +1202,8 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
             ),
         },
         "hours": owner.storefront_hours,
+        # Booking terms shown before a customer books a time slot (FCCPC: state charges upfront).
+        "booking_policy": appointments.policy(owner),
         "open_now": is_open,
         "open_from": open_from,
         "open_to": open_to,
@@ -1602,7 +1626,7 @@ def _price_cart(
         )
         total += price * item.quantity
 
-    if total <= 0:
+    if total < 0 or (total == 0 and not free_tickets(db, total, pmap)):
         raise HTTPException(status_code=400, detail="Order total must be greater than zero.")
 
     # Automatic packaging fee: ONE flat pack per order. If the cart contains any
@@ -1723,9 +1747,16 @@ def request_store_invoice(
     from app.utils.feature_gate import MIN_SALE_NAIRA
 
     owner = _lookup_store(db, slug, lock=True)
-    if owner.online_payments_active:
+    # Free registrations are invoiced here even at stores with online checkout.
+    if owner.online_payments_active and payload.expected_total_kobo != 0:
         raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
     lines, total, products = _price_cart(db, owner, payload, has_photo=bool(payload.reference_photo))
+    if free_tickets(db, total, products):
+        if payload.expected_total_kobo != 0:
+            raise HTTPException(409, "Prices changed. Refresh the store and review your items.")
+        return _register_free(db, owner, payload, lines)
+    if owner.online_payments_active:
+        raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
     is_stay = any(p.fulfilment_type == "stay" for p in products.values())
     if is_stay and payload.needed_by:
         raise HTTPException(422, "Stays use check-in and check-out dates, not a time.")
@@ -1774,6 +1805,7 @@ def request_store_invoice(
         # Stored in UTC: every reader treats a time without an offset as UTC.
         needed_by=payload.needed_by.astimezone(timezone.utc) if payload.needed_by else None,
         tracking_token=orders.new_token(), duration_minutes=booking_minutes or None,
+        draft_invoice=orders.draft_invoice(snapshot, total),
     )
     db.add(entry)
     db.flush()
@@ -1818,6 +1850,83 @@ def request_store_invoice(
         )
     db.commit()
     return {"received": True, "tracking_url": url, **({"repeat_url": repeat_link} if repeat_link else {})}
+
+
+def free_tickets(db: Session, total: Decimal, products: dict[int, Product]) -> bool:
+    """A ₦0 cart of event tickets: a free registration, invoiced at ₦0 on the organiser's wallet fee."""
+    from app.services import tickets
+
+    return total == 0 and bool(products) and set(products) <= set(tickets.events_for_products(db, products))
+
+
+FREE_REGISTRATION_PAUSED = (
+    "Registration is paused for now. {store} has been told; please try again later."
+)
+
+
+def _register_free(db: Session, owner: models.User, payload: StoreRequestIn, lines: list[dict]) -> dict:
+    """Free tickets still go through an invoice: a ₦0 invoice to the attendee, settled at once.
+
+    The organiser's wallet pays the minimum invoice fee when it is created; the paid
+    invoice issues the tickets and sends the attendee their receipt and tickets.
+    """
+    from app.core.exceptions import InvoiceBalanceExhaustedError
+    from app.services.invoice_service import build_invoice_service
+
+    store_name = owner.business_name or owner.name or "The organiser"
+    email = (payload.customer_email or "").lower() or None
+    from sqlalchemy import or_
+
+    phones = [c for c in (payload.customer_phone, (payload.customer_phone or "").lstrip("+") or None) if c]
+    same_attendee = [models.Customer.phone.in_(phones)] if phones else []
+    if email:
+        same_attendee.append(func.lower(models.Customer.email) == email)
+    already = (
+        db.query(models.Invoice.invoice_id)
+        .join(models.Customer, models.Customer.id == models.Invoice.customer_id)
+        .join(models.InvoiceLine, models.InvoiceLine.invoice_id == models.Invoice.id)
+        .filter(
+            models.Invoice.issuer_id == owner.id, models.Invoice.invoice_type == "revenue",
+            models.Invoice.status == "paid", models.Invoice.amount == 0,
+            models.InvoiceLine.product_id.in_([line["product_id"] for line in lines]),
+            or_(*same_attendee),
+        )
+        .first()
+    )
+    if already:
+        raise HTTPException(409, "You're already registered. Your tickets were sent with your receipt.")
+    svc = build_invoice_service(db, owner.id)
+    try:
+        invoice = svc.create_invoice(issuer_id=owner.id, data={
+            "invoice_type": "revenue", "customer_name": payload.customer_name,
+            "customer_phone": payload.customer_phone or None, "customer_email": payload.customer_email,
+            "amount": Decimal("0"), "below_minimum_sale": True, "queue_whatsapp_delivery": False,
+            "lines": [{**line, "unit_price": Decimal("0")} for line in lines],
+        })
+    except InvoiceBalanceExhaustedError:
+        db.rollback()
+        _report_paused_registration(owner)
+        raise HTTPException(409, FREE_REGISTRATION_PAUSED.format(store=store_name)) from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    svc.update_status(owner.id, invoice.invoice_id, "paid")
+    return {"received": True, "registered": True, "invoice_id": invoice.invoice_id}
+
+
+def _report_paused_registration(owner: models.User) -> None:
+    """Tell the organiser (at most every 6 hours) that an empty wallet is turning attendees away."""
+    try:
+        from app.db.redis_client import get_redis_client
+
+        if not get_redis_client().set(f"tickets:free-paused:{owner.id}", "1", nx=True, ex=6 * 3600):
+            return
+    except Exception:  # noqa: BLE001 - fail open: telling the organiser matters more than a duplicate
+        pass
+    orders.notify_seller(
+        owner.email, owner.phone if owner.phone_verified else None, "Top up to keep free registrations open",
+        "Someone tried to register for your free event, but your wallet can't cover the ₦50 invoice fee. "
+        f"Top up your wallet so registrations can continue:\n{settings.FRONTEND_URL.rstrip('/')}/dashboard/billing",
+    )
 
 
 @public_router.get("/store/{slug}/slots")
@@ -1869,6 +1978,10 @@ def list_store_requests(
         query.add_columns(pending.reference_photo.is_not(None))
         .order_by(pending.id.desc()).offset(offset).limit(limit).all()
     )
+    from app.models.stay_models import StayBooking
+    from app.utils.feature_gate import paid_this_month
+
+    paid_count = paid_this_month(db, data_owner_id) if rows else 0
     from app.services import repeat_orders
 
     product_ids = {line.get("product_id") for row, _ in rows for line in row.lines or []} - {None}
@@ -1876,31 +1989,72 @@ def list_store_requests(
         p.id: p for p in db.query(Product).filter(Product.user_id == data_owner_id, Product.id.in_(product_ids))
     } if product_ids else {}
     repeats = repeat_orders.brief_map(db, data_owner_id, [row for row, _ in rows])
+    stay_ids = {request_id for (request_id,) in db.query(StayBooking.request_id).filter(
+        StayBooking.request_id.in_([row.id for row, _ in rows]),
+    )} if rows else set()
     return {
         "total": query.count(),
         "items": [
-            {
-                "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
-                # Contact details and the full address appear once the seller invoices.
-                "customer_name": row.customer_name, "customer_phone": None, "customer_email": None,
-                "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
-                "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
-                "fulfilment_method": row.fulfilment_method,
-                "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
-                "has_photo": has_photo,
-                "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
-                **order_ops.inbox_extras(row),
-                # Prefill for "Ask for a deposit first" from each item's deposit percent.
-                "suggested_deposit": _str_or_none(suggested_deposit(row.lines or [], product_map)),
-                "repeat": repeats.get(row.id),
-            }
+            _inbox_item(row, has_photo, paid_count, row.id in stay_ids, product_map, repeats.get(row.id))
             for row, has_photo in rows
         ],
     }
 
 
+def _inbox_item(
+    row: models.StorefrontRequest, has_photo: bool, paid_count: int, is_stay: bool,
+    product_map: dict[int, Product], repeat: dict | None,
+) -> dict:
+    from app.services.stays import STAY_HOLD
+
+    return {
+        "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
+        # Contact details and the full address appear once the seller invoices.
+        "customer_name": row.customer_name, "customer_phone": None, "customer_email": None,
+        "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
+        "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
+        "fulfilment_method": row.fulfilment_method,
+        "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
+        "has_photo": has_photo,
+        "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
+        "draft_invoice": orders.draft_out(row, paid_count),
+        "expires_at": _iso(row.created_at + (STAY_HOLD if is_stay else orders.REQUEST_TTL)),
+        **order_ops.inbox_extras(row),
+        # Prefill for "Ask for a deposit first" from each item's deposit percent.
+        "suggested_deposit": _str_or_none(suggested_deposit(row.lines or [], product_map)),
+        "repeat": repeat,
+    }
+
+
 def _str_or_none(value) -> str | None:
     return None if value is None else str(value)
+
+
+@router.get("/storefront/requests/{request_id:int}")
+def get_store_request(
+    request_id: int, response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """One pending request, as in the inbox, so it can be invoiced from elsewhere (e.g. the board)."""
+    response.headers["Cache-Control"] = "private, no-store"
+    row = db.query(models.StorefrontRequest).filter_by(
+        id=request_id, user_id=data_owner_id, status="pending",
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Order request not found. It may already be invoiced.")
+    from app.models.stay_models import StayBooking
+    from app.services import repeat_orders
+    from app.utils.feature_gate import paid_this_month
+
+    is_stay = db.query(StayBooking.id).filter(StayBooking.request_id == row.id).first() is not None
+    product_ids = {line.get("product_id") for line in row.lines or []} - {None}
+    product_map = {
+        p.id: p for p in db.query(Product).filter(Product.user_id == data_owner_id, Product.id.in_(product_ids))
+    } if product_ids else {}
+    return _inbox_item(
+        row, row.reference_photo is not None, paid_this_month(db, data_owner_id), is_stay,
+        product_map, repeat_orders.brief_map(db, data_owner_id, [row]).get(row.id),
+    )
 
 
 def _delivery_area(address: str | None) -> str | None:
@@ -1937,9 +2091,8 @@ def dismiss_store_request(
     if row is None:
         raise HTTPException(404, "Order request not found.")
     email, phones = row.customer_email, orders.buyer_phones(row)
-    # Declined requests keep only what the buyer's tracking page shows.
-    row.status = "declined"
-    row.customer_phone = row.customer_email = row.delivery_address = row.reference_photo = None
+    # Declining deletes the draft invoice (no fee) and keeps only what the tracking page shows.
+    orders.close_request(row, "declined")
     if row.repeat_order_id is not None:
         from app.services import repeat_orders
 
@@ -1951,6 +2104,39 @@ def dismiss_store_request(
         orders.tracking_url(row.tracking_token), phones,
     )
     db.commit()
+
+
+class IssueDraftIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # The fee the seller saw on the review screen; issuing refuses if it changed since.
+    expected_fee_kobo: int | None = Field(default=None, ge=0)
+
+
+@router.post("/storefront/requests/{request_id}/issue")
+async def issue_draft_invoice(
+    request_id: int, payload: IssueDraftIn, request: Request, background_tasks: BackgroundTasks,
+    current_user_id: Annotated[int, Depends(get_current_user_id)],
+    data_owner_id: Annotated[int, Depends(get_data_owner_id)], db: Annotated[Session, Depends(get_db)],
+):
+    """Issue a request's draft invoice as-is and send it to the buyer. The fee is charged now."""
+    from app.api.routes_invoice import create_invoice
+    from app.models import schemas
+    from app.utils.feature_gate import paid_this_month
+
+    row = db.query(models.StorefrontRequest).filter_by(id=request_id, user_id=data_owner_id).one_or_none()
+    if row is None or row.status != "pending" or not row.draft_invoice:
+        raise HTTPException(404, "This order request is no longer available. Refresh your orders.")
+    draft = orders.draft_out(row, paid_this_month(db, data_owner_id))
+    if payload.expected_fee_kobo is not None and payload.expected_fee_kobo != draft["fee_kobo"]:
+        raise HTTPException(409, "The invoice fee changed. Review the draft again before sending it.")
+    data = schemas.InvoiceCreate(
+        invoice_type="revenue", currency="NGN", storefront_request_id=row.id, customer_name=row.customer_name,
+        amount=Decimal(row.draft_invoice["amount"]), lines=row.draft_invoice["lines"],
+    )
+    return await create_invoice(
+        data=data, request=request, background_tasks=background_tasks,
+        current_user_id=current_user_id, data_owner_id=data_owner_id, db=db,
+    )
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -1966,21 +2152,27 @@ def _active_orders(db: Session, owner_id: int):
         .filter(
             req.user_id == owner_id, req.status == "invoiced", models.Invoice.status != "cancelled",
             func.coalesce(req.fulfilment_status, "") != "completed",
+            # A booking the customer cancelled stays listed (marked cancelled) until its time passes.
+            or_(func.coalesce(req.fulfilment_status, "") != "cancelled", req.needed_by > models.utcnow()),
         )
     )
 
 
-def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
+def _order_out(
+    row: models.StorefrontRequest, invoice: models.Invoice | None, cash: DeliveryCash | None = None,
+) -> dict:
+    # ``invoice`` is None only for merchant (dispatch) jobs, whose fee is billed on the merchant's invoice.
     current = orders.stage(row, invoice)
+    cod_pending = cash is not None and cash.cod_amount is not None and cash.collected_at is None
     return {
         "id": row.id, "customer_name": row.customer_name, "customer_phone": row.customer_phone,
         "customer_email": row.customer_email,
-        "delivery_address": invoice.storefront_delivery_address or row.delivery_address,
+        "delivery_address": getattr(invoice, "storefront_delivery_address", None) or row.delivery_address,
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "duration_minutes": row.duration_minutes,
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
-        "invoice_id": invoice.invoice_id, "invoice_status": invoice.status,
-        "amount": str(row.order_total if row.deposit_amount is not None else invoice.amount),
+        "invoice_id": getattr(invoice, "invoice_id", None), "invoice_status": getattr(invoice, "status", None),
+        "amount": str(row.order_total if row.deposit_amount is not None else getattr(invoice, "amount", row.amount)),
         "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
         "balance_due": None if row.deposit_amount is None or orders.fully_paid(row, invoice)
         else str(row.order_total - row.deposit_amount),
@@ -1995,7 +2187,10 @@ def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
             {"status": status, "label": orders.label(status, row.fulfilment_method)}
             for status in orders.next_statuses(row, invoice)
         ],
+        # Cash on delivery the rider hasn't confirmed collecting yet (a heads-up, not a block).
+        "cod_pending": cod_pending, "cod_amount": str(cash.cod_amount) if cod_pending else None,
         **order_ops.seller_extras(row),
+        "appointment": appointments.seller_view(row, invoice),
     }
 
 
@@ -2009,7 +2204,9 @@ def list_active_orders(
     req = models.StorefrontRequest
     query = _active_orders(db, data_owner_id)
     rows = query.order_by(req.needed_by.is_(None), req.needed_by, req.id).offset(offset).limit(limit).all()
-    return {"total": query.count(), "items": [_order_out(row, invoice) for row, invoice in rows]}
+    ids = [row.id for row, _ in rows]
+    cash = {c.request_id: c for c in db.query(DeliveryCash).filter(DeliveryCash.request_id.in_(ids))} if ids else {}
+    return {"total": query.count(), "items": [_order_out(row, invoice, cash.get(row.id)) for row, invoice in rows]}
 
 
 @router.get("/storefront/requests/schedule")
@@ -2026,6 +2223,8 @@ def order_schedule(
     req = models.StorefrontRequest
     days: dict = {}
     for row, _invoice in _active_orders(db, data_owner_id).filter(req.needed_by.isnot(None)).limit(500):
+        if row.fulfilment_status == "cancelled":
+            continue
         due = row.needed_by if row.needed_by.tzinfo else row.needed_by.replace(tzinfo=timezone.utc)
         day = due.astimezone(lagos).date()
         if (day - today).days > 14:
@@ -2060,7 +2259,13 @@ def update_order_progress(
         raise HTTPException(404, "Order not found.")
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     if payload.status not in orders.next_statuses(row, invoice):
+        if row.deposit_amount is not None and orders.balance_invoice(row) is None and payload.status != "preparing":
+            raise HTTPException(409, "Send the balance invoice before you hand over this order.")
         raise HTTPException(409, "This order can't move to that step. Refresh your orders.")
+    if payload.status in ("out_for_delivery", "completed"):
+        blocked = cod.dispatch_block(db, row)
+        if blocked:
+            raise HTTPException(409, blocked)
     row.fulfilment_status = payload.status
     row.fulfilment_updated_at = models.utcnow()
     if payload.status == "completed":
@@ -2078,7 +2283,7 @@ def update_order_progress(
         orders.buyer_phones(row),
     )
     db.commit()
-    return _order_out(row, invoice)
+    return _order_out(row, invoice, cod.cash_for(db, row))
 
 
 def _asset_bytes(url: str | None) -> bytes | None:
@@ -2245,18 +2450,30 @@ def track_order(
     current = orders.stage(row, invoice)
     due = orders.payable(row, invoice)
     settled = orders.balance_invoice(row) or invoice
+    cash = cod.cash_for(db, row) if row.fulfilment_method == "delivery" else None
+    cod_amount = cash.cod_amount if cash is not None and cash.cod_amount is not None else None
+    merchant_job = orders.is_merchant_job(row)
+    if merchant_job:
+        # The receiver never sees the dispatch fee the merchant pays: only what they hand the rider.
+        amount = str(cod.money(cod_amount)) if cod_amount else "0.00"
+    else:
+        amount = str(row.order_total or (invoice.amount if invoice else row.amount))
     return {
         "store": {
             "name": owner.business_name or owner.name, "slug": owner.storefront_slug,
             "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL), "whatsapp_url": _wa_url(owner),
         },
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
-        "steps": [] if current in ("declined", "cancelled") else orders.steps(row, invoice),
+        "steps": [] if current in ("declined", "cancelled", "no_show") else orders.steps(row, invoice),
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "duration_minutes": row.duration_minutes,
         "created_at": _iso(row.created_at), "updated_at": _iso(row.fulfilment_updated_at),
-        "amount": str(row.order_total or (invoice.amount if invoice else row.amount)),
+        "amount": amount,
         "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
+        "merchant_job": merchant_job,
+        "cod_amount": (str(cod.money(cod_amount)) if cod_amount and (cash.collected_at is None or merchant_job)
+                       else None),
+        "already_paid": merchant_job and not cod_amount,
         "lines": [
             {"description": line["description"], "quantity": line["quantity"], "product_id": line.get("product_id"),
              **_line_choices(line)}
@@ -2266,6 +2483,8 @@ def track_order(
         "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}" if due else None,
         "payment_confirmation": payment_confirmation(settled, db) if settled else None,
         "stay": _tracking_stay(db, row, invoice),
+        "appointment": appointments.customer_view(row, invoice, owner, datetime.now(timezone.utc)),
+        "rebook_opt_out": bool(row.rebook_opt_out),
         **order_ops.tracking_extras(row),
     }
 
@@ -2402,6 +2621,8 @@ async def create_store_order(
     # inflated by our fee. Buyer's total charge = goods + service fee + delivery.
     from app.utils.feature_gate import MIN_SALE_NAIRA, platform_fee_kobo
 
+    if free_tickets(db, total, pmap):
+        raise HTTPException(409, "These tickets are free. Register for them instead of checking out.")
     if total < MIN_SALE_NAIRA:
         raise HTTPException(status_code=422, detail=f"Minimum order before fees and delivery is ₦{MIN_SALE_NAIRA}.")
     service_fee_kobo = platform_fee_kobo(total)

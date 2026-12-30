@@ -238,6 +238,8 @@ class ProductCreate(ItemOptionsIn, StayFieldsIn):
     fulfilment_type: Literal["physical", "service", "digital", "stay"] = "physical"
     # Bookable services: minutes one booking takes (defaults to 60).
     duration_minutes: int | None = Field(None, ge=15, le=720)
+    # Bookable services: remind the customer to rebook this many weeks later (None = off).
+    rebook_after_weeks: int | None = Field(None, ge=1, le=52)
 
     # Media
     image_url: str | None = None
@@ -271,6 +273,8 @@ class ProductUpdate(ItemOptionsIn, StayFieldsIn):
     is_active: bool | None = None
     fulfilment_type: Literal["physical", "service", "digital", "stay"] | None = None
     duration_minutes: int | None = Field(None, ge=15, le=720)
+    # Bookable services: remind the customer to rebook this many weeks later (None = off).
+    rebook_after_weeks: int | None = Field(None, ge=1, le=52)
     image_url: str | None = None
     # Opt out of the storefront-wide social promotion opt-in for this one item.
     exclude_from_social: bool | None = None
@@ -303,6 +307,7 @@ class ProductOut(BaseModel):
     track_stock: bool = True
     fulfilment_type: str = "physical"
     duration_minutes: int | None = None
+    rebook_after_weeks: int | None = None
     exclude_from_social: bool = False
     # Stay units only (fulfilment_type "stay"); None otherwise.
     units_available: int | None = None
@@ -367,6 +372,14 @@ class StockAdjustmentCreate(BaseModel):
     def quantity_not_zero(cls, v: int) -> int:
         if v == 0:
             raise ValueError("Quantity cannot be zero")
+        return v
+
+    @field_validator("movement_type")
+    @classmethod
+    def no_manual_sales(cls, v: str) -> str:
+        # Sales leave stock only through a paid invoice, so every sale carries the invoice fee.
+        if v == "sale":
+            raise ValueError("Sales reduce stock when their invoice is paid. Create an invoice or record a quick sale.")
         return v
 
 

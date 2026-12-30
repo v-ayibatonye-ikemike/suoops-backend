@@ -1,11 +1,10 @@
 """Inline edit by reply.
 
 When a user replies to a bot message with an edit command like
-"make it 5000" or "change amount to 8,000", we update their most
-recent *pending* invoice in place.  This is intentionally
-conservative — we only allow edits while the invoice is still
-``pending`` and was created within the last 30 minutes, and we only
-support amount tweaks for now (the most common slip).
+"make it 5000" or "change amount to 8,000" about their most recent
+*pending* invoice (created within the last 30 minutes), we explain that
+issued invoices can't change: the fee was charged on the issued amount.
+Corrections happen on the draft, before the invoice is created.
 """
 
 from __future__ import annotations
@@ -15,7 +14,6 @@ import re
 from datetime import datetime, timedelta, timezone
 
 from app.models import models
-from app.utils.currency_fmt import fmt_money
 
 logger = logging.getLogger(__name__)
 
@@ -88,56 +86,13 @@ def try_handle_inline_edit(
         # Nothing recent to edit; let the normal flow handle the text.
         return False
 
-    if getattr(invoice, "online_fee_kobo", None) is not None:
-        client.send_text(sender, "Online invoice amounts are fixed. Cancel the unpaid invoice and create a new one.")
-        return True
-    from app.utils.feature_gate import MIN_SALE_NAIRA
-
-    if new_amount < MIN_SALE_NAIRA:
-        client.send_text(sender, f"Minimum invoice amount is ₦{MIN_SALE_NAIRA}.")
-        return True
-    old_amount = float(invoice.amount or 0)
-    if abs(old_amount - new_amount) < 0.01:
-        client.send_text(
-            sender,
-            f"That's already the amount on {invoice.invoice_id}. No change made.",
-        )
-        return True
-
-    try:
-        invoice.amount = new_amount
-        # Keep totals consistent if the invoice tracks them separately.
-        for attr in ("total", "subtotal", "amount_due"):
-            if hasattr(invoice, attr) and getattr(invoice, attr) is not None:
-                try:
-                    setattr(invoice, attr, new_amount)
-                except Exception:  # noqa: BLE001
-                    pass
-        db.add(invoice)
-        db.commit()
-        db.refresh(invoice)
-    except Exception:  # noqa: BLE001
-        logger.exception("inline edit failed for invoice %s", invoice.invoice_id)
-        try:
-            db.rollback()
-        except Exception:  # noqa: BLE001
-            pass
-        return False
-
-    currency = getattr(invoice, "currency", None) or "NGN"
-    try:
-        old_str = fmt_money(old_amount, currency, convert=False)
-        new_str = fmt_money(new_amount, currency, convert=False)
-    except Exception:  # noqa: BLE001
-        old_str, new_str = f"{old_amount:,.0f}", f"{new_amount:,.0f}"
-
+    # An issued invoice is final: its fee was charged on this amount and the buyer already has it.
+    # Changing the amount would let a seller collect more than the fee was charged on.
     client.send_text(
         sender,
-        (
-            f"✏️ Updated *{invoice.invoice_id}*\n"
-            f"Amount: {old_str} → *{new_str}*\n\n"
-            "Reply *undo* within 5 min to revert."
-        ),
+        f"{invoice.invoice_id} is already issued, so its amount can't change. "
+        "Cancel it and send a new invoice with the right amount. "
+        "The fee for an issued invoice isn't refunded, so check the draft before you send.",
     )
     return True
 

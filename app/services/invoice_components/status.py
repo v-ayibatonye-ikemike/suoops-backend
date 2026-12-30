@@ -180,6 +180,7 @@ class InvoiceStatusMixin:
                     raise ValueError("Checkout is unresolved. Contact support before cancelling.")
                 if escrow:
                     escrow.status = "canceled"
+                self._charge_issued_online_invoice(invoice)
                 invoice.pdf_url = None
             elif status != "paid" or not via_online:
                 raise ValueError("Only a verified online payment can settle this invoice.")
@@ -242,24 +243,16 @@ class InvoiceStatusMixin:
                 invoice_id, issuer_id, updated_by_user_id,
             )
 
-        # Offline settlement of an online-only invoice consumes a pack. The
-        # business either earns us a commission (paid online via webhook,
-        # via_online=True) or pays for a pack (marking it paid manually). This
-        # Offline settlement of an online-only invoice consumes a pack. The
-        # business either earns us a commission (paid online via webhook,
-        # via_online=True) or pays for a pack (marking it paid manually). This
-        # closes the "free invoice + bypass the commission" loophole.
-        #
-        # EXCEPTION: an invoice already in `awaiting_confirmation` got there via
-        # the customer's on-platform bank-transfer button, which is ONLY shown
-        # for NON online-only invoices. So it was genuinely a bank-transfer
-        # invoice when the customer paid — confirming it must follow the normal
-        # (no wallet charge) path even if the business enabled online payments
-        # afterward. Otherwise the business gets stuck unable to confirm a real
-        # bank transfer because their wallet is empty.
+        # Offline settlement of an online-only (storefront checkout) invoice is
+        # charged to the wallet: the business either earns us the commission
+        # online (via_online=True) or pays it when marking the order paid. The
+        # charge is the fee locked at checkout (never less than the manual fee),
+        # so settling off-platform is never cheaper than paying online. Buyers
+        # can't use "I've paid" on these invoices, so there's no
+        # awaiting_confirmation bypass.
         if (
             status == "paid"
-            and previous_status not in ("paid", "awaiting_confirmation")
+            and previous_status != "paid"
             and not via_online
             and is_online_only(
                 invoice.issuer,
@@ -267,10 +260,17 @@ class InvoiceStatusMixin:
                 channel=invoice.channel,
             )
         ):
-            self.enforce_quota(issuer_id, "revenue", amount=invoice.amount)
-            self.deduct_invoice_balance(
-                issuer_id, amount=invoice.amount, reference=invoice.invoice_id, kind="invoice_fee_on_confirm",
+            from app.utils.feature_gate import paid_this_month, platform_fee_kobo
+
+            fee = max(
+                int(invoice.platform_fee_kobo or 0),
+                platform_fee_kobo(invoice.amount, channel="manual", paid_count=paid_this_month(self.db, issuer_id)),
             )
+            self.enforce_quota(issuer_id, "revenue", fee_kobo=fee)
+            self.deduct_invoice_balance(
+                issuer_id, reference=invoice.invoice_id, kind="invoice_fee_on_confirm", fee_kobo=fee, commit=False,
+            )
+            invoice.platform_fee_kobo = fee
 
         invoice.status = status
 
@@ -305,6 +305,40 @@ class InvoiceStatusMixin:
             self.cache.invalidate_user_invoices(issuer_id)
 
         return self.get_invoice(issuer_id, invoice_id)
+
+    def _charge_issued_online_invoice(self, invoice: models.Invoice) -> None:
+        """Cancelling an issued online invoice still costs its fee.
+
+        Manual invoices pay at issue; an online invoice pays its commission when the buyer
+        pays online. Without this charge an online invoice could be issued, settled off the
+        platform and then cancelled for free. It costs the manual invoice fee, or the full
+        online fee once the order has been handed over.
+        """
+        from app.utils.feature_gate import paid_this_month, platform_fee_kobo
+
+        if invoice.invoice_type != "revenue" or invoice.platform_fee_kobo:
+            return
+        paid_count = paid_this_month(self.db, invoice.issuer_id)
+        fee = platform_fee_kobo(invoice.amount, channel="manual", paid_count=paid_count)
+        handed_over = self.db.query(models.StorefrontRequest.id).filter(
+            or_(
+                models.StorefrontRequest.invoice_id == invoice.id,
+                models.StorefrontRequest.balance_invoice_id == invoice.id,
+            ),
+            models.StorefrontRequest.fulfilment_status.in_(("ready", "out_for_delivery", "completed")),
+        ).first()
+        if handed_over:
+            fee = max(fee, int(invoice.online_fee_kobo or 0))
+        user = self.db.query(models.User).filter_by(id=invoice.issuer_id).with_for_update().one()
+        if self._wallet_kobo(user) < fee:
+            raise ValueError(
+                f"Cancelling an issued invoice still costs its ₦{fee / 100:,.0f} fee. "
+                "Top up your wallet to cancel it, or leave it open for the customer to pay."
+            )
+        self.deduct_invoice_balance(
+            invoice.issuer_id, reference=invoice.invoice_id, kind="invoice_fee_on_cancel", fee_kobo=fee, commit=False,
+        )
+        invoice.platform_fee_kobo = fee
 
     def _prepare_paid_sale(self, invoice: models.Invoice, updated_by_user_id: int) -> None:
         from app.models.inventory_models import Product
@@ -444,7 +478,10 @@ class InvoiceStatusMixin:
                 new_status="awaiting_confirmation",
             )
 
-        if invoice.legacy_bank_hidden or invoice.online_fee_kobo is not None or invoice.issuer.online_payments_active:
+        if (
+            invoice.legacy_bank_hidden or invoice.online_fee_kobo is not None
+            or invoice.issuer.online_payments_active or invoice.channel == "storefront"
+        ):
             raise ValueError("Only a verified online payment can settle this invoice.")
         from app.services import tickets
 

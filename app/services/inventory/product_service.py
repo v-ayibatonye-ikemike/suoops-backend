@@ -103,6 +103,7 @@ class ProductService(BaseInventoryService):
             track_stock=data.track_stock,
             fulfilment_type=data.fulfilment_type,
             duration_minutes=data.duration_minutes,
+            rebook_after_weeks=data.rebook_after_weeks if data.fulfilment_type == "service" else None,
             image_url=data.image_url,
         )
         if data.fulfilment_type != "stay":
@@ -302,6 +303,7 @@ def _apply_stay_defaults(product: Product, fields: dict) -> None:
         setattr(product, key, value)
     product.track_stock = False
     product.duration_minutes = None
+    product.rebook_after_weeks = None
     product.unit = "night"
     product.units_available = product.units_available or 1
     product.min_nights = product.min_nights or 1

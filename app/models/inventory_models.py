@@ -154,6 +154,8 @@ class Product(Base):
     )
     # Bookable services: how long one booking takes (None = the 60-minute default).
     duration_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Bookable services: nudge the customer to rebook this many weeks after the visit (None = off).
+    rebook_after_weeks: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Stays (fulfilment_type "stay"): selling_price is the nightly rate. Everything below
     # is unused for other products. stay_address / stay_directions are private: only
     # sent to a guest once their booking is paid.
