@@ -5,7 +5,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "20261230_menu_tools"
-down_revision = "20261230_options"
+down_revision = "20261230_invoice_referrals"
 branch_labels = None
 depends_on = None
 
