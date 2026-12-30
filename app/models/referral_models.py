@@ -257,6 +257,9 @@ class ReferralFeeEvent(Base):
     invoice_ref: Mapped[str] = mapped_column(String(64))
     fee_kobo: Mapped[int] = mapped_column(BigInteger)
     source: Mapped[str] = mapped_column(String(20))  # "wallet" | "online"
+    # Part of the fee paid with real money (promo wallet credit excluded); online fees are all real.
+    real_fee_kobo: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    reversed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[dt.datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, server_default=func.now()
     )

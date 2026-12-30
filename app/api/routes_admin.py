@@ -486,7 +486,7 @@ def credit_user_wallet(
 
     adjust(
         user, int(payload.amount_naira) * 100, "admin_credit",
-        note=(payload.reason or "")[:255] or None, admin_id=admin_user.id,
+        note=(payload.reason or "")[:255] or None, admin_id=admin_user.id, promo=True,
     )
     db.commit()
 
@@ -714,7 +714,7 @@ def get_referral_payouts(
     payout run). Returns payout bank details (falling back to the user's
     invoice bank account) so you can process payments.
     """
-    from app.models.referral_models import ReferralReward
+    from app.models.referral_models import ReferralReward, RewardStatus
     from app.services.referral_rewards import reward_amount_kobo
 
     log_audit_event("admin.referrals.payouts", user_id=admin_user.id, month=month, year=year)
@@ -753,6 +753,7 @@ def get_referral_payouts(
             ),
             ReferralReward.created_at >= start_date,
             ReferralReward.created_at < end_date,
+            ReferralReward.status != RewardStatus.EXPIRED,  # voided (e.g. refunded fee) or expired
         )
         .all()
     )
@@ -1043,6 +1044,7 @@ def list_influencers(
         ReferralCode,
         ReferralReward,
         ReferralType,
+        RewardStatus,
     )
 
     log_audit_event("admin.influencer.list", user_id=admin_user.id)
@@ -1104,7 +1106,9 @@ def list_influencers(
         from app.services.referral_rewards import reward_amount_kobo
 
         by_type: dict[str, int] = {}
-        for reward in db.query(ReferralReward).filter(ReferralReward.user_id == code.user_id).all():
+        for reward in db.query(ReferralReward).filter(
+            ReferralReward.user_id == code.user_id, ReferralReward.status != RewardStatus.EXPIRED,
+        ).all():
             by_type[reward.reward_type] = by_type.get(reward.reward_type, 0) + reward_amount_kobo(reward)
         total_commission = sum(by_type.values()) / 100
         activated_businesses = (

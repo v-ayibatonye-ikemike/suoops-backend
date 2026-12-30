@@ -230,3 +230,136 @@ def test_signup_bonus_credits_minimum_fee_per_bonus_invoice(db_session):
     assert referral is not None and referral.referrer_id == influencer.id
     db_session.refresh(newcomer)
     assert newcomer.wallet_balance_kobo == 10_000 + 3 * 5_000
+
+
+# ───────────────── Real money vs promo credit, reversal, reward-time checks ─────────────────
+
+
+def test_fees_paid_only_with_free_credit_earn_influencer_nothing(db_session):
+    referrer, referred, _ = _referral(db_session, influencer=True, bonus_invoices=3)
+    referred.wallet_balance_kobo = referred.wallet_promo_kobo = 25_000  # signup grant + bonus: all promo
+    db_session.commit()
+
+    for _ in range(5):
+        _invoice(db_session, referred)
+
+    db_session.refresh(referred)
+    assert referred.wallet_balance_kobo == 0 and referred.wallet_promo_kobo == 0
+    assert db_session.query(ReferralReward).count() == 0
+    assert db_session.query(Referral).one().activated_at is None
+    assert {e.real_fee_kobo for e in db_session.query(ReferralFeeEvent)} == {0}
+
+
+def test_promo_spent_first_and_fee_share_only_on_real_part(db_session):
+    referrer, referred, _ = _referral(db_session, influencer=True)
+    referred.wallet_balance_kobo, referred.wallet_promo_kobo = 50_000, 3_000
+    db_session.commit()
+
+    invoice = _invoice(db_session, referred, amount=10_000_000)  # fee = ₦200 cap
+
+    fee = invoice.platform_fee_kobo
+    assert fee == 20_000
+    db_session.refresh(referred)
+    assert referred.wallet_promo_kobo == 0 and referred.wallet_balance_kobo == 50_000 - fee
+    entry = db_session.query(WalletEntry).filter_by(user_id=referred.id, kind="invoice_fee").one()
+    assert entry.promo_kobo == -3_000
+    [event] = db_session.query(ReferralFeeEvent).all()
+    assert event.real_fee_kobo == fee - 3_000
+    [share] = _rewards(db_session, referrer.id, "fee_share")
+    assert share.amount_kobo == (fee - 3_000) * 10 // 100
+
+
+def test_new_signup_default_grant_is_promo(db_session):
+    user = models.User(name="New", email="new-grant@example.test", phone="+2348011112222")
+    db_session.add(user)
+    db_session.commit()
+    assert user.wallet_balance_kobo == user.wallet_promo_kobo > 0
+
+
+def test_self_referral_and_unverified_phone_blocked_at_reward_time(db_session):
+    referrer, referred, _ = _referral(db_session, influencer=True, activation_invoice_count=1)
+    referred.phone_verified = False
+    db_session.commit()
+    _invoice(db_session, referred)
+    assert db_session.query(ReferralReward).count() == 0
+
+    referrer2, referred2, _ = _referral(db_session, influencer=True, activation_invoice_count=1)
+    referred2.phone = referrer2.phone[:-1] + "9"
+    referred2.pending_phone = referrer2.phone  # same phone surfaced after signup
+    db_session.commit()
+    _invoice(db_session, referred2)
+    assert _rewards(db_session, referrer2.id, "fee_share") == []
+    assert _rewards(db_session, referrer2.id, "activation_bonus") == []
+    referral2 = db_session.query(Referral).filter_by(referred_id=referred2.id).one()
+    assert referral2.status == ReferralStatus.FRAUDULENT
+
+
+def test_legacy_referrals_never_earn_new_rewards(db_session):
+    referrer, referred, _ = _referral(db_session, influencer=True, activation_invoice_count=1)
+    referral = db_session.query(Referral).one()
+    stamped = dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)  # migration backfill
+    referral.first_paid_invoice_at = referral.activated_at = stamped
+    db_session.commit()
+
+    _mark_paid(db_session, _invoice(db_session, referred, customer_phone="+2348099990006"))
+    _invoice(db_session, referred)
+
+    assert db_session.query(ReferralReward).count() == 0
+    assert _credits(db_session, referred) == [] and _credits(db_session, referrer) == []
+
+
+def test_escrow_refund_reverses_fee_share_and_unpaid_activation(db_session, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from app.models.referral_models import RewardStatus
+    from app.services import escrow_service as es
+
+    referrer, referred, _ = _referral(db_session, influencer=True, activation_invoice_count=2)
+    _invoice(db_session, referred)
+    refunded = _invoice(db_session, referred, consume_balance=False)
+    referral_rewards.record_fee_charged(db_session, referred.id, refunded.invoice_id, 30_000, "online")
+    db_session.commit()
+    [bonus] = _rewards(db_session, referrer.id, "activation_bonus")
+    assert len(_rewards(db_session, referrer.id, "fee_share")) == 2
+
+    collector = MagicMock()
+    collector.refund.return_value = {"data": {"id": "RF-1"}}
+    monkeypatch.setattr("app.services.collections.get_collection_provider_named", lambda _name: collector)
+    monkeypatch.setattr(es, "_collector_for_charge", lambda *_: "paystack")
+    monkeypatch.setattr(es, "_settle_refunded_delivery_fee", lambda *_: None)
+    escrow = SimpleNamespace(
+        id=None, status="held", held_for_review=False, review_reason=None, charge_reference="INVPAY-REF-1",
+        transfer_reference=None, invoice_id=refunded.id, gross_kobo=1_000_000, fee_kobo=30_000,
+        delivery_fee_kobo=0,
+    )
+    assert es.refund_escrow(db_session, escrow) is True
+
+    event = db_session.query(ReferralFeeEvent).filter_by(invoice_ref=refunded.invoice_id).one()
+    assert event.reversed_at is not None
+    shares = {r.idempotency_key: r.status for r in _rewards(db_session, referrer.id, "fee_share")}
+    assert shares[f"fee_share:{referred.id}:{refunded.invoice_id}"] == RewardStatus.EXPIRED
+    db_session.refresh(bonus)
+    assert bonus.status == RewardStatus.EXPIRED
+    assert db_session.query(Referral).one().activated_at is None
+
+    # Reaching the threshold again re-earns the bonus once.
+    _invoice(db_session, referred)
+    live = [r for r in _rewards(db_session, referrer.id, "activation_bonus") if r.status == RewardStatus.PENDING]
+    assert len(live) == 1
+
+
+def test_refund_keeps_activation_bonus_already_paid_out(db_session):
+    from app.models.referral_models import RewardStatus
+
+    referrer, referred, _ = _referral(db_session, influencer=True, activation_invoice_count=1)
+    invoice = _invoice(db_session, referred)
+    [bonus] = _rewards(db_session, referrer.id, "activation_bonus")
+    bonus.status = RewardStatus.APPLIED
+    db_session.commit()
+
+    assert referral_rewards.reverse_fee_charged(db_session, referred.id, invoice.invoice_id)
+    db_session.commit()
+    db_session.refresh(bonus)
+    assert bonus.status == RewardStatus.APPLIED
+    assert db_session.query(Referral).one().activated_at is not None

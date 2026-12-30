@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import hash_entry
 from app.db.session import SessionLocal
 from app.models import admin_models  # noqa: F401 - register the invoice reviewer foreign key
-from app.models.integrity_models import adjust
+from app.models.integrity_models import adjust, debited_promo_kobo
 from app.models.models import AuditLog, Invoice, User
 from app.utils.feature_gate import legacy_manual_fee_kobo
 
@@ -81,7 +81,9 @@ def refund_manual_fee(
     }
     if apply:
         prev_hash = db.query(AuditLog.entry_hash).order_by(AuditLog.id.desc()).limit(1).scalar() or ""
-        adjust(user, expected_refund_kobo, "fee_refund", reference=invoice_id, note=reference)
+        # Give back promo credit first if the fee was paid with it, so a refund can't turn promo into cash.
+        promo = debited_promo_kobo(db, ("invoice_fee", "invoice_fee_on_confirm", "invoice_fee_on_cancel"), invoice_id)
+        adjust(user, expected_refund_kobo, "fee_refund", reference=invoice_id, note=reference, promo=promo)
         invoice.platform_fee_kobo = net_fee_kobo
         db.add(
             AuditLog(

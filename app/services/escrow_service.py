@@ -1264,6 +1264,16 @@ def refund_escrow(db: Session, escrow: models.StorefrontOrderEscrow, *, reason: 
     escrow.refunded_at = dt.datetime.now(dt.timezone.utc)
     escrow.refund_reference = str(refund.get("id") or escrow.charge_reference)[:100]
     db.commit()
+    # SuoOps' online fee went back to the buyer, so undo its referral rewards.
+    try:
+        from app.services.referral_rewards import reverse_fee_charged
+
+        invoice = db.get(models.Invoice, escrow.invoice_id) if escrow.invoice_id else None
+        if invoice is not None and reverse_fee_charged(db, invoice.issuer_id, invoice.invoice_id):
+            db.commit()
+    except Exception:  # noqa: BLE001 — never let reward reversal undo the refund
+        db.rollback()
+        logger.exception("Referral reversal failed for escrow %s", getattr(escrow, "id", None))
     # The buyer's delivery fee was refunded too. Recover it: cancel the courier
     # booking to reclaim the fee if it hasn't been delivered; if it was already
     # delivered (seller's goods were the problem), the seller absorbs the cost.

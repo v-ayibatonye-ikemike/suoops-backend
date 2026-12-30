@@ -471,6 +471,8 @@ def get_influencer_earnings(
     buckets = {"activation_bonus": 0, "fee_share": 0, "commission_online": 0, "legacy": 0}
     pending_kobo = 0
     for r in rewards:
+        if r.status == RewardStatus.EXPIRED:
+            continue  # voided (refunded fee) or expired — not owed
         amount = reward_amount_kobo(r)
         buckets[r.reward_type if r.reward_type in buckets else "legacy"] += amount
         if r.status == RewardStatus.PENDING:

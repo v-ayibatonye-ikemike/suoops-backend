@@ -4,8 +4,11 @@ SuoOps only earns from invoice fees, so every referral reward is tied to them:
 
 * Influencer codes (``is_influencer`` or a vanity ``custom_slug``) earn CASH:
   - an activation bonus once the referred business issues its Nth invoice on which
-    SuoOps actually charged a fee (manual wallet fee or online checkout fee), and
-  - a share of every such fee for ``fee_share_months`` from the referred user's signup.
+    SuoOps actually charged a fee in real money (manual wallet fee not covered by promo
+    credit, or the buyer-paid online checkout fee), and
+  - a share of the real part of every such fee for ``fee_share_months`` from signup.
+  Cash rewards need a verified phone on the referred account and no self-referral;
+  refunded fees are reversed (see ``reverse_fee_charged``).
 * Every other business earns a one-off WALLET credit (only spendable on invoice fees)
   when the referred business gets its first paid invoice from a real customer. The
   referred business gets the same credit, including when an influencer referred it.
@@ -147,21 +150,26 @@ def _add_reward(
 
 def record_fee_charged(
     db: Session, issuer_id: int, invoice_ref: str | None, fee_kobo: int, source: str,
-    *, now: dt.datetime | None = None,
+    *, now: dt.datetime | None = None, real_fee_kobo: int | None = None,
 ) -> bool:
     """Record a SuoOps fee charged on a referred business's invoice and pay the influencer.
+
+    ``real_fee_kobo`` is the part paid with real money (wallet fees are paid with promo
+    credit first); it defaults to the whole fee (online fees are paid by the buyer).
+    Only the real part earns fee share or counts toward activation.
 
     Runs inside the caller's transaction (no commit) in a savepoint so a failure here
     never breaks invoicing. Returns True when a new fee event was recorded.
     """
     if not invoice_ref or int(fee_kobo or 0) <= 0:
         return False
+    real = int(fee_kobo) if real_fee_kobo is None else max(0, min(int(real_fee_kobo), int(fee_kobo)))
     # Flush the caller's pending invoice/ledger rows outside the savepoint so their
     # errors surface to the caller instead of being swallowed here.
     db.flush()
     try:
         with db.begin_nested():
-            return _record_fee_charged(db, issuer_id, invoice_ref, int(fee_kobo), source, now)
+            return _record_fee_charged(db, issuer_id, invoice_ref, int(fee_kobo), real, source, now)
     except IntegrityError:
         return False  # concurrent retry already recorded it
     except Exception:  # noqa: BLE001 — rewards must never block invoicing
@@ -169,8 +177,40 @@ def record_fee_charged(
         return False
 
 
+def _real_fee_event_count(db: Session, issuer_id: int) -> int:
+    return db.query(func.count(ReferralFeeEvent.id)).filter(
+        ReferralFeeEvent.referred_user_id == issuer_id,
+        ReferralFeeEvent.real_fee_kobo > 0,
+        ReferralFeeEvent.reversed_at.is_(None),
+    ).scalar() or 0
+
+
+def _cash_reward_allowed(db: Session, referral: Referral, referred: models.User | None) -> bool:
+    """Re-check abuse rules at reward time; self-referrals are flagged as fraudulent."""
+    if referred is None or not referred.phone_verified:
+        return False
+    referrer = db.get(models.User, referral.referrer_id)
+    if referrer is None:
+        return False
+    if is_self_referral(referrer, referred):
+        referral.status = ReferralStatus.FRAUDULENT
+        return False
+    return True
+
+
+def _predates_new_rewards(db: Session, referral: Referral) -> bool:
+    """Legacy referrals were stamped activated at migration time, before any fee event."""
+    if referral.activated_at is None:
+        return False
+    first_event = db.query(func.min(ReferralFeeEvent.created_at)).filter(
+        ReferralFeeEvent.referral_id == referral.id
+    ).scalar()
+    return first_event is not None and _aware(referral.activated_at) < _aware(first_event)
+
+
 def _record_fee_charged(
-    db: Session, issuer_id: int, invoice_ref: str, fee_kobo: int, source: str, now: dt.datetime | None,
+    db: Session, issuer_id: int, invoice_ref: str, fee_kobo: int, real_fee_kobo: int, source: str,
+    now: dt.datetime | None,
 ) -> bool:
     found = _live_referral(db, issuer_id)
     if found is None:
@@ -181,46 +221,47 @@ def _record_fee_charged(
     ).first()
     if existing:
         return False
+    now = now or dt.datetime.now(dt.timezone.utc)
     db.add(ReferralFeeEvent(
         referral_id=referral.id, referred_user_id=issuer_id, invoice_ref=invoice_ref,
-        fee_kobo=fee_kobo, source=source,
+        fee_kobo=fee_kobo, real_fee_kobo=real_fee_kobo, source=source, created_at=now,
     ))
     db.flush()
-    now = now or dt.datetime.now(dt.timezone.utc)
+    if real_fee_kobo <= 0:
+        return True  # paid entirely with promo credit: SuoOps earned nothing, so nobody does
     if referral.referral_type != ReferralType.PAID_SIGNUP:
         referral.referral_type = ReferralType.PAID_SIGNUP
 
     referred = db.get(models.User, issuer_id)
     name = (referred.business_name or referred.name) if referred else "a business"
     influencer = is_influencer_code(code) and code.is_active
+    cash_ok = influencer and _cash_reward_allowed(db, referral, referred)
+    legacy = _predates_new_rewards(db, referral)
 
-    if influencer:
+    if cash_ok and not legacy:
         months = int(code.fee_share_months if code.fee_share_months is not None else DEFAULT_FEE_SHARE_MONTHS)
         pct = int(code.fee_share_pct if code.fee_share_pct is not None else DEFAULT_FEE_SHARE_PCT)
         signup = _aware((referred.created_at if referred else None) or referral.created_at) or now
-        share_kobo = fee_kobo * max(pct, 0) // 100
+        share_kobo = real_fee_kobo * max(pct, 0) // 100
         if share_kobo > 0 and now < _add_months(signup, max(months, 0)):
             _add_reward(
                 db, referrer_id=referral.referrer_id, referred_user_id=issuer_id, reward_type="fee_share",
                 amount_kobo=share_kobo, key=f"fee_share:{issuer_id}:{invoice_ref}",
                 description=(
-                    f"{_naira(share_kobo)} fee share ({pct}% of SuoOps' {_naira(fee_kobo)} fee on "
+                    f"{_naira(share_kobo)} fee share ({pct}% of SuoOps' {_naira(real_fee_kobo)} fee on "
                     f"{name}'s invoice {invoice_ref}, user #{issuer_id})"
                 ),
             )
 
-    if referral.activated_at is None:
+    if referral.activated_at is None and referral.status != ReferralStatus.FRAUDULENT:
         needed = int(code.activation_invoice_count or DEFAULT_ACTIVATION_INVOICE_COUNT)
-        charged = db.query(func.count(ReferralFeeEvent.id)).filter(
-            ReferralFeeEvent.referred_user_id == issuer_id
-        ).scalar() or 0
-        if charged >= max(needed, 1):
+        if _real_fee_event_count(db, issuer_id) >= max(needed, 1):
             referral.activated_at = now
             bonus_naira = int(
                 code.activation_bonus_naira if code.activation_bonus_naira is not None
                 else DEFAULT_ACTIVATION_BONUS_NAIRA
             )
-            if influencer and bonus_naira > 0:
+            if cash_ok and bonus_naira > 0:
                 _add_reward(
                     db, referrer_id=referral.referrer_id, referred_user_id=issuer_id,
                     reward_type="activation_bonus", amount_kobo=bonus_naira * 100,
@@ -230,6 +271,64 @@ def _record_fee_charged(
                         f"fee-charged invoices (user #{issuer_id})"
                     ),
                 )
+    db.flush()
+    return True
+
+
+def reverse_fee_charged(
+    db: Session, issuer_id: int, invoice_ref: str | None, *, now: dt.datetime | None = None,
+) -> bool:
+    """Undo referral effects of a refunded fee (e.g. escrow refund of an online payment).
+
+    Marks the fee event reversed, voids its still-pending fee share and, if the business
+    drops back below the activation threshold before the bonus was paid out, voids the
+    activation bonus too. Runs in a savepoint (no commit) and never raises.
+    """
+    if not invoice_ref:
+        return False
+    db.flush()
+    try:
+        with db.begin_nested():
+            return _reverse_fee_charged(db, issuer_id, invoice_ref, now or dt.datetime.now(dt.timezone.utc))
+    except Exception:  # noqa: BLE001 — rewards must never block refunds
+        logger.exception("Referral fee reversal failed for issuer %s invoice %s", issuer_id, invoice_ref)
+        return False
+
+
+def _reverse_fee_charged(db: Session, issuer_id: int, invoice_ref: str, now: dt.datetime) -> bool:
+    event = db.query(ReferralFeeEvent).filter(
+        ReferralFeeEvent.referred_user_id == issuer_id,
+        ReferralFeeEvent.invoice_ref == invoice_ref,
+        ReferralFeeEvent.reversed_at.is_(None),
+    ).one_or_none()
+    if event is None:
+        return False
+    event.reversed_at = now
+    share = db.query(ReferralReward).filter(
+        ReferralReward.idempotency_key == f"fee_share:{issuer_id}:{invoice_ref}",
+        ReferralReward.status == RewardStatus.PENDING,
+    ).one_or_none()
+    if share is not None:
+        share.status = RewardStatus.EXPIRED
+        share.reward_description = f"[Reversed: fee refunded] {share.reward_description}"[:255]
+    db.flush()
+
+    referral = db.get(Referral, event.referral_id)
+    code = db.get(ReferralCode, referral.referral_code_id) if referral else None
+    if referral is None or code is None or referral.activated_at is None or _predates_new_rewards(db, referral):
+        return True
+    needed = int(code.activation_invoice_count or DEFAULT_ACTIVATION_INVOICE_COUNT)
+    if _real_fee_event_count(db, issuer_id) >= max(needed, 1):
+        return True
+    bonus = db.query(ReferralReward).filter(ReferralReward.idempotency_key == f"activation:{referral.id}").one_or_none()
+    if bonus is not None and bonus.status != RewardStatus.PENDING:
+        return True  # already paid out; keep it
+    if bonus is not None:
+        # Free the idempotency key so the bonus can be earned again on a later real invoice.
+        bonus.status = RewardStatus.EXPIRED
+        bonus.idempotency_key = f"void:{bonus.idempotency_key}:{event.id}"
+        bonus.reward_description = f"[Reversed: fee refunded] {bonus.reward_description}"[:255]
+    referral.activated_at = None
     db.flush()
     return True
 
@@ -323,7 +422,7 @@ def _on_invoice_paid(db: Session, invoice: models.Invoice, now: dt.datetime | No
 
     adjust(
         referred, REFERRAL_WALLET_CREDIT_KOBO, REFERRAL_CREDIT_KIND,
-        reference=f"referral:{referral.id}:business", note="Referral welcome credit",
+        reference=f"referral:{referral.id}:business", note="Referral welcome credit", promo=True,
     )
     referral.business_credit_kobo = REFERRAL_WALLET_CREDIT_KOBO
 
@@ -332,7 +431,7 @@ def _on_invoice_paid(db: Session, invoice: models.Invoice, now: dt.datetime | No
         if referrer_credits_this_month(db, referrer.id, now=now) < REFERRER_MONTHLY_CREDIT_CAP:
             adjust(
                 referrer, REFERRAL_WALLET_CREDIT_KOBO, REFERRAL_CREDIT_KIND,
-                reference=f"referral:{referral.id}:referrer", note=f"Referred user #{referred.id}",
+                reference=f"referral:{referral.id}:referrer", note=f"Referred user #{referred.id}", promo=True,
             )
             referral.referrer_credit_kobo = REFERRAL_WALLET_CREDIT_KOBO
         else:
@@ -380,7 +479,7 @@ def capture_signup(
         # Each bonus invoice is worth the minimum invoice fee (₦50).
         adjust(
             user, int(code.bonus_invoices) * MIN_PLATFORM_FEE_KOBO, "referral_bonus",
-            reference=f"signup_bonus:{user.id}", note=code_str[:255],
+            reference=f"signup_bonus:{user.id}", note=code_str[:255], promo=True,
         )
     db.commit()
     return referral
