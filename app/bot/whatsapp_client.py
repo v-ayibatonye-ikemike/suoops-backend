@@ -9,6 +9,7 @@ import requests
 
 from app.core.config import settings
 from app.utils.phone import normalize_phone
+from app.utils.pii import mask_phone
 
 logger = logging.getLogger(__name__)
 
@@ -116,14 +117,14 @@ class WhatsAppClient:
         if queued is not None:
             return queued
         if self._is_test_mode():
-            logger.info("[WHATSAPP][TEST] Would send text to %s: %s", to, body[:200])
+            logger.info("[WHATSAPP][TEST] Would send text to %s: %s", mask_phone(to), body[:200])
             return True
         if not self.phone_number_id or not self.api_key:
-            logger.warning("[WHATSAPP] Not configured, would send to %s: %s", to, body)
+            logger.warning("[WHATSAPP] Not configured, would send to %s (%d chars)", mask_phone(to), len(body))
             return False
         recipient = self._clean_recipient(to)
         if not recipient:
-            logger.warning("[WHATSAPP] Skipping invalid recipient %r (not a phone number)", to)
+            logger.warning("[WHATSAPP] Skipping invalid recipient %r (not a phone number)", mask_phone(to))
             return False
         try:
             payload = {
@@ -142,19 +143,19 @@ class WhatsAppClient:
                 timeout=10,
             )
             response.raise_for_status()
-            logger.info("[WHATSAPP] ✓ Sent to %s: %s", to, body[:50])
+            logger.info("[WHATSAPP] ✓ Sent to %s", mask_phone(to))
             return True
         except requests.HTTPError as exc:  # pragma: no cover - external service
             detail = exc.response.text if exc.response is not None else "(no body)"
             logger.error(
                 "[WHATSAPP] Failed to send to %s: %s | Response: %s",
-                to,
+                mask_phone(to),
                 exc,
                 detail,
             )
             return False
         except Exception as exc:  # noqa: BLE001
-            logger.error("[WHATSAPP] Failed to send to %s: %s", to, exc)
+            logger.error("[WHATSAPP] Failed to send to %s: %s", mask_phone(to), exc)
             return False
 
     def send_document(self, to: str, url: str, filename: str, caption: str | None = None) -> bool:
@@ -169,14 +170,14 @@ class WhatsAppClient:
         if queued is not None:
             return queued
         if self._is_test_mode():
-            logger.info("[WHATSAPP DOC][TEST] Would send to %s: %s (%s)", to, filename, url)
+            logger.info("[WHATSAPP DOC][TEST] Would send: %s", filename)
             return True
         if not self.phone_number_id or not self.api_key:
-            logger.warning("[WHATSAPP DOC] Not configured, would send to %s: %s", to, filename)
+            logger.warning("[WHATSAPP DOC] Not configured, would send: %s", filename)
             return False
         recipient = self._clean_recipient(to)
         if not recipient:
-            logger.warning("[WHATSAPP DOC] Skipping invalid recipient %r (not a phone number)", to)
+            logger.warning("[WHATSAPP DOC] Skipping invalid recipient %r (not a phone number)", mask_phone(to))
             return False
 
         try:
@@ -207,10 +208,10 @@ class WhatsAppClient:
                 timeout=10,
             )
             response.raise_for_status()
-            logger.info("[WHATSAPP DOC] ✓ Sent to %s: %s", to, filename)
+            logger.info("[WHATSAPP DOC] ✓ Sent to %s: %s", mask_phone(to), filename)
             return True
         except Exception as exc:  # noqa: BLE001
-            logger.error("[WHATSAPP DOC] Failed to send to %s: %s", to, exc)
+            logger.error("[WHATSAPP DOC] Failed to send to %s: %s", mask_phone(to), exc)
             return False
 
     def send_image(self, to: str, url: str, caption: str | None = None) -> bool:
@@ -225,10 +226,10 @@ class WhatsAppClient:
         if queued is not None:
             return queued
         if self._is_test_mode():
-            logger.info("[WHATSAPP IMG][TEST] Would send to %s: %s", to, url)
+            logger.info("[WHATSAPP IMG][TEST] Would send")
             return True
         if not self.phone_number_id or not self.api_key:
-            logger.warning("[WHATSAPP IMG] Not configured, would send to %s: %s", to, url)
+            logger.warning("[WHATSAPP IMG] Not configured, would send")
             return False
 
         try:
@@ -258,10 +259,10 @@ class WhatsAppClient:
                 timeout=10,
             )
             response.raise_for_status()
-            logger.info("[WHATSAPP IMG] ✓ Sent to %s", to)
+            logger.info("[WHATSAPP IMG] ✓ Sent to %s", mask_phone(to))
             return True
         except Exception as exc:  # noqa: BLE001
-            logger.error("[WHATSAPP IMG] Failed to send to %s: %s", to, exc)
+            logger.error("[WHATSAPP IMG] Failed to send to %s: %s", mask_phone(to), exc)
             return False
 
     def upload_media(
@@ -334,22 +335,13 @@ class WhatsAppClient:
             or ``None`` on failure.
         """
         if self._is_test_mode():
-            logger.info(
-                "[WHATSAPP TEMPLATE][TEST] Would send to %s: %s (%s)",
-                to,
-                template_name,
-                language,
-            )
+            logger.info("[WHATSAPP TEMPLATE][TEST] Would send template message")
             return ""
         if not self.phone_number_id or not self.api_key:
-            logger.warning(
-                "[WHATSAPP TEMPLATE] Not configured, would send to %s: %s",
-                to,
-                template_name,
-            )
+            logger.warning("[WHATSAPP TEMPLATE] Not configured, skipping template message")
             return None
         if not self._is_valid_recipient(to):
-            logger.warning("[WHATSAPP TEMPLATE] Skipping invalid recipient %r (not a phone number)", to)
+            logger.warning("[WHATSAPP TEMPLATE] Skipping invalid recipient %r (not a phone number)", mask_phone(to))
             return None
 
         payload: dict[str, Any] = {
@@ -366,7 +358,7 @@ class WhatsAppClient:
             payload["template"]["components"] = components
 
         try:
-            logger.info("[WHATSAPP TEMPLATE] Sending to %s, template=%s, payload=%s", to, template_name, payload)
+            logger.info("[WHATSAPP TEMPLATE] Sending template message")
             response = requests.post(
                 self.base_url,
                 headers={
@@ -382,7 +374,7 @@ class WhatsAppClient:
                 response.text[:500] if response.text else "empty",
             )
             response.raise_for_status()
-            logger.info("[WHATSAPP TEMPLATE] ✓ Sent to %s with %s", to, template_name)
+            logger.info("[WHATSAPP TEMPLATE] ✓ Sent template message")
             try:
                 data = response.json() or {}
                 messages = data.get("messages") or []
@@ -395,10 +387,10 @@ class WhatsAppClient:
             return ""
         except requests.HTTPError as exc:
             detail = exc.response.text if exc.response is not None else "(no body)"
-            logger.error("[WHATSAPP TEMPLATE] HTTP Error to %s: %s | Response: %s", to, exc, detail)
+            logger.error("[WHATSAPP TEMPLATE] HTTP Error to %s: %s | Response: %s", mask_phone(to), exc, detail)
             return None
         except Exception as exc:  # noqa: BLE001
-            logger.error("[WHATSAPP TEMPLATE] Failed to send to %s: %s", to, exc)
+            logger.error("[WHATSAPP TEMPLATE] Failed to send to %s: %s", mask_phone(to), exc)
             return None
 
     def send_otp_template(
@@ -423,7 +415,7 @@ class WhatsAppClient:
             {"type": "button", "sub_type": "url", "index": "0", "parameters": [{"type": "text", "text": otp_code}]},
         ]
 
-        logger.info("[WHATSAPP OTP] Sending OTP template '%s' to %s", template_name, to)
+        logger.info("[WHATSAPP OTP] Sending OTP template '%s' to %s", template_name, mask_phone(to))
         return self.send_template_with_id(to, template_name, language, components)
 
     async def get_media_url(self, media_id: str) -> str:
@@ -503,10 +495,10 @@ class WhatsAppClient:
         if queued is not None:
             return queued
         if self._is_test_mode():
-            logger.info("[WHATSAPP LIST][TEST] Would send list to %s: %s", to, body[:100])
+            logger.info("[WHATSAPP LIST][TEST] Would send list to %s: %s", mask_phone(to), body[:100])
             return True
         if not self.phone_number_id or not self.api_key:
-            logger.warning("[WHATSAPP LIST] Not configured, would send to %s", to)
+            logger.warning("[WHATSAPP LIST] Not configured, would send to %s", mask_phone(to))
             return False
 
         # Enforce WhatsApp limits
@@ -554,14 +546,14 @@ class WhatsAppClient:
                 timeout=10,
             )
             response.raise_for_status()
-            logger.info("[WHATSAPP LIST] ✓ Sent list to %s with %d items", to, total_rows)
+            logger.info("[WHATSAPP LIST] ✓ Sent list to %s with %d items", mask_phone(to), total_rows)
             return True
         except requests.HTTPError as exc:
             detail = exc.response.text if exc.response is not None else "(no body)"
-            logger.error("[WHATSAPP LIST] HTTP Error to %s: %s | Response: %s", to, exc, detail)
+            logger.error("[WHATSAPP LIST] HTTP Error to %s: %s | Response: %s", mask_phone(to), exc, detail)
             return False
         except Exception as exc:  # noqa: BLE001
-            logger.error("[WHATSAPP LIST] Failed to send to %s: %s", to, exc)
+            logger.error("[WHATSAPP LIST] Failed to send to %s: %s", mask_phone(to), exc)
             return False
 
     def send_interactive_buttons(
@@ -603,10 +595,10 @@ class WhatsAppClient:
         if queued is not None:
             return queued
         if self._is_test_mode():
-            logger.info("[WHATSAPP BUTTONS][TEST] Would send to %s: %s", to, body[:80])
+            logger.info("[WHATSAPP BUTTONS][TEST] Would send to %s: %s", mask_phone(to), body[:80])
             return True
         if not self.phone_number_id or not self.api_key:
-            logger.warning("[WHATSAPP BUTTONS] Not configured, would send to %s", to)
+            logger.warning("[WHATSAPP BUTTONS] Not configured, would send to %s", mask_phone(to))
             return False
 
         # Build button rows (max 3 buttons allowed by WhatsApp)
@@ -641,12 +633,12 @@ class WhatsAppClient:
                 timeout=10,
             )
             response.raise_for_status()
-            logger.info("[WHATSAPP BUTTONS] ✓ Sent to %s with %d buttons", to, len(buttons))
+            logger.info("[WHATSAPP BUTTONS] ✓ Sent to %s with %d buttons", mask_phone(to), len(buttons))
             return True
         except requests.HTTPError as exc:
             detail = exc.response.text if exc.response is not None else "(no body)"
-            logger.error("[WHATSAPP BUTTONS] HTTP Error to %s: %s | Response: %s", to, exc, detail)
+            logger.error("[WHATSAPP BUTTONS] HTTP Error to %s: %s | Response: %s", mask_phone(to), exc, detail)
             return False
         except Exception as exc:  # noqa: BLE001
-            logger.error("[WHATSAPP BUTTONS] Failed to send to %s: %s", to, exc)
+            logger.error("[WHATSAPP BUTTONS] Failed to send to %s: %s", mask_phone(to), exc)
             return False

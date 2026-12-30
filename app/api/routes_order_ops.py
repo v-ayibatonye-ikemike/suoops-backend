@@ -387,6 +387,21 @@ def rider_view(request: Request, token: str, response: Response, db: Annotated[S
         "needed_by": _iso(row.needed_by),
         "lines": [{"description": line["description"], "quantity": line["quantity"]} for line in row.lines],
         "suoops_whatsapp": re.sub(r"\D", "", settings.SUOOPS_WHATSAPP_NUMBER or "") or None,
+        **_rider_cash(db, row),
+    }
+
+
+def _rider_cash(db: Session, row: models.StorefrontRequest) -> dict:
+    """Cash to collect and whether the receiver's delivery code is needed (never the code itself)."""
+    from app.services import cod
+
+    cash = cod.cash_for(db, row)
+    collected = cash is not None and cash.collected_at is not None
+    return {
+        "cod_amount": str(cod.money(cash.cod_amount)) if cash is not None and cash.cod_amount is not None else None,
+        "cod_collected": str(cod.money(cash.collected_amount)) if collected else None,
+        "code_required": cod.code_required(cash),
+        "code_locked": cod.code_locked(cash),
     }
 
 
@@ -404,13 +419,50 @@ def rider_status(
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     if payload.status not in orders.next_statuses(row, invoice):
         raise HTTPException(409, "This delivery can't move to that step. Refresh the page.")
+    from app.services import cod
+
+    if payload.status in ("out_for_delivery", "completed"):
+        blocked = cod.dispatch_block(db, row)
+        if blocked:
+            raise HTTPException(409, f"{blocked} Ask the business.")
     # A rider link is a bearer capability; it may start the run but must not close
     # out an order the buyer hasn't paid for.
+    if payload.status == "completed":
+        cash = cod.cash_for(db, row)
+        if cash is not None and (cash.cod_amount is not None or cod.code_required(cash)):
+            raise HTTPException(409, "Confirm the cash or enter the delivery code to finish this delivery.")
     if payload.status == "completed" and not orders.fully_paid(row, invoice):
         raise HTTPException(409, "This order isn't paid yet — the seller must confirm payment first.")
     order_ops.advance(db, row, invoice, payload.status, background_tasks, by_rider=True)
     db.commit()
     return {"stage": orders.stage(row, invoice), "sharing": order_ops.can_share_location(row)}
+
+
+class RiderDeliverIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    code: str | None = Field(default=None, max_length=8)
+    collected_amount: Decimal | None = Field(default=None, ge=0, le=100_000_000, decimal_places=2)
+    method: Literal["cash", "transfer"] | None = None
+
+
+@public_router.post("/ride/{token}/deliver")
+@limiter.limit("20/minute")
+@limiter.limit("10/hour", key_func=lambda request: f"ride-deliver:{request.path_params.get('token', '')}")
+def rider_deliver(
+    request: Request, token: str, payload: RiderDeliverIn, background_tasks: BackgroundTasks,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """Finish a delivery: the receiver's code (when asked for) and the cash collected (cash on delivery)."""
+    from app.services import cod
+
+    row = _ride(db, token, lock=True)
+    try:
+        return cod.rider_deliver(
+            db, row, code=payload.code, collected=payload.collected_amount, method=payload.method,
+            background_tasks=background_tasks,
+        )
+    except cod.CodError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
 
 
 class RiderLocationIn(BaseModel):

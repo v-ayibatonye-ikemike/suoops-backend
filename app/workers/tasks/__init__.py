@@ -18,6 +18,7 @@ from .announcement_tasks import (
     send_admin_announcement,
     send_feature_announcement,
 )
+from .appointment_tasks import send_appointment_reminders, send_rebook_nudges
 from .customer_engagement_tasks import (
     send_dormant_customer_nudges,
     send_post_payment_referrals,
@@ -59,6 +60,7 @@ from .messaging_tasks import (
 from .morning_insights_tasks import (
     send_morning_insights,
 )
+from .ops_tasks import send_board_digests, send_cod_summaries, send_weekly_merchant_invoices
 from .order_tasks import send_order_reminders
 
 # Re-export all tasks for backward compatibility
@@ -91,7 +93,12 @@ __all__ = [
     "send_admin_announcement",
     "reconcile_financial_integrity",
     "send_order_reminders",
+    "send_appointment_reminders",
+    "send_rebook_nudges",
     "run_stay_automation",
+    "send_board_digests",
+    "send_cod_summaries",
+    "send_weekly_merchant_invoices",
     "send_checkin_pack",
     "send_stay_morning_summary",
     "send_stay_nightly_report",

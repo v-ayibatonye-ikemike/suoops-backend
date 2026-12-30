@@ -16,7 +16,9 @@ from app.models.ai_models import AICollectionDraft
 from app.models.group_order_models import GroupOrder
 from app.models.hotel_models import StayGuestRegister, StayRoom, StayUnitSettings
 from app.models.inventory_models import Product
+from app.models.job_models import JobCard, Quote
 from app.models.models import Invoice, InvoicePayment, StorefrontRequest, StorefrontReview, User
+from app.models.ops_models import BoardCard, DeliveryCash, DispatchMerchant
 from app.models.stay_models import StayCalendarSource
 from app.models.tax_models import TaxProfile
 from app.models.team_models import Team, TeamMember
@@ -73,6 +75,9 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
             ),
             _exists(Product, *active_product, Product.fulfilment_type == "service").label("has_bookable_services"),
             _exists(Product, *active_product, Product.fulfilment_type == "stay").label("has_stays"),
+            _exists(
+                Product, *active_product, Product.fulfilment_type == "service", Product.rebook_after_weeks.isnot(None),
+            ).label("has_rebook_nudges"),
             _exists(StayCalendarSource, StayCalendarSource.user_id == owner_id).label("has_calendar_sync"),
             _exists(StayRoom, StayRoom.user_id == owner_id, StayRoom.is_active.is_(True)).label("has_rooms"),
             _exists(StayGuestRegister, StayGuestRegister.user_id == owner_id).label("has_guest_register"),
@@ -81,10 +86,18 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
             _exists(StorefrontRequest, *order, StorefrontRequest.source == "seller").label("has_logged_order"),
             _exists(StorefrontRequest, *order, StorefrontRequest.rider_token.isnot(None)).label("has_rider_link"),
             _exists(GroupOrder, GroupOrder.user_id == owner_id).label("has_group_order"),
+            _exists(BoardCard, BoardCard.user_id == owner_id).label("has_board_card"),
+            _exists(DeliveryCash, DeliveryCash.user_id == owner_id, DeliveryCash.cod_amount.isnot(None)).label(
+                "has_cod"
+            ),
+            _exists(DispatchMerchant, DispatchMerchant.user_id == owner_id).label("has_dispatch_merchant"),
             _exists(TicketEvent, TicketEvent.user_id == owner_id).label("has_ticket_event"),
             _exists(InvoicePayment, *payment, InvoicePayment.source_hash.is_(None)).label("has_part_payment"),
             _exists(InvoicePayment, *payment, InvoicePayment.source_hash.isnot(None)).label("has_bank_match"),
             _exists(StorefrontReview, StorefrontReview.user_id == owner_id).label("has_reviews"),
+            _exists(JobCard, JobCard.user_id == owner_id).label("has_job_cards"),
+            _exists(Quote, Quote.user_id == owner_id).label("has_quotes"),
+            _exists(Quote, Quote.user_id == owner_id, Quote.status == "approved").label("has_approved_quote"),
             _exists(
                 AICollectionDraft, AICollectionDraft.data_owner_id == owner_id, AICollectionDraft.sent_at.isnot(None)
             ).label("has_sent_reminder"),
@@ -115,6 +128,7 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
         has_logo=bool(user.logo_url),
         whatsapp_connected=bool(viewer.phone_verified and viewer.phone),
         bank_details_set=bool(user.bank_name and user.account_number and user.account_name),
+        has_booking_policy=bool((user.cancellation_policy or "").strip()),
         business_niche=user.business_niche,
         business_niche_set=user.business_niche_confirmed_at is not None,
     )

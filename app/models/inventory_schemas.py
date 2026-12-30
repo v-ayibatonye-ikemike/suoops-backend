@@ -118,6 +118,8 @@ class ProductCreate(StayFieldsIn):
     fulfilment_type: Literal["physical", "service", "digital", "stay"] = "physical"
     # Bookable services: minutes one booking takes (defaults to 60).
     duration_minutes: int | None = Field(None, ge=15, le=720)
+    # Bookable services: remind the customer to rebook this many weeks later (None = off).
+    rebook_after_weeks: int | None = Field(None, ge=1, le=52)
 
     # Media
     image_url: str | None = None
@@ -149,6 +151,8 @@ class ProductUpdate(StayFieldsIn):
     is_active: bool | None = None
     fulfilment_type: Literal["physical", "service", "digital", "stay"] | None = None
     duration_minutes: int | None = Field(None, ge=15, le=720)
+    # Bookable services: remind the customer to rebook this many weeks later (None = off).
+    rebook_after_weeks: int | None = Field(None, ge=1, le=52)
     image_url: str | None = None
     # Opt out of the storefront-wide social promotion opt-in for this one item.
     exclude_from_social: bool | None = None
@@ -180,6 +184,7 @@ class ProductOut(BaseModel):
     track_stock: bool = True
     fulfilment_type: str = "physical"
     duration_minutes: int | None = None
+    rebook_after_weeks: int | None = None
     exclude_from_social: bool = False
     # Stay units only (fulfilment_type "stay"); None otherwise.
     units_available: int | None = None

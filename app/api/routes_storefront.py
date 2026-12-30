@@ -21,7 +21,7 @@ from urllib.parse import quote_plus
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, selectinload
 
 from app.api.dependencies import get_data_owner_id
@@ -32,8 +32,9 @@ from app.db.session import get_db
 from app.models import models
 from app.models.inventory_models import Product, ProductCategory
 from app.models.inventory_models import storefront_product_conditions as _listable_product_conditions
+from app.models.ops_models import DeliveryCash
 from app.models.schemas.buyer_ai import BuyerShoppingRequest, BuyerShoppingResponse
-from app.services import order_ops
+from app.services import appointments, cod, order_ops
 from app.services import storefront_orders as orders
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
@@ -155,6 +156,12 @@ class StorefrontUpdateIn(BaseModel):
     # default — see User.social_promotion_opt_in.
     social_promotion_opt_in: bool | None = None
     booking_capacity: int | None = Field(default=None, ge=1, le=50)
+    # Appointment policy for time-slot bookings (see app.services.appointments).
+    appt_reminders_enabled: bool | None = None
+    reschedule_cutoff_hours: int | None = Field(default=None, ge=0, le=168)
+    max_reschedules: int | None = Field(default=None, ge=0, le=5)
+    cancellation_policy: str | None = Field(default=None, max_length=500)
+    cancel_keeps_deposit: bool | None = None
     # Link-in-bio social/contact links; replaces the saved set when provided.
     links: StorefrontLinksIn | None = None
 
@@ -183,6 +190,11 @@ class StorefrontOut(BaseModel):
     social_promotion_opt_in: bool = False
     booking_capacity: int = 1
     links: dict = Field(default_factory=dict)
+    appt_reminders_enabled: bool = True
+    reschedule_cutoff_hours: int = 24
+    max_reschedules: int = 1
+    cancellation_policy: str | None = None
+    cancel_keeps_deposit: bool = True
 
 
 def _storefront_out(db: Session, user) -> StorefrontOut:
@@ -211,6 +223,11 @@ def _storefront_out(db: Session, user) -> StorefrontOut:
         social_promotion_opt_in=bool(user.social_promotion_opt_in),
         booking_capacity=user.booking_capacity or 1,
         links=stored_links(user.storefront_links),
+        appt_reminders_enabled=bool(user.appt_reminders_enabled),
+        reschedule_cutoff_hours=user.reschedule_cutoff_hours,
+        max_reschedules=user.max_reschedules,
+        cancellation_policy=user.cancellation_policy,
+        cancel_keeps_deposit=bool(user.cancel_keeps_deposit),
     )
 
 
@@ -437,6 +454,11 @@ def _apply_storefront_profile(db: Session, user, payload: StorefrontUpdateIn) ->
         user.social_promotion_opt_in = payload.social_promotion_opt_in
     if payload.booking_capacity is not None:
         user.booking_capacity = payload.booking_capacity
+    for field in ("appt_reminders_enabled", "reschedule_cutoff_hours", "max_reschedules", "cancel_keeps_deposit"):
+        if getattr(payload, field) is not None:
+            setattr(user, field, getattr(payload, field))
+    if payload.cancellation_policy is not None:
+        user.cancellation_policy = payload.cancellation_policy.strip() or None
     if payload.links is not None:
         try:
             user.storefront_links = clean_links(payload.links.model_dump())
@@ -1164,6 +1186,8 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
             ),
         },
         "hours": owner.storefront_hours,
+        # Booking terms shown before a customer books a time slot (FCCPC: state charges upfront).
+        "booking_policy": appointments.policy(owner),
         "open_now": is_open,
         "open_from": open_from,
         "open_to": open_to,
@@ -1812,24 +1836,37 @@ def list_store_requests(
         query.add_columns(pending.reference_photo.is_not(None))
         .order_by(pending.id.desc()).offset(offset).limit(limit).all()
     )
+    return {"total": query.count(), "items": [_inbox_item(row, has_photo) for row, has_photo in rows]}
+
+
+def _inbox_item(row: models.StorefrontRequest, has_photo: bool) -> dict:
     return {
-        "total": query.count(),
-        "items": [
-            {
-                "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
-                # Contact details and the full address appear once the seller invoices.
-                "customer_name": row.customer_name, "customer_phone": None, "customer_email": None,
-                "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
-                "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
-                "fulfilment_method": row.fulfilment_method,
-                "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
-                "has_photo": has_photo,
-                "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
-                **order_ops.inbox_extras(row),
-            }
-            for row, has_photo in rows
-        ],
+        "id": row.id, "created_at": row.created_at.isoformat(), "amount": str(row.amount),
+        # Contact details and the full address appear once the seller invoices.
+        "customer_name": row.customer_name, "customer_phone": None, "customer_email": None,
+        "has_phone": bool(row.customer_phone), "has_email": bool(row.customer_email),
+        "delivery_address": None, "delivery_area": _delivery_area(row.delivery_address),
+        "fulfilment_method": row.fulfilment_method,
+        "needed_by": _iso(row.needed_by), "duration_minutes": row.duration_minutes,
+        "has_photo": has_photo,
+        "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
+        **order_ops.inbox_extras(row),
     }
+
+
+@router.get("/storefront/requests/{request_id:int}")
+def get_store_request(
+    request_id: int, response: Response, data_owner_id: Annotated[int, Depends(get_data_owner_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """One pending request, as in the inbox, so it can be invoiced from elsewhere (e.g. the board)."""
+    response.headers["Cache-Control"] = "private, no-store"
+    row = db.query(models.StorefrontRequest).filter_by(
+        id=request_id, user_id=data_owner_id, status="pending",
+    ).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Order request not found. It may already be invoiced.")
+    return _inbox_item(row, row.reference_photo is not None)
 
 
 def _delivery_area(address: str | None) -> str | None:
@@ -1891,21 +1928,27 @@ def _active_orders(db: Session, owner_id: int):
         .filter(
             req.user_id == owner_id, req.status == "invoiced", models.Invoice.status != "cancelled",
             func.coalesce(req.fulfilment_status, "") != "completed",
+            # A booking the customer cancelled stays listed (marked cancelled) until its time passes.
+            or_(func.coalesce(req.fulfilment_status, "") != "cancelled", req.needed_by > models.utcnow()),
         )
     )
 
 
-def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
+def _order_out(
+    row: models.StorefrontRequest, invoice: models.Invoice | None, cash: DeliveryCash | None = None,
+) -> dict:
+    # ``invoice`` is None only for merchant (dispatch) jobs, whose fee is billed on the merchant's invoice.
     current = orders.stage(row, invoice)
+    cod_pending = cash is not None and cash.cod_amount is not None and cash.collected_at is None
     return {
         "id": row.id, "customer_name": row.customer_name, "customer_phone": row.customer_phone,
         "customer_email": row.customer_email,
-        "delivery_address": invoice.storefront_delivery_address or row.delivery_address,
+        "delivery_address": getattr(invoice, "storefront_delivery_address", None) or row.delivery_address,
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "duration_minutes": row.duration_minutes,
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
-        "invoice_id": invoice.invoice_id, "invoice_status": invoice.status,
-        "amount": str(row.order_total if row.deposit_amount is not None else invoice.amount),
+        "invoice_id": getattr(invoice, "invoice_id", None), "invoice_status": getattr(invoice, "status", None),
+        "amount": str(row.order_total if row.deposit_amount is not None else getattr(invoice, "amount", row.amount)),
         "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
         "balance_due": None if row.deposit_amount is None or orders.fully_paid(row, invoice)
         else str(row.order_total - row.deposit_amount),
@@ -1917,7 +1960,10 @@ def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
             {"status": status, "label": orders.label(status, row.fulfilment_method)}
             for status in orders.next_statuses(row, invoice)
         ],
+        # Cash on delivery the rider hasn't confirmed collecting yet (a heads-up, not a block).
+        "cod_pending": cod_pending, "cod_amount": str(cash.cod_amount) if cod_pending else None,
         **order_ops.seller_extras(row),
+        "appointment": appointments.seller_view(row, invoice),
     }
 
 
@@ -1931,7 +1977,9 @@ def list_active_orders(
     req = models.StorefrontRequest
     query = _active_orders(db, data_owner_id)
     rows = query.order_by(req.needed_by.is_(None), req.needed_by, req.id).offset(offset).limit(limit).all()
-    return {"total": query.count(), "items": [_order_out(row, invoice) for row, invoice in rows]}
+    ids = [row.id for row, _ in rows]
+    cash = {c.request_id: c for c in db.query(DeliveryCash).filter(DeliveryCash.request_id.in_(ids))} if ids else {}
+    return {"total": query.count(), "items": [_order_out(row, invoice, cash.get(row.id)) for row, invoice in rows]}
 
 
 @router.get("/storefront/requests/schedule")
@@ -1948,6 +1996,8 @@ def order_schedule(
     req = models.StorefrontRequest
     days: dict = {}
     for row, _invoice in _active_orders(db, data_owner_id).filter(req.needed_by.isnot(None)).limit(500):
+        if row.fulfilment_status == "cancelled":
+            continue
         due = row.needed_by if row.needed_by.tzinfo else row.needed_by.replace(tzinfo=timezone.utc)
         day = due.astimezone(lagos).date()
         if (day - today).days > 14:
@@ -1983,6 +2033,10 @@ def update_order_progress(
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     if payload.status not in orders.next_statuses(row, invoice):
         raise HTTPException(409, "This order can't move to that step. Refresh your orders.")
+    if payload.status in ("out_for_delivery", "completed"):
+        blocked = cod.dispatch_block(db, row)
+        if blocked:
+            raise HTTPException(409, blocked)
     row.fulfilment_status = payload.status
     row.fulfilment_updated_at = models.utcnow()
     if payload.status == "completed":
@@ -2000,7 +2054,7 @@ def update_order_progress(
         orders.buyer_phones(row),
     )
     db.commit()
-    return _order_out(row, invoice)
+    return _order_out(row, invoice, cod.cash_for(db, row))
 
 
 def _asset_bytes(url: str | None) -> bytes | None:
@@ -2167,18 +2221,30 @@ def track_order(
     current = orders.stage(row, invoice)
     due = orders.payable(row, invoice)
     settled = orders.balance_invoice(row) or invoice
+    cash = cod.cash_for(db, row) if row.fulfilment_method == "delivery" else None
+    cod_amount = cash.cod_amount if cash is not None and cash.cod_amount is not None else None
+    merchant_job = orders.is_merchant_job(row)
+    if merchant_job:
+        # The receiver never sees the dispatch fee the merchant pays: only what they hand the rider.
+        amount = str(cod.money(cod_amount)) if cod_amount else "0.00"
+    else:
+        amount = str(row.order_total or (invoice.amount if invoice else row.amount))
     return {
         "store": {
             "name": owner.business_name or owner.name, "slug": owner.storefront_slug,
             "logo_url": _presign(owner.logo_url, expires_in=_PUBLIC_ASSET_TTL), "whatsapp_url": _wa_url(owner),
         },
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
-        "steps": [] if current in ("declined", "cancelled") else orders.steps(row, invoice),
+        "steps": [] if current in ("declined", "cancelled", "no_show") else orders.steps(row, invoice),
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "duration_minutes": row.duration_minutes,
         "created_at": _iso(row.created_at), "updated_at": _iso(row.fulfilment_updated_at),
-        "amount": str(row.order_total or (invoice.amount if invoice else row.amount)),
+        "amount": amount,
         "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
+        "merchant_job": merchant_job,
+        "cod_amount": (str(cod.money(cod_amount)) if cod_amount and (cash.collected_at is None or merchant_job)
+                       else None),
+        "already_paid": merchant_job and not cod_amount,
         "lines": [
             {"description": line["description"], "quantity": line["quantity"], "product_id": line.get("product_id")}
             for line in row.lines
@@ -2186,6 +2252,8 @@ def track_order(
         "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}" if due else None,
         "payment_confirmation": payment_confirmation(settled, db) if settled else None,
         "stay": _tracking_stay(db, row, invoice),
+        "appointment": appointments.customer_view(row, invoice, owner, datetime.now(timezone.utc)),
+        "rebook_opt_out": bool(row.rebook_opt_out),
         **order_ops.tracking_extras(row),
     }
 
