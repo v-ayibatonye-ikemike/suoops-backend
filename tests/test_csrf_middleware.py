@@ -63,7 +63,14 @@ def test_safe_methods_remain_available_without_csrf(method):
     assert calls == ["protected"]
 
 
-@pytest.mark.parametrize("path", ["/auth/login", "/webhooks/whatsapp", "/webhooks/paystack"])
+@pytest.mark.parametrize("path", [
+    "/auth/login",
+    "/webhooks/whatsapp",
+    "/webhooks/paystack",
+    "/public/ride/rider-token/status",
+    "/public/ride/rider-token/location",
+    "/public/group/group-token/join",
+])
 def test_existing_exempt_routes_remain_available(path):
     client, calls = make_client()
     assert client.post(path).status_code == 200
