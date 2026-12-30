@@ -8,6 +8,11 @@ sends the invoice to the buyer. If the invoice can't be created (wallet too low,
 bank details...) nothing is created: the repeat pauses and the seller is told.
 The buyer's private link (``/repeat/{token}``) can skip the next order or stop;
 the token only ever reaches that one repeat.
+
+Anyone can check out, so a buyer-started repeat is ``pending`` and never runs (never
+charges the seller) until the seller vouches for it: by issuing the invoice for its
+first request (manual stores) or when its first online checkout is paid. Declining,
+cancelling or letting that first order lapse stops it.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
 from app.models.inventory_models import Product
-from app.models.models import StorefrontRequest, User
+from app.models.models import Invoice, StorefrontRequest, User
 from app.models.repeat_models import RepeatOrder
 from app.services import storefront_orders as orders
 from app.services.item_options import OptionError, has_config, price_item
@@ -37,6 +42,9 @@ INTERVAL_LABELS = {
 }
 FEE_NOTE = "Each repeat creates an invoice. Its SuoOps fee is charged when it's created; cancelling doesn't refund it."
 MAX_PER_CUSTOMER = 5
+PENDING_NOTE = "Starts when you send the first invoice."
+# A buyer-started repeat whose first order is never invoiced/paid in this window stops.
+FIRST_REQUEST_TTL = dt.timedelta(hours=72)  # matches storefront request expiry
 RUN_HOUR = 7  # Lagos: new repeat orders go out from 7am, never overnight.
 _REFILL = re.compile(r"\b(gas|cylinder|refill|water|sachet|dispenser|bottle)s?\b", re.I)
 
@@ -158,6 +166,7 @@ def create(
     db, owner_id: int, *, customer_name: str, customer_phone: str | None, customer_email: str | None,
     delivery_address: str | None, fulfilment_method: str | None, items: list[dict], interval: str,
     source: str, first_run_on: dt.date, started_request: StorefrontRequest | None = None,
+    first_invoice: Invoice | None = None,
 ) -> RepeatOrder:
     if interval not in INTERVALS:
         raise RepeatError("Choose daily, weekly, every 2 weeks or monthly.")
@@ -175,19 +184,27 @@ def create(
         user_id=owner_id, customer_name=customer_name[:100], customer_phone=customer_phone,
         customer_email=customer_email, delivery_address=delivery_address, fulfilment_method=fulfilment_method,
         items=stored_items(items), interval=interval, anchor_day=first_run_on.day, next_run_on=first_run_on,
-        status="active", token=orders.new_token(), source=source,
+        status="active" if source == "seller" else "pending", token=orders.new_token(), source=source,
+        first_invoice_id=getattr(first_invoice, "id", None),
     )
     db.add(repeat)
     db.flush()
     if started_request is not None:
         started_request.repeat_order_id = repeat.id
         started_request.repeat_run_on = lagos_now().date()
-        repeat.last_request_id = started_request.id
+        repeat.last_request_id = repeat.first_request_id = started_request.id
     return repeat
 
 
-def start_from_checkout(db, owner: User, payload, *, request: StorefrontRequest | None = None) -> RepeatOrder:
-    """Buyer chose "repeat" at checkout: this order is the first; the next is one interval from today."""
+def start_from_checkout(
+    db, owner: User, payload, *, request: StorefrontRequest | None = None, invoice: Invoice | None = None,
+) -> RepeatOrder:
+    """Buyer chose "repeat" at checkout: this order is the first; the next is one interval from today.
+
+    The repeat stays ``pending`` until ``request`` is invoiced by the seller or ``invoice`` is paid.
+    """
+    if request is None and invoice is None:
+        raise RepeatError("A repeat needs its first order.")
     today = lagos_now().date()
     return create(
         db, owner.id, customer_name=payload.customer_name.strip(),
@@ -197,6 +214,7 @@ def start_from_checkout(db, owner: User, payload, *, request: StorefrontRequest 
         fulfilment_method=request.fulfilment_method if request is not None else None,
         items=payload.items, interval=payload.repeat_interval, source="store",
         first_run_on=next_date(payload.repeat_interval, today, today.day), started_request=request,
+        first_invoice=invoice,
     )
 
 
@@ -443,7 +461,7 @@ def run_one(db, repeat: RepeatOrder, today: dt.date) -> str:
 def run_due(db, now: dt.datetime | None = None, limit: int = 200) -> dict[str, int]:
     """Create today's repeat orders (Lagos). Safe to run hourly: each run date is claimed once."""
     now = (now or lagos_now()).astimezone(orders._lagos())
-    stats = {"created": 0, "paused": 0, "skipped": 0}
+    stats = {"created": 0, "paused": 0, "skipped": 0, **reconcile_pending(db, now)}
     if now.hour < RUN_HOUR:
         return stats
     today = now.date()
@@ -459,6 +477,109 @@ def run_due(db, now: dt.datetime | None = None, limit: int = 200) -> dict[str, i
         except Exception:  # noqa: BLE001 - one bad repeat must not block the rest
             db.rollback()
             logger.exception("Repeat order %s failed", repeat_id)
+    return stats
+
+
+# ── Activation of buyer-started repeats ───────────────────────────────────────
+
+
+def _activate(repeat: RepeatOrder, today: dt.date | None = None) -> bool:
+    if repeat.status != "pending":
+        return False
+    repeat.status = "active"
+    # The first order already covers today; the first cycle is always after it.
+    _roll_forward(repeat, today or lagos_now().date())
+    return True
+
+
+def _stop_pending(repeat: RepeatOrder, why: str) -> bool:
+    if repeat.status == "stopped":
+        return False
+    repeat.status = "stopped"
+    logger.info("Repeat order %s stopped: %s", repeat.id, why)
+    return True
+
+
+def _for_request(db, request: StorefrontRequest) -> RepeatOrder | None:
+    if not request.repeat_order_id:
+        return None
+    repeat = db.get(RepeatOrder, request.repeat_order_id)
+    if repeat is None or repeat.user_id != request.user_id or repeat.first_request_id != request.id:
+        return None
+    return repeat
+
+
+def on_request_invoiced(db, request: StorefrontRequest) -> None:
+    """The seller issued the invoice for a repeat's first request: the repeat can start.
+
+    Called inside the invoice-creation transaction, so a failed invoice leaves it pending.
+    """
+    repeat = _for_request(db, request)
+    if repeat is not None:
+        _activate(repeat)
+
+
+def on_request_closed(db, request: StorefrontRequest) -> None:
+    """The seller declined (or let lapse) a repeat's first request: never start it."""
+    repeat = _for_request(db, request)
+    if repeat is not None and repeat.status == "pending":
+        _stop_pending(repeat, f"first request {request.status}")
+
+
+def _first_invoice_repeats(db, invoice: Invoice) -> list[RepeatOrder]:
+    request_ids = [rid for (rid,) in db.query(StorefrontRequest.id).filter(
+        StorefrontRequest.invoice_id == invoice.id, StorefrontRequest.user_id == invoice.issuer_id,
+    )]
+    match = RepeatOrder.first_invoice_id == invoice.id
+    if request_ids:
+        match = match | RepeatOrder.first_request_id.in_(request_ids)
+    return db.query(RepeatOrder).filter(RepeatOrder.user_id == invoice.issuer_id, match).all()
+
+
+def on_invoice_status(db, invoice: Invoice, status: str) -> None:
+    """Paying a repeat's first invoice starts it; cancelling its first invoice stops it."""
+    if status not in ("paid", "cancelled") or invoice.id is None:
+        return
+    for repeat in _first_invoice_repeats(db, invoice):
+        if status == "paid":
+            _activate(repeat)
+        else:
+            _stop_pending(repeat, "first invoice cancelled")
+
+
+def reconcile_pending(db, now: dt.datetime | None = None, limit: int = 500) -> dict[str, int]:
+    """Backstop for the hooks: start or stop pending repeats from their first order's state."""
+    now = now or lagos_now()
+    stats = {"activated": 0, "stopped": 0}
+    escrow_ttl = dt.timedelta(hours=settings.ESCROW_PENDING_ORDER_TTL_HOURS)
+
+    def older(value: dt.datetime | None, ttl: dt.timedelta) -> bool:
+        if value is None:
+            return True
+        return (value if value.tzinfo else value.replace(tzinfo=dt.UTC)) <= now - ttl
+
+    for repeat in db.query(RepeatOrder).filter(RepeatOrder.status == "pending").order_by(RepeatOrder.id).limit(limit):
+        changed = None
+        if repeat.first_invoice_id is not None:
+            invoice = db.get(Invoice, repeat.first_invoice_id)
+            if invoice is not None and invoice.status == "paid":
+                changed = "activated" if _activate(repeat, now.date()) else None
+            elif invoice is None or invoice.status == "cancelled" or older(invoice.created_at, escrow_ttl):
+                changed = "stopped" if _stop_pending(repeat, "first checkout not paid") else None
+        elif repeat.first_request_id is not None:
+            request = db.get(StorefrontRequest, repeat.first_request_id)
+            invoice = request.invoice if request is not None else None
+            if request is not None and request.status == "invoiced" and invoice is not None \
+                    and invoice.status != "cancelled":
+                changed = "activated" if _activate(repeat, now.date()) else None
+            elif request is None or request.status != "pending" or older(request.created_at, FIRST_REQUEST_TTL):
+                changed = "stopped" if _stop_pending(repeat, "first request not invoiced") else None
+        elif older(repeat.created_at, FIRST_REQUEST_TTL):
+            changed = "stopped" if _stop_pending(repeat, "no first order") else None
+        if changed:
+            stats[changed] += 1
+    if stats["activated"] or stats["stopped"]:
+        db.commit()
     return stats
 
 
@@ -509,6 +630,7 @@ def seller_out(db, repeat: RepeatOrder) -> dict:
         "latest_request": _request_out(latest_request(db, repeat)),
         "created_at": repeat.created_at.isoformat() if repeat.created_at else None,
         "fee_note": FEE_NOTE,
+        "status_note": PENDING_NOTE if repeat.status == "pending" else None,
     }
 
 
@@ -537,6 +659,10 @@ def public_out(db, repeat: RepeatOrder) -> dict:
         "items": item_names(db, repeat),
         "latest_request": _request_out(latest),
         "pay_url": pay_url(invoice.invoice_id) if unpaid else None,
+        "status_note": (
+            ("Starts once the store sends your first invoice." if repeat.first_request_id
+             else "Starts once your first order is paid.") if repeat.status == "pending" else None
+        ),
         "can_skip": repeat.status == "active",
         "can_stop": repeat.status != "stopped",
     }
@@ -586,6 +712,11 @@ def seller_action(repeat: RepeatOrder, action: str, today: dt.date | None = None
     today = today or lagos_now().date()
     if repeat.status == "stopped":
         raise RepeatError("This repeat has stopped. Set up a new one instead.")
+    if repeat.status == "pending" and action != "stop":
+        raise RepeatError(
+            "This repeat starts when you send the first invoice."
+            if repeat.first_request_id else "This repeat starts when the buyer pays the first order."
+        )
     if action == "pause":
         repeat.status = "paused"
     elif action == "resume":

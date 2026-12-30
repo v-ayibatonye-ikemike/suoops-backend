@@ -1,5 +1,6 @@
 import datetime as dt
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,7 @@ from app.services import repeat_orders
 from tests.test_storefront_checkout_safety import (
     INBOX,
     REQUESTS,
+    _invoice_request,
     _track,
     manual_store,  # noqa: F401 - shared fixture
 )
@@ -26,7 +28,7 @@ def sent_invoices(monkeypatch):
 
 
 @pytest.fixture
-def weekly(client, db_session, manual_store):  # noqa: F811
+def pending_weekly(client, db_session, manual_store):  # noqa: F811
     owner, product, payload, notify = manual_store
     product.track_stock = False
     db_session.commit()
@@ -38,6 +40,17 @@ def weekly(client, db_session, manual_store):  # noqa: F811
     assert response.status_code == 201, response.text
     repeat = db_session.query(RepeatOrder).one()
     return owner, product, payload, notify, repeat, response.json()
+
+
+@pytest.fixture
+def weekly(client, db_session, monkeypatch, pending_weekly):
+    """A buyer-started repeat the seller has vouched for by sending the first invoice."""
+    repeat = pending_weekly[4]
+    assert repeat.status == "pending"
+    first_invoice = _invoice_request(client, monkeypatch)
+    db_session.refresh(repeat)
+    assert repeat.status == "active"
+    return (*pending_weekly, first_invoice)
 
 
 def _lagos(day: dt.date, hour: int) -> dt.datetime:
@@ -56,7 +69,7 @@ def _cycle_rows(db_session, repeat):
 def test_checkout_starts_a_repeat_and_each_cycle_gets_one_order_and_one_charged_invoice(
     client, db_session, weekly, sent_invoices,
 ):
-    owner, product, _, notify, repeat, created = weekly
+    owner, product, _, notify, repeat, created, _ = weekly
     today = repeat_orders.lagos_now().date()
     assert repeat.next_run_on == today + dt.timedelta(days=7) and repeat.status == "active"
     assert created["repeat_url"].endswith(repeat.token) and len(repeat.token) >= 32
@@ -65,8 +78,9 @@ def test_checkout_starts_a_repeat_and_each_cycle_gets_one_order_and_one_charged_
     assert _track(client, created["tracking_url"]).json()["repeat"]["url"] == created["repeat_url"]
 
     due = repeat.next_run_on
+    db_session.refresh(owner)
     wallet = owner.wallet_balance_kobo
-    assert repeat_orders.run_due(db_session, _lagos(due, 6)) == {"created": 0, "paused": 0, "skipped": 0}
+    assert repeat_orders.run_due(db_session, _lagos(due, 6))["created"] == 0
     notify.reset_mock()
     assert repeat_orders.run_due(db_session, _lagos(due, 7))["created"] == 1
     assert repeat_orders.run_due(db_session, _lagos(due, 8))["created"] == 0
@@ -75,7 +89,7 @@ def test_checkout_starts_a_repeat_and_each_cycle_gets_one_order_and_one_charged_
     # Even if the schedule were rolled back (e.g. a retried task), a run date never gets a second order.
     repeat.next_run_on = due
     db_session.commit()
-    assert repeat_orders.run_due(db_session, _lagos(due, 9)) == {"created": 0, "paused": 0, "skipped": 1}
+    assert repeat_orders.run_due(db_session, _lagos(due, 9))["skipped"] == 1
     rows = _cycle_rows(db_session, repeat)
     assert len(rows) == 2 and rows[1].repeat_run_on == due and rows[1].status == "invoiced"
     assert rows[1].tracking_token != rows[0].tracking_token
@@ -84,7 +98,7 @@ def test_checkout_starts_a_repeat_and_each_cycle_gets_one_order_and_one_charged_
     assert invoice.amount == Decimal("18000.00") and invoice.status == "pending"
     assert [(line.description, line.quantity) for line in invoice.lines] == [("Cake", 2)]
     assert invoice.source_message_key == f"repeat:{repeat.id}:{due.isoformat()}"
-    assert db_session.query(models.Invoice).filter_by(issuer_id=owner.id).count() == 1
+    assert db_session.query(models.Invoice).filter_by(issuer_id=owner.id).count() == 2  # first + this cycle
     db_session.refresh(owner)
     assert invoice.platform_fee_kobo == 5000 and owner.wallet_balance_kobo == wallet - 5000
     assert sent_invoices == [invoice.invoice_id]
@@ -98,22 +112,23 @@ def test_checkout_starts_a_repeat_and_each_cycle_gets_one_order_and_one_charged_
 
 
 def test_low_wallet_pauses_the_repeat_and_creates_nothing(db_session, weekly, sent_invoices):
-    owner, _, _, notify, repeat, _ = weekly
+    owner, _, _, notify, repeat, _, _ = weekly
     owner.wallet_balance_kobo = 4000
     db_session.commit()
     notify.reset_mock()
     assert repeat_orders.run_due(db_session, _lagos(repeat.next_run_on, 9))["paused"] == 1
     db_session.refresh(repeat)
     assert repeat.status == "paused" and len(_cycle_rows(db_session, repeat)) == 1
-    assert db_session.query(models.Invoice).count() == 0 and sent_invoices == []
+    assert db_session.query(models.Invoice).count() == 1 and sent_invoices == []  # only the first order's
     assert any("wallet" in call.args[-1] for call in notify.call_args_list if call.args[0] == owner.email)
 
 
 def test_small_repeats_still_pay_the_minimum_fee(db_session, weekly, sent_invoices):
-    owner, product, _, _, repeat, _ = weekly
+    owner, product, _, _, repeat, _, _ = weekly
     product.selling_price = Decimal("40")
     product.storefront_discount_percent = 0
     db_session.commit()
+    db_session.refresh(owner)
     wallet = owner.wallet_balance_kobo
     assert repeat_orders.run_due(db_session, _lagos(repeat.next_run_on, 9))["created"] == 1
     invoice = db_session.get(models.Invoice, _cycle_rows(db_session, repeat)[-1].invoice_id)
@@ -131,7 +146,7 @@ def test_small_repeats_still_pay_the_minimum_fee(db_session, weekly, sent_invoic
 
 
 def test_run_skips_unavailable_items_and_pauses_when_nothing_is_left(db_session, weekly):
-    _, product, _, _, repeat, _ = weekly
+    _, product, _, _, repeat, _, _ = weekly
     product.allow_repeat = False
     db_session.commit()
     assert repeat_orders.run_due(db_session, _lagos(repeat.next_run_on, 9))["paused"] == 1
@@ -140,27 +155,26 @@ def test_run_skips_unavailable_items_and_pauses_when_nothing_is_left(db_session,
 
 
 def test_buyer_link_is_scoped_to_one_repeat(client, db_session, weekly, sent_invoices):
-    _, _, payload, _, repeat, created = weekly
+    _, _, payload, _, repeat, created, first_invoice = weekly
     other = client.post(REQUESTS, json={**payload, "customer_email": "other@example.com", "repeat_interval": "monthly"})
     other_repeat = db_session.query(RepeatOrder).filter(RepeatOrder.id != repeat.id).one()
     token = _token(created["repeat_url"])
     assert other.status_code == 201
 
     view = client.get(f"/public/repeats/{token}").json()
-    assert view["interval"] == "weekly" and "buyer@example.com" not in str(view) and view["pay_url"] is None
+    assert view["interval"] == "weekly" and "buyer@example.com" not in str(view)
+    assert view["pay_url"].endswith(first_invoice["invoice_id"])
     assert client.get("/public/repeats/" + "x" * 32).status_code == 404
     assert client.post(f"/public/repeats/{token}/confirm").status_code == 422
 
-    repeat_orders.run_due(db_session, _lagos(repeat.next_run_on, 9))
-    view = client.get(f"/public/repeats/{token}").json()
-    assert view["pay_url"].endswith(view["latest_request"]["invoice_id"])
+    assert view["latest_request"]["invoice_id"] == first_invoice["invoice_id"]
     assert client.post(f"/public/repeats/{token}/stop").json()["status"] == "stopped"
     db_session.refresh(other_repeat)
-    assert other_repeat.status == "active"
+    assert other_repeat.status == "pending"
 
 
 def test_skip_moves_the_next_order_on_by_one_cycle(client, db_session, weekly):
-    _, _, _, _, repeat, created = weekly
+    _, _, _, _, repeat, created, _ = weekly
     token = _token(created["repeat_url"])
     before = repeat.next_run_on
     skipped = client.post(f"/public/repeats/{token}/skip").json()
@@ -171,7 +185,7 @@ def test_skip_moves_the_next_order_on_by_one_cycle(client, db_session, weekly):
 def test_seller_lists_sets_up_and_controls_repeats_for_their_own_store_only(
     client, db_session, weekly, monkeypatch, sent_invoices,
 ):
-    owner, product, _, _, repeat, _ = weekly
+    owner, product, _, _, repeat, _, _ = weekly
     listed = client.get(REPEATS).json()
     assert listed["total"] == 1 and listed["items"][0]["items"] == ["2 × Cake"]
     start = repeat_orders.lagos_now().date() + dt.timedelta(days=3)
@@ -182,6 +196,7 @@ def test_seller_lists_sets_up_and_controls_repeats_for_their_own_store_only(
         "first_run_on": start.isoformat(), "items": [{"product_id": product.id, "quantity": 1}],
     })
     assert made.status_code == 201, made.text
+    assert made.json()["status"] == "active"  # the seller's own repeats start straight away
     assert made.json()["source"] == "seller" and made.json()["customer_phone"] == "+2348030000000"
     assert made.json()["estimate"]["fee"]["naira"] == "50" and "refund" in made.json()["fee_note"]
     preview = client.post(f"{REPEATS}/preview", json={"items": [{"product_id": product.id, "quantity": 3}]}).json()
@@ -213,8 +228,108 @@ def test_monthly_repeats_keep_their_day_of_month():
 
 
 def test_refill_items_get_running_low_copy(db_session, weekly):
-    _, _, _, _, repeat, _ = weekly
+    _, _, _, _, repeat, _, _ = weekly
     lines = [{"description": "12.5kg gas refill", "quantity": 1, "product_id": 1}]
     assert repeat_orders.buyer_message(repeat, "GasCo", lines, 15000, "INV-1").startswith("Running low?")
     cake = [{"description": "Cake", "quantity": 1, "product_id": 1}]
     assert repeat_orders.buyer_message(repeat, "Bakes", cake, 15000, "INV-1").startswith("Your repeat order from Bakes")
+
+
+def _cycles(db_session, repeat):
+    return db_session.query(models.StorefrontRequest).filter(
+        models.StorefrontRequest.repeat_order_id == repeat.id, models.StorefrontRequest.id != repeat.first_request_id,
+    ).count()
+
+
+def test_buyer_started_repeats_wait_for_the_sellers_first_invoice(client, db_session, pending_weekly, sent_invoices):
+    owner, _, _, _, repeat, created = pending_weekly
+    wallet = owner.wallet_balance_kobo
+    token = _token(created["repeat_url"])
+    assert repeat.status == "pending" and repeat.first_request_id is not None
+    today = repeat_orders.lagos_now().date()
+    repeat.next_run_on = today  # even when due, a pending repeat never runs
+    db_session.commit()
+    for hour in (9, 10):
+        assert repeat_orders.run_due(db_session, _lagos(today, hour))["created"] == 0
+    db_session.refresh(repeat)
+    assert repeat.status == "pending"
+    db_session.refresh(owner)
+    assert owner.wallet_balance_kobo == wallet and db_session.query(models.Invoice).count() == 0
+    assert _cycles(db_session, repeat) == 0 and sent_invoices == []
+
+    row = client.get(REPEATS).json()["items"][0]
+    assert row["status"] == "pending" and row["status_note"] == "Starts when you send the first invoice."
+    path = f"{REPEATS}/{repeat.id}"
+    assert client.patch(path, json={"action": "resume"}).status_code == 409
+    assert client.post(f"/public/repeats/{token}/skip").status_code == 409
+    assert "first invoice" in client.get(f"/public/repeats/{token}").json()["status_note"]
+
+
+def test_declining_the_first_request_stops_the_repeat(client, db_session, pending_weekly):
+    repeat = pending_weekly[4]
+    assert client.delete(f"/inventory/storefront/requests/{repeat.first_request_id}").status_code == 204
+    db_session.refresh(repeat)
+    assert repeat.status == "stopped"
+
+
+def test_unissued_first_request_lapses_and_stops_the_repeat(db_session, pending_weekly):
+    repeat = pending_weekly[4]
+    created = repeat.created_at if repeat.created_at.tzinfo else repeat.created_at.replace(tzinfo=dt.UTC)
+    assert repeat_orders.reconcile_pending(db_session, created + dt.timedelta(hours=71))["stopped"] == 0
+    assert repeat_orders.reconcile_pending(db_session, created + dt.timedelta(hours=73))["stopped"] == 1
+    db_session.refresh(repeat)
+    assert repeat.status == "stopped"
+
+
+def test_cancelling_the_first_invoice_stops_the_repeat(db_session, weekly, sent_invoices):
+    from app.services.invoice_service import build_invoice_service
+
+    owner, _, _, _, repeat, _, first_invoice = weekly
+    service = build_invoice_service(db_session, user_id=owner.id)
+    service.update_status(owner.id, first_invoice["invoice_id"], "cancelled")
+    db_session.refresh(repeat)
+    assert repeat.status == "stopped"
+    assert repeat_orders.run_due(db_session, _lagos(repeat.next_run_on, 9))["created"] == 0
+
+
+def _online_repeat(db_session, owner, product):
+    from app.services.invoice_service import build_invoice_service
+
+    invoice = build_invoice_service(db_session, user_id=owner.id).create_invoice(owner.id, {
+        "customer_name": "Buyer", "customer_email": "buyer@example.com", "amount": Decimal("18000"),
+        "lines": [{"description": "Cake", "quantity": 2, "unit_price": Decimal("9000")}],
+    })
+    payload = SimpleNamespace(
+        customer_name="Buyer", customer_phone=None, customer_email="buyer@example.com", delivery_address=None,
+        items=[{"product_id": product.id, "quantity": 2}], repeat_interval="weekly",
+    )
+    repeat = repeat_orders.start_from_checkout(db_session, owner, payload, invoice=invoice)
+    db_session.commit()
+    return repeat, invoice
+
+
+def test_online_repeats_start_when_the_first_checkout_is_paid(db_session, manual_store):  # noqa: F811
+    from app.services.invoice_service import build_invoice_service
+
+    owner, product, _, _ = manual_store
+    repeat, invoice = _online_repeat(db_session, owner, product)
+    assert repeat.status == "pending" and repeat.first_invoice_id == invoice.id
+    today = repeat_orders.lagos_now().date()
+    repeat.next_run_on = today
+    db_session.commit()
+    assert repeat_orders.run_due(db_session, _lagos(today, 9))["created"] == 0
+    build_invoice_service(db_session, user_id=owner.id).update_status(
+        owner.id, invoice.invoice_id, "paid", via_online=True, force=True,
+    )
+    db_session.refresh(repeat)
+    assert repeat.status == "active" and repeat.next_run_on > today
+
+
+def test_abandoned_online_checkout_stops_the_repeat(db_session, manual_store):  # noqa: F811
+    owner, product, _, _ = manual_store
+    repeat, invoice = _online_repeat(db_session, owner, product)
+    created = invoice.created_at if invoice.created_at.tzinfo else invoice.created_at.replace(tzinfo=dt.UTC)
+    assert repeat_orders.reconcile_pending(db_session, created + dt.timedelta(hours=1))["stopped"] == 0
+    assert repeat_orders.reconcile_pending(db_session, created + dt.timedelta(hours=25))["stopped"] == 1
+    db_session.refresh(repeat)
+    assert repeat.status == "stopped"

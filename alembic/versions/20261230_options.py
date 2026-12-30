@@ -37,6 +37,8 @@ def upgrade() -> None:
         sa.Column("token", sa.String(64), nullable=False, unique=True),
         sa.Column("source", sa.String(10), nullable=False, server_default="store"),
         sa.Column("last_request_id", sa.Integer(), nullable=True),
+        sa.Column("first_request_id", sa.Integer(), nullable=True),
+        sa.Column("first_invoice_id", sa.Integer(), nullable=True),
         sa.Column("last_run_on", sa.Date(), nullable=True),
         sa.Column("created_at", _TS, nullable=False),
         sa.Column("updated_at", _TS, nullable=True),

@@ -349,6 +349,10 @@ class InvoiceCreationMixin:
             pending.status = "invoiced"
             pending.invoice = invoice
             pending.reference_photo = None
+            if pending.repeat_order_id is not None:
+                from app.services import repeat_orders
+
+                repeat_orders.on_request_invoiced(self.db, pending)
         invoice.source_message_key = source_message_key
         try:
             if invoice_type == "expense" and data.get("purchase_order_id") is not None:

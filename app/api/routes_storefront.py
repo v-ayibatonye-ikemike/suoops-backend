@@ -1788,8 +1788,9 @@ def request_store_invoice(
             raise HTTPException(422, str(exc)) from exc
         repeat_link = repeat_orders.repeat_url(repeat.token)
         repeat_note = (
-            f" You asked to repeat this order {repeat_orders.INTERVAL_LABELS[repeat.interval]}; "
-            f"each repeat comes with its own invoice. Skip or stop any time: {repeat_link}"
+            f" You asked to repeat this order {repeat_orders.INTERVAL_LABELS[repeat.interval]}. "
+            "It starts once the store sends your first invoice, and each repeat comes with its own invoice. "
+            f"Skip or stop any time: {repeat_link}"
         )
     store_name = owner.business_name or owner.name or "the seller"
     seller_phone = owner.phone if owner.phone_verified else None
@@ -1939,6 +1940,10 @@ def dismiss_store_request(
     # Declined requests keep only what the buyer's tracking page shows.
     row.status = "declined"
     row.customer_phone = row.customer_email = row.delivery_address = row.reference_photo = None
+    if row.repeat_order_id is not None:
+        from app.services import repeat_orders
+
+        repeat_orders.on_request_closed(db, row)
     owner = db.get(models.User, data_owner_id)
     store_name = owner.business_name or owner.name or "The seller"
     background_tasks.add_task(
@@ -2566,7 +2571,7 @@ async def create_store_order(
         from app.services import repeat_orders
 
         try:
-            repeat = repeat_orders.start_from_checkout(db, owner, payload)
+            repeat = repeat_orders.start_from_checkout(db, owner, payload, invoice=invoice)
             repeat.delivery_address = (payload.delivery_note or "").strip()[:200] or None
             repeat.fulfilment_method = None if no_delivery else "delivery"
             db.commit()
