@@ -591,11 +591,18 @@ def execute(db: Session, payload: SMEOnboardPayload, admin: AdminUser) -> SMEOnb
 
     referral_recorded = False
     if record_referral and payload.referral_code:
+        from app.services.referral_rewards import is_self_referral
         from app.services.referral_service import ReferralService
 
-        referral_recorded = ReferralService(db).record_referral(payload.referral_code, user.id) is not None
-        if not referral_recorded:
-            warnings.append(f"Referral code “{payload.referral_code}” could not be recorded.")
+        service = ReferralService(db)
+        code_obj = service.get_code_by_string(payload.referral_code)
+        referrer = db.get(models.User, code_obj.user_id) if code_obj else None
+        if referrer is not None and is_self_referral(referrer, user):
+            warnings.append(f"Referral code “{payload.referral_code}” belongs to this business, so it was ignored.")
+        else:
+            referral_recorded = service.record_referral(payload.referral_code, user.id) is not None
+            if not referral_recorded:
+                warnings.append(f"Referral code “{payload.referral_code}” could not be recorded.")
 
     # 2. Starter wallet (everything else is free; invoices draw small fees from it).
     current = int(user.wallet_balance_kobo or 0)
