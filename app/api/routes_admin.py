@@ -1202,6 +1202,12 @@ def update_influencer(
 # ============================================================================
 
 
+@router.get("/niches", response_model=list[sme_onboarding.NicheOption])
+def list_niches(admin_user=Depends(get_current_admin)) -> Any:
+    """Business niches (key, label, bookings/orders/stays mode) for the onboarding form."""
+    return sme_onboarding.niche_options()
+
+
 @router.post("/sme-onboard/preview", response_model=sme_onboarding.SMEOnboardPreview)
 def preview_sme_onboard(
     payload: sme_onboarding.SMEOnboardPayload,

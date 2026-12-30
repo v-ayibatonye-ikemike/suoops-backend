@@ -8,7 +8,10 @@ from app.api.main import app
 from app.api.routes_admin_auth import get_current_admin
 from app.models import models
 from app.models.admin_models import AdminUser, ConciergeLog
+from app.models.referral_models import Referral
 from app.models.team_models import Team, TeamInvitation
+from app.services import business_niche, sme_onboarding
+from app.services.referral_service import ReferralService
 
 
 @pytest.fixture
@@ -122,3 +125,91 @@ def test_recent_reports_activation(client, db_session, admin):
     body = res.json()
     assert (body["total"], body["activated"], body["activation_rate"]) == (2, 1, 50.0)
     assert {i["id"]: i["invoices"] for i in body["items"]} == {active.id: 1, idle.id: 0}
+
+
+def test_niche_list_covers_every_backend_niche(client, admin):
+    res = client.get("/admin/niches")
+
+    assert res.status_code == 200, res.text
+    options = {n["key"]: n for n in res.json()}
+    assert set(options) == set(business_niche.NICHES)
+    assert options["auto_repair"] == {"key": "auto_repair", "label": "Mechanic & auto repair", "mode": "bookings"}
+    assert options["hotel"]["mode"] == "stays" and options["food"]["mode"] == "orders"
+
+
+def test_onboard_sets_niche_for_new_user_and_tailors_message(client, db_session, admin, whatsapp):
+    res = client.post("/admin/sme-onboard", json={**PAYLOAD, "business_type": None, "business_niche": "auto_repair"})
+
+    assert res.status_code == 201, res.text
+    body = res.json()
+    user = db_session.get(models.User, body["user_id"])
+    assert user.business_niche == "auto_repair" and user.business_niche_confirmed_at is not None
+    assert (body["business_niche"], body["niche_updated"]) == ("auto_repair", True)
+    assert "job card" in body["whatsapp_message"]
+    assert sme_onboarding.PAYMENT_LINE in body["whatsapp_message"]
+    assert body["warnings"] == []
+
+
+@pytest.mark.parametrize(
+    ("business_type", "niche"),
+    [("bar_restaurant", "food"), ("salon_beauty", "beauty"), ("retail_shop", "retail"), ("services_freelance", None)],
+)
+def test_legacy_business_type_maps_to_niche(client, db_session, admin, whatsapp, business_type, niche):
+    res = client.post("/admin/sme-onboard", json={**PAYLOAD, "business_type": business_type, "staff_emails": []})
+
+    assert res.status_code == 201, res.text
+    assert db_session.get(models.User, res.json()["user_id"]).business_niche == niche
+    assert res.json()["business_niche"] == niche
+
+
+def test_existing_niche_kept_unless_admin_picks_one(client, db_session, admin, whatsapp):
+    owner = models.User(name="Chidi", phone="+2348031112222", business_niche="hotel")
+    db_session.add(owner)
+    db_session.commit()
+
+    preview = client.post("/admin/sme-onboard/preview", json=PAYLOAD).json()
+    assert preview["business_niche"] == "hotel"
+    assert any("won't be changed" in w for w in preview["warnings"])
+
+    kept = client.post("/admin/sme-onboard", json={**PAYLOAD, "staff_emails": []}).json()
+    db_session.refresh(owner)
+    assert owner.business_niche == "hotel" and kept["niche_updated"] is False
+    assert "room board" in kept["whatsapp_message"]
+
+    changed = client.post("/admin/sme-onboard", json={**PAYLOAD, "staff_emails": [], "business_niche": "food"}).json()
+    db_session.refresh(owner)
+    assert owner.business_niche == "food" and changed["niche_updated"] is True
+
+
+def test_onboard_rejects_unknown_niche(client, admin):
+    res = client.post("/admin/sme-onboard", json={**PAYLOAD, "business_niche": "spaceships"})
+    assert res.status_code == 422
+
+
+def test_referral_code_attributes_new_users_only(client, db_session, admin, whatsapp):
+    agent = models.User(name="Agent", phone="+2348039999999")
+    db_session.add(agent)
+    db_session.commit()
+    code = ReferralService(db_session).get_or_create_referral_code(agent.id).code
+
+    res = client.post("/admin/sme-onboard", json={**PAYLOAD, "staff_emails": [], "referral_code": code})
+    assert res.status_code == 201, res.text
+    body = res.json()
+    assert body["referral_recorded"] is True and body["warnings"] == []
+    referral = db_session.query(Referral).one()
+    assert (referral.referrer_id, referral.referred_id) == (agent.id, body["user_id"])
+
+    again = client.post("/admin/sme-onboard", json={**PAYLOAD, "staff_emails": [], "referral_code": code}).json()
+    assert again["referral_recorded"] is False
+    assert any("new accounts" in w for w in again["warnings"])
+    assert db_session.query(Referral).count() == 1
+
+
+def test_unknown_referral_code_warns_without_failing(client, db_session, admin, whatsapp):
+    res = client.post("/admin/sme-onboard", json={**PAYLOAD, "staff_emails": [], "referral_code": "NOPE123"})
+
+    assert res.status_code == 201, res.text
+    body = res.json()
+    assert body["referral_recorded"] is False
+    assert any("NOPE123" in w and "not found" in w for w in body["warnings"])
+    assert db_session.query(Referral).count() == 0

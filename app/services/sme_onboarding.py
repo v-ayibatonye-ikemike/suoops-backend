@@ -1,8 +1,15 @@
 """Concierge onboarding of an SME by a SuoOps admin.
 
 ``preview`` is a read-only dry run that shows the admin exactly what ``execute``
-will do (existing account, wallet top-up, invite outcomes, WhatsApp copy), so the
-form can confirm before anything is created or sent.
+will do (existing account, wallet top-up, niche, invite outcomes, WhatsApp copy),
+so the form can confirm before anything is created or sent.
+
+Niche: an explicit ``business_niche`` is always saved (even over a niche the owner
+already chose). The legacy ``business_type`` only fills in a niche when the account
+has none, so it never overwrites the owner's own choice.
+
+Referral: ``referral_code`` attributes a *new* account to a field agent/influencer
+code. Unknown codes and codes sent for existing accounts are ignored with a warning.
 """
 
 from __future__ import annotations
@@ -14,13 +21,14 @@ import time
 from typing import Literal
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models import models
 from app.models.admin_models import AdminUser, ConciergeLog
 from app.models.team_models import InvitationStatus, Team, TeamInvitation, TeamMember
+from app.services import business_niche as niche_service
 from app.utils.phone import get_phone_variants, normalize_phone
 
 logger = logging.getLogger(__name__)
@@ -41,9 +49,27 @@ class SMEOnboardPayload(BaseModel):
     phone: str = Field(min_length=7, max_length=20)
     name: str = Field(min_length=1, max_length=120)
     business_name: str = Field(min_length=1, max_length=160)
-    business_type: BusinessType = "general"
+    business_niche: str | None = Field(default=None, description="A niche key; overrides the owner's saved niche.")
+    # Legacy: mapped to a niche (see LEGACY_TYPE_NICHE) and only used when the account has no niche.
+    business_type: BusinessType | None = None
     staff_emails: list[EmailStr] = Field(default_factory=list, max_length=MAX_STAFF_INVITES)
     notes: str | None = Field(default=None, max_length=1000)
+    referral_code: str | None = Field(default=None, max_length=64)
+
+    @field_validator("business_niche")
+    @classmethod
+    def _known_niche(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        value = value.lower()
+        if value not in niche_service.NICHES:
+            raise ValueError(f"Unknown business niche: {value}")
+        return value
+
+    @field_validator("referral_code")
+    @classmethod
+    def _blank_code(cls, value: str | None) -> str | None:
+        return value or None
 
 
 class ExistingAccount(BaseModel):
@@ -67,6 +93,8 @@ class InvitePlan(BaseModel):
 class SMEOnboardPreview(BaseModel):
     phone: str
     existing_account: ExistingAccount | None
+    business_niche: str | None
+    business_niche_label: str | None
     wallet_topup_naira: float
     wallet_after_naira: float
     invites: list[InvitePlan]
@@ -86,6 +114,11 @@ class SMEOnboardResult(BaseModel):
     whatsapp_sent: bool
     whatsapp_message: str
     message: str
+    business_niche: str | None = None
+    business_niche_label: str | None = None
+    niche_updated: bool = False
+    referral_recorded: bool = False
+    warnings: list[str] = Field(default_factory=list)
 
 
 class OnboardedBusiness(BaseModel):
@@ -97,6 +130,8 @@ class OnboardedBusiness(BaseModel):
     last_login: dt.datetime | None
     invoices: int
     first_invoice_at: dt.datetime | None
+    business_niche: str | None = None
+    business_niche_label: str | None = None
 
 
 class RecentOnboardings(BaseModel):
@@ -106,55 +141,228 @@ class RecentOnboardings(BaseModel):
     items: list[OnboardedBusiness]
 
 
-# ── WhatsApp copy ────────────────────────────────────────────────────────────
-# Short on purpose: one clear first action, then where to go next.
-_TYPE_COPY: dict[str, tuple[str, str, str]] = {
-    # (emoji, invoice example, extra tip)
-    "bar_restaurant": (
-        "🍻",
-        "invoice Chidi 08012345678, 5000 drinks, 3000 pepper soup",
-        "Add your drinks & menu at suoops.com → Products to get low-stock alerts.",
-    ),
-    "salon_beauty": (
-        "💅",
-        "invoice Amaka 08098765432, 15000 braids, 5000 nails",
-        "List your services & supplies at suoops.com → Products so invoicing is one tap.",
-    ),
-    "retail_shop": (
-        "🛍️",
-        "invoice Joy 08012345678, 10000 shoes, 5000 bag",
-        "Add your products & stock at suoops.com → Products — we alert you before you run out.",
-    ),
-    "services_freelance": (
-        "💼",
-        "invoice Tunde 08012345678, 150000 web design",
-        "Save your standard rates at suoops.com → Products to invoice faster.",
-    ),
-    "general": (
-        "🎉",
-        "invoice Chidi 08012345678, 5000 wig",
-        "Add your products or services at suoops.com → Products.",
-    ),
+# ── Niches & WhatsApp copy ───────────────────────────────────────────────────
+# Labels mirror the frontend's src/features/business-niche/niches.ts (the UI source of truth);
+# keys are app.services.business_niche.NICHES. The storefront defaults (booking vs order mode,
+# default item type, next steps) all follow from the saved niche, so setting it is enough.
+NicheMode = Literal["bookings", "orders", "stays"]
+
+PAYMENT_LINE = (
+    "💰 You get paid through SuoOps invoices: your customer gets a link to pay you, and we remind them if they owe."
+)
+
+
+class NicheInfo(BaseModel):
+    key: str
+    label: str
+    mode: NicheMode
+    emoji: str
+    lines: tuple[str, ...]
+    example: str
+
+
+def _niche(key: str, label: str, mode: NicheMode, emoji: str, lines: tuple[str, ...], example: str) -> NicheInfo:
+    return NicheInfo(key=key, label=label, mode=mode, emoji=emoji, lines=lines, example=example)
+
+
+NICHE_INFO: dict[str, NicheInfo] = {
+    n.key: n
+    for n in (
+        _niche(
+            "beauty",
+            "Salons & beauty",
+            "bookings",
+            "💇",
+            (
+                "Customers book your services from your link and pick a free time, so no double booking.",
+                "Take a deposit to hold the slot, and we remind them before the appointment.",
+            ),
+            "invoice Amaka 08098765432, 15000 braids, 5000 nails",
+        ),
+        _niche(
+            "food",
+            "Cakes & food",
+            "orders",
+            "🎂",
+            (
+                "Customers order from your link and choose the cake size, flavour and the message on top.",
+                "Collect a deposit first, then send the balance. We do the maths for you.",
+            ),
+            "invoice Chidi 08012345678, 5000 jollof, 3000 pepper soup",
+        ),
+        _niche(
+            "fashion",
+            "Fashion & tailoring",
+            "orders",
+            "👗",
+            (
+                "Clients send their style photo and the date they need it.",
+                "Measurements stay saved for next time. Take a deposit and collect the balance on pickup.",
+            ),
+            "invoice Funke 08012345678, 45000 aso ebi gown",
+        ),
+        _niche(
+            "photo_events",
+            "Photographers & events",
+            "bookings",
+            "📸",
+            (
+                "Clients book a date and pay a deposit to secure it.",
+                "Record part payments as they come and see the balance at a glance.",
+            ),
+            "invoice Bola 08012345678, 150000 wedding coverage",
+        ),
+        _niche(
+            "stays",
+            "Shortlets & hotels",
+            "stays",
+            "🏠",
+            (
+                "Guests pick their check-in and check-out dates and see the full price.",
+                "Booked nights close on your calendar by themselves, and caution fees are kept separate.",
+            ),
+            "invoice Tunde 08012345678, 60000 2 nights shortlet",
+        ),
+        _niche(
+            "hotel",
+            "Hotels & guest houses",
+            "stays",
+            "🏨",
+            (
+                "Run your front desk from your phone: check guests in and out, walk-ins too.",
+                "The room board shows which rooms are ready, dirty or being cleaned.",
+            ),
+            "invoice Emeka 08012345678, 35000 deluxe room 1 night",
+        ),
+        _niche(
+            "events",
+            "Event organisers & tickets",
+            "orders",
+            "🎟️",
+            (
+                "Sell tickets from your store link. Every ticket gets its own code.",
+                "Check guests in at the door so no ticket is used twice.",
+            ),
+            "invoice Kemi 08012345678, 10000 2 regular tickets",
+        ),
+        _niche(
+            "home_services",
+            "Home services",
+            "bookings",
+            "🛠️",
+            (
+                "Customers book a visit within your opening hours.",
+                "Take a deposit before you buy parts, then invoice the balance.",
+            ),
+            "invoice Musa 08012345678, 25000 AC servicing",
+        ),
+        _niche(
+            "laundry",
+            "Laundry",
+            "bookings",
+            "🧺",
+            (
+                "Customers send their order and pickup date from your link.",
+                "WhatsApp and call orders stay in one list, and customers follow their order on a tracking link.",
+            ),
+            "invoice Ada 08012345678, 8000 wash and iron 10 shirts",
+        ),
+        _niche(
+            "logistics",
+            "Delivery & logistics",
+            "bookings",
+            "🛵",
+            (
+                "Log delivery jobs from WhatsApp and calls in one list.",
+                "Your rider shares their location on a private link, so you stop calling.",
+            ),
+            "invoice Seun 08012345678, 3500 delivery Lekki to Yaba",
+        ),
+        _niche(
+            "retail",
+            "Online sellers & shops",
+            "orders",
+            "🛍️",
+            (
+                "Put your products in your online store and share the link.",
+                "Customers order in a few taps, and we alert you before stock runs out.",
+            ),
+            "invoice Joy 08012345678, 10000 shoes, 5000 bag",
+        ),
+        _niche(
+            "auto_repair",
+            "Mechanic & auto repair",
+            "bookings",
+            "🔧",
+            (
+                "Open a job card for each car: plate number, mileage and what the owner complained about.",
+                "Send a quote for parts and labour. The owner approves it on their phone before you start.",
+            ),
+            "invoice Ibrahim 08012345678, 45000 brake pads, 15000 labour",
+        ),
+        _niche(
+            "device_repair",
+            "Phone & electronics repair",
+            "bookings",
+            "📱",
+            (
+                "Tag every phone or laptop with its IMEI or serial, so nothing gets mixed up.",
+                "Send a quote and start the repair once the customer approves it on their phone.",
+            ),
+            "invoice Uche 08012345678, 35000 screen replacement",
+        ),
+        _niche(
+            "shoes_leather",
+            "Shoemakers & leather works",
+            "orders",
+            "👞",
+            (
+                "Tag each pair you collect for repair and note its condition with a photo.",
+                "Quote custom orders and take a deposit once the customer agrees.",
+            ),
+            "invoice Sola 08012345678, 18000 handmade sandals",
+        ),
+        _niche(
+            "other",
+            "Something else",
+            "orders",
+            "🎉",
+            (
+                "Send branded invoices with your bank details in seconds.",
+                "Record payments, issue receipts and see who still owes you.",
+            ),
+            "invoice Chidi 08012345678, 5000 wig",
+        ),
+    )
+}
+
+# Legacy concierge business types → niche (None: leave the niche for the owner to pick).
+LEGACY_TYPE_NICHE: dict[str, str | None] = {
+    "bar_restaurant": "food",
+    "salon_beauty": "beauty",
+    "retail_shop": "retail",
+    "services_freelance": None,
+    "general": None,
 }
 
 
-def build_welcome_message(name: str, business: str, business_type: str, *, has_invites: bool) -> str:
-    emoji, example, tip = _TYPE_COPY.get(business_type, _TYPE_COPY["general"])
+def build_welcome_message(name: str, business: str, niche: str | None, *, has_invites: bool) -> str:
+    info = NICHE_INFO.get(niche or "other", NICHE_INFO["other"])
     first = (name.split() or ["there"])[0]
     lines = [
-        f"{emoji} *Welcome to SuoOps, {first}!*",
+        f"{info.emoji} *Welcome to SuoOps, {first}!*",
         "",
-        f"*{business}* is ready. Send your first invoice right here — just type:",
-        f"_{example}_",
+        f"*{business}* is ready. Here's what SuoOps does for you:",
+        *(f"• {line}" for line in info.lines),
+        PAYMENT_LINE,
         "",
-        "Your customer gets a professional PDF and a link to pay you.",
+        "Send your first invoice right here. Just type:",
+        f"_{info.example}_",
         "",
         "*Handy commands:*",
-        "• _owed_ — see who owes you (we send reminders for you)",
+        "• _owed_ — see who owes you",
         "• _expense: 5000 transport_ — log a cost",
         "• _report_ — today's sales & cash position",
-        "",
-        f"💡 {tip}",
     ]
     if has_invites:
         lines += ["", "👥 Your staff will get email invites to invoice under your business."]
@@ -162,7 +370,56 @@ def build_welcome_message(name: str, business: str, business_type: str, *, has_i
     return "\n".join(lines)
 
 
+class NicheOption(BaseModel):
+    key: str
+    label: str
+    mode: NicheMode
+
+
+def niche_options() -> list[NicheOption]:
+    return [NicheOption(key=n.key, label=n.label, mode=n.mode) for n in NICHE_INFO.values()]
+
+
+def niche_label(niche: str | None) -> str | None:
+    info = NICHE_INFO.get(niche or "")
+    return info.label if info else niche
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
+def _plan_niche(user: models.User | None, payload: SMEOnboardPayload) -> tuple[str | None, bool, list[str]]:
+    """The niche after onboarding, whether it gets saved, and warnings for the admin."""
+    current = user.business_niche if user else None
+    if payload.business_niche:
+        warnings = []
+        if current and current != payload.business_niche:
+            warnings.append(
+                f"Their niche “{niche_label(current)}” will be changed to “{niche_label(payload.business_niche)}”."
+            )
+        return payload.business_niche, current != payload.business_niche, warnings
+    legacy = LEGACY_TYPE_NICHE.get(payload.business_type or "general")
+    if current:
+        warnings = []
+        if legacy and legacy != current:
+            warnings.append(
+                f"They already chose “{niche_label(current)}”; it won't be changed unless you pick a niche."
+            )
+        return current, False, warnings
+    return legacy, legacy is not None, []
+
+
+def _check_referral(db: Session, code: str | None, user: models.User | None) -> tuple[bool, list[str]]:
+    """Whether the referral code can be recorded for this onboarding, plus warnings."""
+    if not code:
+        return False, []
+    if user is not None:
+        return False, [f"Referral code “{code}” ignored: referrals only count for new accounts."]
+    from app.services.referral_service import ReferralService
+
+    if ReferralService(db).get_code_by_string(code) is None:
+        return False, [f"Referral code “{code}” was not found, so it was ignored."]
+    return True, []
+
+
 def _normalize(raw: str) -> str:
     phone = normalize_phone(raw)
     if not phone or not _E164.match(phone):
@@ -268,18 +525,24 @@ def preview(db: Session, payload: SMEOnboardPayload) -> SMEOnboardPreview:
         if getattr(user, "role", "user") != "user":
             warnings.append(f"This account has the “{user.role}” role.")
 
+    niche, _, niche_warnings = _plan_niche(user, payload)
+    _, referral_warnings = _check_referral(db, payload.referral_code, user)
+    warnings += niche_warnings + referral_warnings
+
     topup = max(0, STARTER_WALLET_KOBO - wallet_kobo)
     invites = _plan_invites(db, user, list(payload.staff_emails))
     return SMEOnboardPreview(
         phone=phone,
         existing_account=existing,
+        business_niche=niche,
+        business_niche_label=niche_label(niche),
         wallet_topup_naira=topup / 100,
         wallet_after_naira=(wallet_kobo + topup) / 100,
         invites=invites,
         whatsapp_message=build_welcome_message(
             payload.name,
             payload.business_name,
-            payload.business_type,
+            niche,
             has_invites=any(i.status in ("invite", "already_pending") for i in invites),
         ),
         warnings=warnings,
@@ -297,6 +560,9 @@ def execute(db: Session, payload: SMEOnboardPayload, admin: AdminUser) -> SMEOnb
     # 1. Find or create the owner's account.
     user = _find_user(db, phone)
     is_new = user is None
+    niche, save_niche, warnings = _plan_niche(user, payload)
+    record_referral, referral_warnings = _check_referral(db, payload.referral_code, user)
+    warnings += referral_warnings
     if user is None:
         user = models.User(
             name=payload.name,
@@ -316,6 +582,20 @@ def execute(db: Session, payload: SMEOnboardPayload, admin: AdminUser) -> SMEOnb
             user.business_name = payload.business_name
         if not user.name or user.name == user.phone:
             user.name = payload.name
+
+    # Same save as the owner's own niche picker; the storefront mode, default item type and
+    # next steps all follow from it.
+    if save_niche and niche:
+        niche_service.set_niche(user, niche)
+        db.commit()
+
+    referral_recorded = False
+    if record_referral and payload.referral_code:
+        from app.services.referral_service import ReferralService
+
+        referral_recorded = ReferralService(db).record_referral(payload.referral_code, user.id) is not None
+        if not referral_recorded:
+            warnings.append(f"Referral code “{payload.referral_code}” could not be recorded.")
 
     # 2. Starter wallet (everything else is free; invoices draw small fees from it).
     current = int(user.wallet_balance_kobo or 0)
@@ -352,9 +632,7 @@ def execute(db: Session, payload: SMEOnboardPayload, admin: AdminUser) -> SMEOnb
     invites_sent = sum(1 for i in invites if i.status == "invited")
 
     # 4. WhatsApp: template first (opens the 24h window), then the tailored guide.
-    message = build_welcome_message(
-        payload.name, payload.business_name, payload.business_type, has_invites=invites_sent > 0
-    )
+    message = build_welcome_message(payload.name, payload.business_name, niche, has_invites=invites_sent > 0)
     wa_sent = False
     try:
         from app.core.config import settings
@@ -372,6 +650,10 @@ def execute(db: Session, payload: SMEOnboardPayload, admin: AdminUser) -> SMEOnb
         logger.warning("SME onboard WhatsApp failed for %s: %s", phone, exc)
 
     parts = ["account created" if is_new else "existing account"]
+    if save_niche and niche:
+        parts.append(f"niche set to {niche_label(niche)}")
+    if referral_recorded:
+        parts.append("referral recorded")
     if wallet_credited:
         parts.append("wallet topped up")
     if team_created:
@@ -393,6 +675,11 @@ def execute(db: Session, payload: SMEOnboardPayload, admin: AdminUser) -> SMEOnb
         whatsapp_sent=wa_sent,
         whatsapp_message=message,
         message=", ".join(parts),
+        business_niche=niche,
+        business_niche_label=niche_label(niche),
+        niche_updated=bool(save_niche and niche),
+        referral_recorded=referral_recorded,
+        warnings=warnings,
     )
 
 
@@ -435,6 +722,8 @@ def recent(db: Session, limit: int = 20) -> RecentOnboardings:
                 last_login=u.last_login,
                 invoices=int(n or 0),
                 first_invoice_at=first,
+                business_niche=u.business_niche,
+                business_niche_label=niche_label(u.business_niche),
             )
             for u, n, first in rows
         ],
