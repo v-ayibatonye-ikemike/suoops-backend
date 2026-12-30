@@ -1259,7 +1259,8 @@ class SocialPost(Base):
 from app.models import (  # noqa: E402,F401
     group_order_models,
     integrity_models,
-    job_models,  # noqa: E402,F401
+    job_models,
+    ops_models,
     stay_models,
     ticket_models,
 )
