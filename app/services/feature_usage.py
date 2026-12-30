@@ -74,6 +74,9 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
             ),
             _exists(Product, *active_product, Product.fulfilment_type == "service").label("has_bookable_services"),
             _exists(Product, *active_product, Product.fulfilment_type == "stay").label("has_stays"),
+            _exists(
+                Product, *active_product, Product.fulfilment_type == "service", Product.rebook_after_weeks.isnot(None),
+            ).label("has_rebook_nudges"),
             _exists(StayCalendarSource, StayCalendarSource.user_id == owner_id).label("has_calendar_sync"),
             _count(StorefrontRequest, *order).label("storefront_orders_count"),
             _exists(StorefrontRequest, *order, StorefrontRequest.source == "seller").label("has_logged_order"),
@@ -121,6 +124,7 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
         has_logo=bool(user.logo_url),
         whatsapp_connected=bool(viewer.phone_verified and viewer.phone),
         bank_details_set=bool(user.bank_name and user.account_number and user.account_name),
+        has_booking_policy=bool((user.cancellation_policy or "").strip()),
         business_niche=user.business_niche,
         business_niche_set=user.business_niche_confirmed_at is not None,
     )

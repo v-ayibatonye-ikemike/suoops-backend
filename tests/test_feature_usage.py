@@ -122,6 +122,8 @@ def test_usage_reflects_records_and_team_members_see_owner_business(client, db_s
         "products_with_photo_count": 1,
         "has_bookable_services": True,
         "has_stays": False,
+        "has_rebook_nudges": False,
+        "has_booking_policy": False,
         "has_calendar_sync": False,
         "business_niche": None,
         "business_niche_set": False,

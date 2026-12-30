@@ -114,6 +114,14 @@ def _create_celery() -> Celery:
                 "task": "storefront.order_reminders",
                 "schedule": crontab(minute=15),
             },
+            "appointment-reminders": {
+                "task": "bookings.appointment_reminders",
+                "schedule": crontab(minute="2,17,32,47"),
+            },
+            "daily-rebook-nudges": {
+                "task": "bookings.rebook_nudges",
+                "schedule": crontab(minute=0, hour=9),  # 09:00 UTC = 10:00 WAT
+            },
             "stays-automation": {
                 "task": "stays.automation",
                 "schedule": crontab(minute="*/15"),

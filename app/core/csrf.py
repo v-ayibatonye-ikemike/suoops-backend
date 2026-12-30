@@ -45,6 +45,7 @@ EXEMPT_PATHS = {
     "/webhooks/shipbubble",  # External webhook — verified via x-ship-signature (HMAC-SHA512)
     "/public/invoices/",  # Public read-only endpoints
     "/public/store/",  # Public storefront ordering (unauthenticated customers, no session)
+    "/public/orders/",  # Customer booking actions, authorised by the unguessable tracking token; no session
     "/public/feedback",  # Public feedback form (token-authenticated, no session)
     "/public/ride/",  # Rider link: capability token in the URL, riders have no session
     "/public/group/",  # Group-order join link: token in the URL, guests have no session
