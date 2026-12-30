@@ -52,7 +52,14 @@ def balance_invoice(request: StorefrontRequest) -> Invoice | None:
     return balance if balance is not None and balance.status != "cancelled" else None
 
 
+def is_merchant_job(request: StorefrontRequest) -> bool:
+    """A delivery a dispatch business runs for a merchant: no per-job invoice; fees go on a statement."""
+    return request.source == "merchant" and request.status == "invoiced" and request.invoice_id is None
+
+
 def fully_paid(request: StorefrontRequest, invoice: Invoice | None) -> bool:
+    if is_merchant_job(request):
+        return True
     if request.deposit_amount is not None:
         balance = balance_invoice(request)
         return bool(balance and balance.status == "paid")
@@ -84,6 +91,8 @@ def stage(request: StorefrontRequest, invoice: Invoice | None) -> str:
         return "cancelled"
     if request.status == "pending":
         return "received"
+    if is_merchant_job(request):
+        return request.fulfilment_status or "received"
     if invoice is None or invoice.status == "cancelled":
         return "cancelled"
     if request.appt_no_show_at is not None:
@@ -98,10 +107,10 @@ def stage(request: StorefrontRequest, invoice: Invoice | None) -> str:
 
 
 def next_statuses(request: StorefrontRequest, invoice: Invoice | None) -> list[str]:
-    if (
-        request.status != "invoiced" or invoice is None or invoice.status == "cancelled"
-        or request.fulfilment_status == "cancelled"
-    ):
+    open_job = is_merchant_job(request) or (
+        request.status == "invoiced" and invoice is not None and invoice.status != "cancelled"
+    )
+    if not open_job or request.fulfilment_status == "cancelled":
         return []
     handover = "out_for_delivery" if request.fulfilment_method == "delivery" else "ready"
     current = RANK[request.fulfilment_status]
@@ -113,11 +122,12 @@ def steps(request: StorefrontRequest, invoice: Invoice | None) -> list[dict]:
     handover = "out_for_delivery" if request.fulfilment_method == "delivery" else "ready"
     rank = RANK.get(request.fulfilment_status, 0)
     deposit = request.deposit_amount is not None
+    merchant = is_merchant_job(request)
     done = {
         "received": True,
-        "invoice_sent": request.status == "invoiced",
+        **({} if merchant else {"invoice_sent": request.status == "invoiced"}),
         **({"deposit_paid": bool(invoice and invoice.status == "paid")} if deposit else {}),
-        "paid": fully_paid(request, invoice),
+        **({} if merchant else {"paid": fully_paid(request, invoice)}),
         "preparing": rank >= 1,
         handover: rank >= 2,
         "completed": rank >= 3,

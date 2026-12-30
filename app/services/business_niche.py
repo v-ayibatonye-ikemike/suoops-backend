@@ -19,10 +19,23 @@ from app.models.ticket_models import TicketEvent
 NICHES = (
     "beauty", "food", "fashion", "photo_events", "stays", "events",
     "home_services", "laundry", "logistics", "retail", "other",
+    "auto_repair", "device_repair", "shoes_leather",
 )
 SAMPLE = 50
 
 _WORDS = {
+    "auto_repair": (
+        r"mechanic|auto ?repair|car repair|vehicle repair|car service|vulcani[sz]|panel ?beat|oil change"
+        r"|brake pad|gearbox|wheel alignment|engine repair|car diagnos|auto ?electric|rewire car"
+    ),
+    "device_repair": (
+        r"phone repair|screen replace|laptop repair|charging port|battery replace|motherboard|\bimei\b"
+        r"|tv repair|computer repair|gadget repair|icloud|flash(ing)? phone|software (fix|flash)"
+    ),
+    "shoes_leather": (
+        r"cobbler|shoe ?(repair|maker|making|mend)|\bre-?sol(e|ing)\b|leather ?work|handmade (shoe|sandal|slipper|bag)"
+        r"|palm ?slipper|leather (bag|belt|sandal|slipper)|bespoke (shoe|sandal)"
+    ),
     "food": r"cake|chops|food|cater|small chops|jollof|pastr|cupcake|meal|snack|smoothie|parfait|shawarma|pizza",
     "laundry": r"laundr|dry ?clean|wash and fold|ironing|starch",
     "logistics": r"deliver|dispatch|rider|logistic|waybill|errand",
@@ -55,7 +68,7 @@ def suggest(db: Session, owner_id: int) -> str | None:
     if not items:
         return None
     text = " ".join(f"{name or ''} {desc or ''}" for name, desc, _ in items).lower()
-    for niche in ("food", "laundry", "fashion"):
+    for niche in ("food", "laundry", "auto_repair", "device_repair", "shoes_leather", "fashion"):
         if _matches(niche, text):
             return niche
     services = sum(1 for *_, kind in items if kind == "service")
