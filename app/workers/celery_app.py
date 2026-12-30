@@ -114,6 +114,11 @@ def _create_celery() -> Celery:
                 "task": "storefront.order_reminders",
                 "schedule": crontab(minute=15),
             },
+            # Repeat orders go out from 7am Lagos; each run date is claimed once.
+            "hourly-storefront-repeat-orders": {
+                "task": "storefront.repeat_orders",
+                "schedule": crontab(minute=25),
+            },
             "stays-automation": {
                 "task": "stays.automation",
                 "schedule": crontab(minute="*/15"),

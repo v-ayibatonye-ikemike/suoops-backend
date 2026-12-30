@@ -37,6 +37,7 @@ from app.services import order_ops
 from app.services import storefront_orders as orders
 from app.services.ai.buyer import BuyerShoppingAssistantService
 from app.services.bitnob_checkout import available as bitnob_available
+from app.services.item_options import OptionError, has_config, price_item, suggested_deposit
 from app.services.merchant_payment_policy import merchant_verified, public_verification
 from app.services.merchant_settlements import international_fees, seller_settlements, settlement_item
 from app.services.storefront_links import LinkError, StorefrontLinksIn, clean_links, public_links, stored_links
@@ -214,9 +215,22 @@ def _storefront_out(db: Session, user) -> StorefrontOut:
     )
 
 
+class OptionPickIn(BaseModel):
+    group_id: str = Field(min_length=1, max_length=16)
+    choice_ids: list[str] = Field(default_factory=list, max_length=30)
+
+
+class QuestionAnswerIn(BaseModel):
+    question_id: str = Field(min_length=1, max_length=16)
+    value: str = Field(default="", max_length=600)
+
+
 class StoreOrderItem(BaseModel):
     product_id: int
     quantity: int = Field(ge=1, le=50)
+    # Item options and checkout answers (see app/services/item_options.py); priced on the server.
+    options: list[OptionPickIn] = Field(default_factory=list, max_length=10)
+    answers: list[QuestionAnswerIn] = Field(default_factory=list, max_length=10)
 
 
 class StoreCart(BaseModel):
@@ -226,6 +240,8 @@ class StoreCart(BaseModel):
     check_in: date_type | None = None
     check_out: date_type | None = None
     guests: int | None = Field(default=None, ge=1, le=100)
+    # Ask the seller to repeat this order (items with "allow repeat" only).
+    repeat_interval: Literal["daily", "weekly", "biweekly", "monthly"] | None = None
 
     @field_validator("items")
     @classmethod
@@ -1193,6 +1209,11 @@ def get_public_storefront(request: Request, slug: str, db: Annotated[Session, De
                 "pack_price": (float(p.category.pack_price) if p.category and p.category.pack_price else None),
                 # Stay units: booking rules and prices only — never the address or directions.
                 "stay": public_rules(p) if getattr(p, "fulfilment_type", None) == "stay" else None,
+                # Item options and checkout questions; add-on prices are re-checked at checkout.
+                "option_groups": getattr(p, "option_groups", None) or None,
+                "checkout_questions": getattr(p, "checkout_questions", None) or None,
+                "deposit_percent": getattr(p, "deposit_percent", None),
+                "allow_repeat": bool(getattr(p, "allow_repeat", False)),
             }
             for p in products
         ],
@@ -1510,8 +1531,9 @@ def _quote_is_same_state(owner: models.User, payload: StoreOrderIn) -> bool:
 
 
 def _price_cart(
-    db: Session, owner: models.User, payload: StoreCart,
+    db: Session, owner: models.User, payload: StoreCart, *, has_photo: bool | None = None,
 ) -> tuple[list[dict], Decimal, dict[int, Product]]:
+    """Server-side lines and total. ``has_photo`` enforces required photo questions (manual requests)."""
     ids = [i.product_id for i in payload.items]
     from sqlalchemy.orm import joinedload as _joinedload
 
@@ -1534,6 +1556,12 @@ def _price_cart(
     for item in payload.items:
         wanted[item.product_id] = wanted.get(item.product_id, 0) + item.quantity
     tickets.check_cart(db, pmap, wanted)
+    if payload.repeat_interval and not all(
+        getattr(pmap.get(item.product_id), "allow_repeat", False) for item in payload.items
+    ):
+        raise HTTPException(422, "Only some items can be repeated. Remove the others or order once.")
+    if any((item.options or item.answers) and not has_config(pmap.get(item.product_id)) for item in payload.items):
+        raise HTTPException(422, "Options were sent for an item that has none. Refresh the store.")
     if stay_lines := _price_stay(payload, pmap):
         return stay_lines[0], stay_lines[1], pmap
 
@@ -1549,12 +1577,27 @@ def _price_cart(
                 detail=f"{product.name}: only {product.quantity_in_stock} in stock.",
             )
         price = _storefront_price(product)
+        extra: dict = {}
+        description = product.name
+        if has_config(product):
+            try:
+                priced = price_item(product, item.options, item.answers)
+            except OptionError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            if priced.needs_photo and has_photo is False:
+                raise HTTPException(422, f"{product.name}: add a photo for “{priced.photo_label}”.")
+            if priced.needs_photo and has_photo:
+                priced.answers.append({"question": priced.photo_label, "value": "Photo attached", "type": "photo"})
+            price += priced.add_on
+            description = priced.describe(product.name)
+            extra = priced.snapshot()
         lines.append(
             {
-                "description": product.name,
+                "description": description,
                 "quantity": item.quantity,
                 "unit_price": price,
                 "product_id": product.id,
+                **extra,
             }
         )
         total += price * item.quantity
@@ -1682,7 +1725,7 @@ def request_store_invoice(
     owner = _lookup_store(db, slug, lock=True)
     if owner.online_payments_active:
         raise HTTPException(409, "Online checkout is available. Refresh the store to pay online.")
-    lines, total, products = _price_cart(db, owner, payload)
+    lines, total, products = _price_cart(db, owner, payload, has_photo=bool(payload.reference_photo))
     is_stay = any(p.fulfilment_type == "stay" for p in products.values())
     if is_stay and payload.needed_by:
         raise HTTPException(422, "Stays use check-in and check-out dates, not a time.")
@@ -1735,6 +1778,19 @@ def request_store_invoice(
     db.add(entry)
     db.flush()
     url = orders.tracking_url(entry.tracking_token)
+    repeat_note, repeat_link = "", None
+    if payload.repeat_interval:
+        from app.services import repeat_orders
+
+        try:
+            repeat = repeat_orders.start_from_checkout(db, owner, payload, request=entry)
+        except repeat_orders.RepeatError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        repeat_link = repeat_orders.repeat_url(repeat.token)
+        repeat_note = (
+            f" You asked to repeat this order {repeat_orders.INTERVAL_LABELS[repeat.interval]}; "
+            f"each repeat comes with its own invoice. Skip or stop any time: {repeat_link}"
+        )
     store_name = owner.business_name or owner.name or "the seller"
     seller_phone = owner.phone if owner.phone_verified else None
     if is_stay:
@@ -1756,11 +1812,11 @@ def request_store_invoice(
         background_tasks.add_task(_notify_order_request, owner.email, seller_phone, entry.id, total)
         background_tasks.add_task(
             orders.notify_buyer, payload.customer_email, store_name,
-            f"{store_name} received your order request. They will review it and send your invoice.", url,
-            orders.buyer_phones(entry),
+            f"{store_name} received your order request. They will review it and send your invoice.{repeat_note}",
+            url, orders.buyer_phones(entry),
         )
     db.commit()
-    return {"received": True, "tracking_url": url}
+    return {"received": True, "tracking_url": url, **({"repeat_url": repeat_link} if repeat_link else {})}
 
 
 @public_router.get("/store/{slug}/slots")
@@ -1812,6 +1868,13 @@ def list_store_requests(
         query.add_columns(pending.reference_photo.is_not(None))
         .order_by(pending.id.desc()).offset(offset).limit(limit).all()
     )
+    from app.services import repeat_orders
+
+    product_ids = {line.get("product_id") for row, _ in rows for line in row.lines or []} - {None}
+    product_map = {
+        p.id: p for p in db.query(Product).filter(Product.user_id == data_owner_id, Product.id.in_(product_ids))
+    } if product_ids else {}
+    repeats = repeat_orders.brief_map(db, data_owner_id, [row for row, _ in rows])
     return {
         "total": query.count(),
         "items": [
@@ -1826,10 +1889,17 @@ def list_store_requests(
                 "has_photo": has_photo,
                 "lines": [{**line, "unit_price": float(line["unit_price"])} for line in row.lines],
                 **order_ops.inbox_extras(row),
+                # Prefill for "Ask for a deposit first" from each item's deposit percent.
+                "suggested_deposit": _str_or_none(suggested_deposit(row.lines or [], product_map)),
+                "repeat": repeats.get(row.id),
             }
             for row, has_photo in rows
         ],
     }
+
+
+def _str_or_none(value) -> str | None:
+    return None if value is None else str(value)
 
 
 def _delivery_area(address: str | None) -> str | None:
@@ -1911,7 +1981,10 @@ def _order_out(row: models.StorefrontRequest, invoice: models.Invoice) -> dict:
         else str(row.order_total - row.deposit_amount),
         "balance_invoice_id": getattr(orders.balance_invoice(row), "invoice_id", None),
         "can_send_balance": orders.can_send_balance(row, invoice),
-        "lines": [{"description": line["description"], "quantity": line["quantity"]} for line in row.lines],
+        "lines": [
+            {"description": line["description"], "quantity": line["quantity"], **_line_choices(line)}
+            for line in row.lines
+        ],
         "tracking_url": orders.tracking_url(row.tracking_token),
         "next_statuses": [
             {"status": status, "label": orders.label(status, row.fulfilment_method)}
@@ -2180,14 +2253,28 @@ def track_order(
         "amount": str(row.order_total or (invoice.amount if invoice else row.amount)),
         "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
         "lines": [
-            {"description": line["description"], "quantity": line["quantity"], "product_id": line.get("product_id")}
+            {"description": line["description"], "quantity": line["quantity"], "product_id": line.get("product_id"),
+             **_line_choices(line)}
             for line in row.lines
         ],
+        "repeat": _tracking_repeat(db, row),
         "pay_url": f"{settings.FRONTEND_URL.rstrip('/')}/pay/{due.invoice_id}" if due else None,
         "payment_confirmation": payment_confirmation(settled, db) if settled else None,
         "stay": _tracking_stay(db, row, invoice),
         **order_ops.tracking_extras(row),
     }
+
+
+def _line_choices(line: dict) -> dict:
+    """The buyer's picked options and answers on a request line (absent for plain items)."""
+    return {key: line[key] for key in ("options", "answers") if line.get(key)}
+
+
+def _tracking_repeat(db: Session, row: models.StorefrontRequest) -> dict | None:
+    """The buyer's own repeat link, shown on orders a repeat created or started."""
+    from app.services import repeat_orders
+
+    return repeat_orders.for_tracking(db, row)
 
 
 def _tracking_stay(db: Session, row: models.StorefrontRequest, invoice: models.Invoice | None) -> dict | None:
@@ -2475,6 +2562,17 @@ async def create_store_order(
         held,
     )
     resp = {"invoice_id": invoice.invoice_id, **pay}
+    if payload.repeat_interval:
+        from app.services import repeat_orders
+
+        try:
+            repeat = repeat_orders.start_from_checkout(db, owner, payload)
+            repeat.delivery_address = (payload.delivery_note or "").strip()[:200] or None
+            repeat.fulfilment_method = None if no_delivery else "delivery"
+            db.commit()
+            resp["repeat_url"] = repeat_orders.repeat_url(repeat.token)
+        except repeat_orders.RepeatError:
+            db.rollback()
     if stay_entry is not None:
         resp["tracking_url"] = orders.tracking_url(stay_entry.tracking_token)
     if delivery_code:

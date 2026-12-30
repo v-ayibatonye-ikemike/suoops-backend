@@ -164,7 +164,9 @@ class InvoiceCreationMixin:
 
         # A balance invoice's amount is computed from the order below and always meets the minimum.
         below_minimum = Decimal(str(data["amount"])) < MIN_SALE_NAIRA
-        if invoice_type == "revenue" and not data.get("request_balance") and below_minimum:
+        # Job cards and quotes may invoice free or small work; it pays the minimum manual fee from the wallet.
+        small_job = bool(data.get("below_minimum_sale")) and request_id is None and not settle_paid
+        if invoice_type == "revenue" and not data.get("request_balance") and below_minimum and not small_job:
             raise ValueError(f"Minimum sale amount is ₦{MIN_SALE_NAIRA}.")
 
         online = False
@@ -186,6 +188,8 @@ class InvoiceCreationMixin:
                 data = _request_invoice_terms(pending, data, balance)
                 delivery_address = pending.delivery_address
                 reference_photo = None if balance else pending.reference_photo
+            if online and small_job and below_minimum:
+                online = False  # Too small for online checkout: charge the minimum manual fee instead.
             if online:
                 consume_balance = False
         paid_count = None
@@ -640,12 +644,14 @@ def _request_invoice_terms(request: models.StorefrontRequest, data: dict, balanc
         return one_line(remaining, f"Balance for order #{request.id}", (
             f"Order total ₦{request.order_total:,.2f}. Deposit of ₦{request.deposit_amount:,.2f} received."
         ))
+    from app.services.item_options import carry_over
+
     lines = data.get("lines") or []
-    request.lines = [
+    request.lines = carry_over(request.lines, [
         {"description": line["description"], "quantity": line["quantity"],
          "unit_price": str(line["unit_price"]), "product_id": line.get("product_id")}
         for line in lines
-    ] or request.lines
+    ]) or request.lines
     if data.get("deposit_amount") is None:
         return data
     if data.get("discount_amount"):

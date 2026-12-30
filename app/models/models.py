@@ -824,6 +824,7 @@ class StorefrontRequest(Base):
             "ix_storefront_request_bookings", "user_id", "needed_by",
             postgresql_where=text("duration_minutes IS NOT NULL"),
         ),
+        UniqueConstraint("repeat_order_id", "repeat_run_on", name="uq_storefront_request_repeat_run"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -868,6 +869,12 @@ class StorefrontRequest(Base):
     rider_lat: Mapped[float | None] = mapped_column(Float)
     rider_lng: Mapped[float | None] = mapped_column(Float)
     rider_located_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+
+    # Set when a repeat order created this request; one request per repeat per run date.
+    repeat_order_id: Mapped[int | None] = mapped_column(
+        ForeignKey("repeat_order.id", ondelete="SET NULL"), index=True,
+    )
+    repeat_run_on: Mapped[dt.date | None] = mapped_column(Date)
 
     invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[invoice_id])
     balance_invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[balance_invoice_id])
@@ -1256,4 +1263,10 @@ class SocialPost(Base):
 
 
 # Registers the wallet ledger, integrity alerts and their flush listener with every model import.
-from app.models import group_order_models, integrity_models, stay_models, ticket_models  # noqa: E402,F401
+from app.models import (  # noqa: E402,F401
+    group_order_models,
+    integrity_models,
+    repeat_models,
+    stay_models,
+    ticket_models,
+)

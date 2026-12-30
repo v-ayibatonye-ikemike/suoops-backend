@@ -16,6 +16,7 @@ from app.models.ai_models import AICollectionDraft
 from app.models.group_order_models import GroupOrder
 from app.models.inventory_models import Product
 from app.models.models import Invoice, InvoicePayment, StorefrontRequest, StorefrontReview, User
+from app.models.repeat_models import RepeatOrder
 from app.models.stay_models import StayCalendarSource
 from app.models.tax_models import TaxProfile
 from app.models.team_models import Team, TeamMember
@@ -73,6 +74,12 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
             _exists(Product, *active_product, Product.fulfilment_type == "service").label("has_bookable_services"),
             _exists(Product, *active_product, Product.fulfilment_type == "stay").label("has_stays"),
             _exists(StayCalendarSource, StayCalendarSource.user_id == owner_id).label("has_calendar_sync"),
+            _exists(
+                Product, *active_product,
+                or_(Product.option_groups.isnot(None), Product.checkout_questions.isnot(None)),
+            ).label("has_item_options"),
+            _exists(Product, *active_product, Product.allow_repeat.is_(True)).label("has_repeat_items"),
+            _exists(RepeatOrder, RepeatOrder.user_id == owner_id).label("has_repeat_orders"),
             _count(StorefrontRequest, *order).label("storefront_orders_count"),
             _exists(StorefrontRequest, *order, StorefrontRequest.source == "seller").label("has_logged_order"),
             _exists(StorefrontRequest, *order, StorefrontRequest.rider_token.isnot(None)).label("has_rider_link"),

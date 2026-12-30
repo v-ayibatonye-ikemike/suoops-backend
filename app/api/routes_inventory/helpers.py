@@ -28,6 +28,10 @@ def product_to_out(product) -> schemas.ProductOut:
             {field: getattr(product, field, None) for field in schemas.STAY_FIELDS}
             if getattr(product, "fulfilment_type", None) == "stay" else {}
         ),
+        option_groups=getattr(product, "option_groups", None),
+        checkout_questions=getattr(product, "checkout_questions", None),
+        deposit_percent=getattr(product, "deposit_percent", None),
+        allow_repeat=bool(getattr(product, "allow_repeat", False)),
         # Stored product image is a short-lived presigned URL; re-sign so the
         # dashboard inventory thumbnails don't expire (~1h) into broken images.
         image_url=s3_client.refresh_presigned_url(product.image_url),

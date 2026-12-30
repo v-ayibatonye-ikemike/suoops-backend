@@ -59,7 +59,7 @@ from .messaging_tasks import (
 from .morning_insights_tasks import (
     send_morning_insights,
 )
-from .order_tasks import send_order_reminders
+from .order_tasks import run_repeat_orders, send_order_reminders
 
 # Re-export all tasks for backward compatibility
 from .pdf_tasks import (
@@ -90,6 +90,7 @@ __all__ = [
     "send_admin_announcement",
     "reconcile_financial_integrity",
     "send_order_reminders",
+    "run_repeat_orders",
     "run_stay_automation",
     "send_checkin_pack",
     "send_stay_morning_summary",

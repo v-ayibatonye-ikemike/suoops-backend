@@ -70,6 +70,7 @@ def test_safe_methods_remain_available_without_csrf(method):
     "/public/ride/rider-token/status",
     "/public/ride/rider-token/location",
     "/public/group/group-token/join",
+    "/public/repeats/repeat-token/skip",
 ])
 def test_existing_exempt_routes_remain_available(path):
     client, calls = make_client()

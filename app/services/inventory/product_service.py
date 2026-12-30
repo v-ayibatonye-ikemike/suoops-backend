@@ -13,7 +13,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import joinedload
 
 from app.models.inventory_models import Product, ProductCategory, StockMovement, StockMovementType
-from app.models.inventory_schemas import STAY_FIELDS, ProductCreate, ProductUpdate
+from app.models.inventory_schemas import OPTION_FIELDS, STAY_FIELDS, ProductCreate, ProductUpdate
 from app.services.inventory.base import BaseInventoryService
 
 logger = logging.getLogger(__name__)
@@ -105,6 +105,10 @@ class ProductService(BaseInventoryService):
             duration_minutes=data.duration_minutes,
             image_url=data.image_url,
         )
+        if data.fulfilment_type != "stay":
+            options = data.model_dump(include=set(OPTION_FIELDS))
+            for key, value in options.items():
+                setattr(product, key, value)
         if data.fulfilment_type == "stay":
             _apply_stay_defaults(product, data.model_dump(include=set(STAY_FIELDS)))
         self._db.add(product)
@@ -264,11 +268,16 @@ class ProductService(BaseInventoryService):
             if resulting_type == "physical":
                 update_data.pop("quantity_in_stock")
 
+        if update_data.get("allow_repeat", False) is None:
+            update_data.pop("allow_repeat")
         stay_updates = {key: update_data.pop(key) for key in STAY_FIELDS if key in update_data}
         for key, value in update_data.items():
             setattr(product, key, value)
         if product.fulfilment_type == "stay":
             _apply_stay_defaults(product, stay_updates)
+            # Stays price per night; item options and repeats don't apply.
+            product.option_groups = product.checkout_questions = product.deposit_percent = None
+            product.allow_repeat = False
 
         self._db.commit()
         self._db.refresh(product)

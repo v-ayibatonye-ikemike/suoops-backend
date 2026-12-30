@@ -48,6 +48,7 @@ EXEMPT_PATHS = {
     "/public/feedback",  # Public feedback form (token-authenticated, no session)
     "/public/ride/",  # Rider link: capability token in the URL, riders have no session
     "/public/group/",  # Group-order join link: token in the URL, guests have no session
+    "/public/repeats/",  # Buyer's repeat-order link: token in the URL, buyers have no session
     "/public/expense-confirmations/",  # Single-use supplier email token; no account session
     "/referrals/",  # Public referral code validation (pre-signup, no session)
     "/support/",  # Public contact form
