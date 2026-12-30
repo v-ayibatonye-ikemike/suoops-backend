@@ -335,17 +335,10 @@ class WhatsAppClient:
             or ``None`` on failure.
         """
         if self._is_test_mode():
-            logger.info(
-                "[WHATSAPP TEMPLATE][TEST] Would send: %s (%s)",
-                template_name,
-                language,
-            )
+            logger.info("[WHATSAPP TEMPLATE][TEST] Would send template message")
             return ""
         if not self.phone_number_id or not self.api_key:
-            logger.warning(
-                "[WHATSAPP TEMPLATE] Not configured, would send: %s",
-                template_name,
-            )
+            logger.warning("[WHATSAPP TEMPLATE] Not configured, skipping template message")
             return None
         if not self._is_valid_recipient(to):
             logger.warning("[WHATSAPP TEMPLATE] Skipping invalid recipient %r (not a phone number)", mask_phone(to))
@@ -365,7 +358,7 @@ class WhatsAppClient:
             payload["template"]["components"] = components
 
         try:
-            logger.info("[WHATSAPP TEMPLATE] Sending template=%s", template_name)
+            logger.info("[WHATSAPP TEMPLATE] Sending template message")
             response = requests.post(
                 self.base_url,
                 headers={
@@ -381,7 +374,7 @@ class WhatsAppClient:
                 response.text[:500] if response.text else "empty",
             )
             response.raise_for_status()
-            logger.info("[WHATSAPP TEMPLATE] ✓ Sent %s", template_name)
+            logger.info("[WHATSAPP TEMPLATE] ✓ Sent template message")
             try:
                 data = response.json() or {}
                 messages = data.get("messages") or []
