@@ -269,7 +269,7 @@ async def test_success_invoice_split_retries_and_cancellation(db_session):
         post.assert_awaited_once()
         assert post.call_args.kwargs["json"]["transaction_charge"] == 5000
         assert post.call_args.kwargs["json"]["amount"] == 150000
-    with pytest.raises(ValueError, match="unresolved"):
+    with pytest.raises(ValueError, match="payment in progress. Try again in 30 minutes"):
         svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
     assert invoice.platform_fee_kobo == 0
     for _ in range(2):
@@ -311,7 +311,7 @@ async def test_bitnob_reservation_excludes_existing_checkout(db_session, monkeyp
     assert escrow.fee_kobo == 0
     from app.services.invoice_service import build_invoice_service
 
-    with pytest.raises(ValueError, match="unresolved"):
+    with pytest.raises(ValueError, match="crypto checkout is open"):
         build_invoice_service(db_session).update_status(issuer.id, invoice.invoice_id, "cancelled")
     with patch("app.services.collections.get_collection_provider_named") as provider:
         with pytest.raises(PaymentInitError, match="reserved for USDT"):
@@ -642,3 +642,91 @@ def test_normal_invoice_online_checkout_reuses_shared_service(client, db_session
     assert response.json() == expected
     assert initialize.call_args.kwargs["hold"] is False
     assert initialize.call_args.args[2].id == issuer.id
+
+
+def _abandoned_checkout(db, *, collector="paystack", minutes_ago=45):
+    svc, issuer, invoice = _new_online(db)
+    issuer.wallet_balance_kobo = 5_000
+    db.add(models.StorefrontOrderEscrow(invoice_id=invoice.id, seller_id=issuer.id, status="pending"))
+    txn = PaymentTransaction(
+        user_id=issuer.id, reference=f"INVPAY-{invoice.invoice_id}-ABCD1234", amount=150000, currency="NGN",
+        plan_before="free", plan_after="free", status=PaymentStatus.PENDING, customer_email="b@example.com",
+        created_at=dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=minutes_ago),
+        payment_metadata={"payment_type": "invoice_payment", "invoice_id": invoice.invoice_id, "collector": collector},
+    )
+    db.add(txn)
+    db.commit()
+    return svc, issuer, invoice, txn
+
+
+def _provider_says(status=None, raw=None, error=None):
+    from app.services.collections import ChargeStatus
+
+    provider = Mock()
+    if error:
+        provider.verify_charge.side_effect = error
+    else:
+        provider.verify_charge.return_value = ChargeStatus(status=status, raw=raw)
+    return patch("app.services.collections.get_collection_provider_named", return_value=provider)
+
+
+@pytest.mark.parametrize("collector,verdict", [
+    ("paystack", {"status": "failed"}),
+    ("flutterwave", {"status": "unknown", "raw": {"status": "error", "message": "No transaction was found"}}),
+])
+def test_abandoned_checkout_cancel_charges_fee_and_closes_attempt(db_session, collector, verdict):
+    from app.api.routes_invoice import _invoice_detail
+
+    svc, issuer, invoice, txn = _abandoned_checkout(db_session, collector=collector)
+    assert _invoice_detail(db_session, invoice).cancel_block_reason is None
+    with _provider_says(**verdict) as factory:
+        cancelled = svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
+    factory.assert_called_once_with(collector)
+    assert cancelled.status == "cancelled" and cancelled.platform_fee_kobo == 5_000
+    assert issuer.wallet_balance_kobo == 0
+    assert txn.status == PaymentStatus.FAILED and txn.reference.startswith("INVPAY-")
+    assert txn.payment_metadata["collector"] == collector and txn.payment_metadata["closed_on_cancel_at"]
+    escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
+    assert escrow.status == "canceled"
+
+
+@pytest.mark.parametrize("provider,message", [
+    ({"status": "successful"}, "payment was detected on this invoice. It needs a refund"),
+    ({"status": "pending"}, "payment in progress"),
+    ({"status": "unknown", "raw": {"status": False, "message": "Invalid key"}}, "couldn't confirm"),
+    ({"error": RuntimeError("timeout")}, "couldn't confirm"),
+])
+def test_unconfirmed_checkout_keeps_cancel_blocked(db_session, provider, message):
+    svc, issuer, invoice, txn = _abandoned_checkout(db_session)
+    with _provider_says(**provider), pytest.raises(ValueError, match=message):
+        svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
+    db_session.rollback()
+    assert invoice.status == "pending" and txn.status == PaymentStatus.PENDING
+    assert invoice.platform_fee_kobo == 0 and issuer.wallet_balance_kobo == 5_000
+
+
+def test_recent_checkout_and_held_payment_block_without_provider_calls(db_session):
+    from app.api.routes_invoice import _invoice_detail
+
+    svc, issuer, invoice, txn = _abandoned_checkout(db_session, minutes_ago=5)
+    detail = _invoice_detail(db_session, invoice)
+    assert detail.payment_mode == "online" and detail.cancel_block_reason == "checkout_in_progress"
+    with _provider_says(status="failed") as factory, pytest.raises(ValueError, match="Try again in 30 minutes"):
+        svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
+    db_session.rollback()
+    escrow = db_session.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).one()
+    escrow.held_for_review = True
+    db_session.commit()
+    assert _invoice_detail(db_session, invoice).cancel_block_reason == "held_for_review"
+    with _provider_says(status="failed"), pytest.raises(ValueError, match="held for review"):
+        svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
+    factory.assert_not_called()
+
+
+def test_online_payments_status_counts_pending_online_invoices(db_session):
+    from app.api.routes_invoice import disable_online_payments, get_online_payments_status
+
+    svc, issuer, invoice = _new_online(db_session)
+    assert get_online_payments_status(issuer.id, db_session).pending_online_invoices == 1
+    out = disable_online_payments.__wrapped__(Mock(), issuer.id, db_session)
+    assert out.pending_online_invoices == 1 and not out.enabled

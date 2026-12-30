@@ -124,6 +124,9 @@ class CustomerOut(BaseModel):
 class InvoiceOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     online_fee_kobo: int | None = None
+    # "online" = customer pays via checkout (fee charged on payment or cancel);
+    # "manual" = bank transfer/cash, fee charged at issue. Derived from online_fee_kobo.
+    payment_mode: Literal["online", "manual"] = "manual"
     display_number: str | None = None
     payment_reference: str | None = None
     amount_paid: Decimal | None = None
@@ -191,7 +194,8 @@ class InvoiceOut(BaseModel):
             k: getattr(data, k, None)
             for k in cls.model_fields.keys()
             if k not in {
-                "created_by_name", "status_updated_by_name", "customer_name", "checkout_closed", "pdf_share_available"
+                "created_by_name", "status_updated_by_name", "customer_name", "checkout_closed", "pdf_share_available",
+                "payment_mode", "cancel_block_reason",
             }
         }
 
@@ -216,6 +220,11 @@ class InvoiceOut(BaseModel):
 
         return result
 
+    @model_validator(mode="after")
+    def derive_payment_mode(self):
+        self.payment_mode = "online" if self.online_fee_kobo is not None else "manual"
+        return self
+
 
 class InvoiceLineOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -232,6 +241,9 @@ class InvoiceOutDetailed(InvoiceOut):
     model_config = ConfigDict(from_attributes=True)
     checkout_closed: bool = False
     pdf_share_available: bool = False
+    # Why the merchant can't cancel right now (None = cancellable or not applicable):
+    # "payment_detected" | "held_for_review" | "checkout_in_progress" | "crypto_checkout".
+    cancel_block_reason: str | None = None
 
     discount_amount: Decimal | None = None
     customer: CustomerOut | None = None

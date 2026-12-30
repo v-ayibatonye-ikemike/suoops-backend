@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 from app import metrics
 from app.core.exceptions import InvalidInvoiceStatusError, InvoiceNotFoundError
 from app.models import models
+from app.services.invoice_components import online_cancel
 from app.utils.async_utils import run_async
 from app.utils.invoice_delivery import invoice_has_contact, is_online_only
 from app.utils.invoice_money import display_total
@@ -134,6 +135,11 @@ class InvoiceStatusMixin:
         if status not in {"pending", "awaiting_confirmation", "paid", "cancelled"}:
             raise InvalidInvoiceStatusError(new_status=status)
 
+        checkout_verdicts: dict[str, str] = {}
+        if status == "cancelled" and not via_online and not bitnob_credit_verified:
+            # Provider calls happen before the invoice lock; the locked pass re-checks.
+            checkout_verdicts = online_cancel.verify_open_checkouts(self.db, issuer_id, invoice_id)
+
         invoice = (
             self.db.query(models.Invoice)
             .options(
@@ -162,25 +168,9 @@ class InvoiceStatusMixin:
             if previous_status != "pending":
                 raise ValueError("This online invoice is closed. Paid invoices require a refund.")
             if cancelling:
-                from app.models.payment_models import PaymentStatus, PaymentTransaction
-
-                unresolved = self.db.query(PaymentTransaction.id).filter(
-                    PaymentTransaction.user_id == issuer_id,
-                    PaymentTransaction.payment_metadata["invoice_id"].as_string() == invoice.invoice_id,
-                    or_(
-                        PaymentTransaction.status.notin_([PaymentStatus.FAILED, PaymentStatus.CANCELLED]),
-                        PaymentTransaction.paid_at.isnot(None),
-                    ),
-                ).first()
-                escrow = self.db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id).first()
-                if (
-                    unresolved or invoice.bitnob_checkout_reference or invoice.paid_at
-                    or (escrow and (escrow.status != "pending" or escrow.held_for_review or escrow.charge_reference))
-                ):
-                    raise ValueError("Checkout is unresolved. Contact support before cancelling.")
-                if escrow:
-                    escrow.status = "canceled"
+                escrow, open_attempts = online_cancel.ensure_cancellable(self.db, invoice, checkout_verdicts)
                 self._charge_issued_online_invoice(invoice)
+                online_cancel.close_abandoned_checkouts(escrow, open_attempts)
                 invoice.pdf_url = None
             elif status != "paid" or not via_online:
                 raise ValueError("Only a verified online payment can settle this invoice.")
