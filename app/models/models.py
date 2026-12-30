@@ -665,6 +665,7 @@ class User(Base):
         "ReferralReward",
         back_populates="user",
         cascade="all, delete-orphan",
+        foreign_keys="ReferralReward.user_id",
     )  # type: ignore
 
 

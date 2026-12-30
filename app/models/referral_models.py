@@ -1,11 +1,15 @@
 """
 Referral system models for tracking referral codes, referrals, and rewards.
 
-NOTE: The referral program is currently DISABLED (no UI, router and signup
-capture removed). These models/tables are kept dormant so existing data is
-preserved and the feature can be revived later. Figures below are legacy.
+CURRENT MODEL (invoice-fee based, see app/services/referral_rewards.py):
+- Every business can refer another business. When the referred business's
+  first paid invoice to a real customer lands, both get a one-off wallet
+  credit (only usable for invoice fees).
+- Influencer codes instead earn cash: an activation bonus when the referred
+  business issues its Nth fee-charged invoice, plus a share of every SuoOps
+  invoice fee that business pays for a limited number of months.
 
-COMMISSION-BASED REFERRAL MODEL (legacy):
+COMMISSION-BASED REFERRAL MODEL (legacy, kept for historical rewards):
 - Paid subscription referrals: 15% commission = ₦488 per Pro subscriber
 - Free signup referrals: No reward (focus on quality paid referrals)
 - CASH PAYOUT: Commissions are paid out at the end of each month
@@ -29,7 +33,7 @@ import secrets
 import string
 from typing import TYPE_CHECKING
 
-from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -110,6 +114,13 @@ class ReferralCode(Base):
     commission_perpetual_pct: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
     # Bonus free invoices for users who sign up through this code
     bonus_invoices: Mapped[int] = mapped_column(Integer, default=3, server_default="3")
+    # ── Invoice-fee rewards (influencer codes) ──
+    # One-off cash bonus once the referred business issues its Nth fee-charged invoice.
+    activation_bonus_naira: Mapped[int] = mapped_column(Integer, default=300, server_default="300")
+    activation_invoice_count: Mapped[int] = mapped_column(Integer, default=5, server_default="5")
+    # Share (%) of every SuoOps invoice fee the referred business pays, for N months from signup.
+    fee_share_pct: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
+    fee_share_months: Mapped[int] = mapped_column(Integer, default=6, server_default="6")
     # Admin notes
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
 
@@ -158,6 +169,14 @@ class Referral(Base):
         nullable=True,
     )
 
+    # Invoice-fee milestones
+    # First paid invoice to a real (different) customer — unlocks the two-sided wallet credit.
+    first_paid_invoice_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Nth fee-charged invoice reached (see ReferralCode.activation_invoice_count).
+    activated_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    referrer_credit_kobo: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+    business_credit_kobo: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
+
     # Anti-abuse tracking
     ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)  # IPv6 max length
     user_agent: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -186,6 +205,14 @@ class ReferralReward(Base):
     reward_type: Mapped[str] = mapped_column(String(50))  # e.g., "free_month_starter"
     reward_description: Mapped[str] = mapped_column(String(255))  # e.g., "1 month free Starter plan"
 
+    # Exact amount (kobo). NULL for legacy rows whose amount lives in reward_description.
+    amount_kobo: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    referred_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("user.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    # Unique per reward event (e.g. "fee_share:INV-123") so retries never double-pay.
+    idempotency_key: Mapped[str | None] = mapped_column(String(120), unique=True, nullable=True)
+
     # Thresholds at time of earning (for audit)
     free_referrals_count: Mapped[int] = mapped_column(Integer, default=0)  # How many free signups at time of reward
     paid_referrals_count: Mapped[int] = mapped_column(Integer, default=0)  # How many paid signups at time of reward
@@ -212,7 +239,27 @@ class ReferralReward(Base):
     )
 
     # Relationship
-    user: Mapped[User] = relationship("User", back_populates="referral_rewards")
+    user: Mapped[User] = relationship("User", back_populates="referral_rewards", foreign_keys=[user_id])
+
+
+class ReferralFeeEvent(Base):
+    """One row per invoice where SuoOps actually charged a fee to a referred business.
+
+    Drives the activation count and fee share; the unique key makes both idempotent.
+    """
+
+    __tablename__ = "referral_fee_event"
+    __table_args__ = (UniqueConstraint("referred_user_id", "invoice_ref", name="uq_referral_fee_event_invoice"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    referral_id: Mapped[int] = mapped_column(ForeignKey("referral.id", ondelete="CASCADE"), index=True)
+    referred_user_id: Mapped[int] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"), index=True)
+    invoice_ref: Mapped[str] = mapped_column(String(64))
+    fee_kobo: Mapped[int] = mapped_column(BigInteger)
+    source: Mapped[str] = mapped_column(String(20))  # "wallet" | "online"
+    created_at: Mapped[dt.datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, server_default=func.now()
+    )
 
 
 # Referral thresholds (configurable)

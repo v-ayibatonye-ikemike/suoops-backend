@@ -205,30 +205,17 @@ class AuthService:
         self.db.commit()
         self.db.refresh(user)
 
-        # Credit bonus invoices if signed up through an influencer code
+        # Record who referred this business (every code, not just influencers) and
+        # credit any influencer signup bonus at the minimum invoice fee per invoice.
         referral_code_str = stored_data.get("referral_code")
         if referral_code_str:
             try:
-                from app.services.referral_service import ReferralService
+                from app.services.referral_rewards import capture_signup
 
-                ref_svc = ReferralService(self.db)
-                code_obj = ref_svc.get_code_by_string(referral_code_str)
-                if code_obj and code_obj.bonus_invoices > 0:
-                    # Credit the influencer signup bonus to the wallet at ₦30 per
-                    # bonus invoice (matching the migration rate) — commission model.
-                    bonus_kobo = code_obj.bonus_invoices * 3000
-                    from app.models.integrity_models import adjust
-
-                    adjust(user, bonus_kobo, "referral_bonus", note=referral_code_str[:255])
-                    self.db.commit()
-                    logger.info(
-                        "Credited ₦%d bonus wallet to user %s via code %s",
-                        bonus_kobo // 100,
-                        user.id,
-                        referral_code_str,
-                    )
-            except Exception as e:
-                logger.warning("Failed to credit bonus invoices: %s", e)
+                capture_signup(self.db, user, referral_code_str, ip=signup_ip, user_agent=signup_ua)
+            except Exception as e:  # noqa: BLE001 — referral capture must never block signup
+                self.db.rollback()
+                logger.warning("Failed to record referral for user %s: %s", user.id, e)
 
         # Sync new user to Brevo (real-time)
         try:

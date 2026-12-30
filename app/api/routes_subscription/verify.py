@@ -117,21 +117,9 @@ async def verify_subscription_payment(
 
             db.commit()
 
-            # Upgrade referral status to PAID only for Pro/Business (not Starter)
-            # Starter has no monthly subscription - only Pro (₦5,000) and Business (₦10,000) count
-            if plan in ("PRO", "BUSINESS"):
-                try:
-                    from app.services.referral_service import ReferralService
-
-                    referral_service = ReferralService(db)
-                    # First Pro purchase → one-time ₦500 commission
-                    upgraded = referral_service.upgrade_referral_to_paid(current_user_id)
-                    if not upgraded:
-                        # Already paid → repeat purchase → recurring/perpetual commission
-                        amount_naira = payment["amount"] // 100
-                        referral_service.process_recurring_commission(current_user_id, purchase_amount=amount_naira)
-                except Exception as e:
-                    logger.warning(f"Failed to process referral commission: {e}")
+            # Legacy Pro Pack purchases no longer create referral rewards. Influencers
+            # earn from invoice fees only (app/services/referral_rewards.py), so paying
+            # here too would double count.
 
             # Record metrics
             metrics.subscription_payment_success(plan.lower())

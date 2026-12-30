@@ -26,6 +26,11 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 
+def _is_invoice_fee(kind: str) -> bool:
+    """Wallet debits that are SuoOps invoice fees (issue, offline confirm, cancel of an issued invoice)."""
+    return kind.startswith("invoice_fee")
+
+
 class InvoiceQuotaMixin:
     """Provides invoice wallet utilities for invoice flows."""
 
@@ -120,6 +125,10 @@ class InvoiceQuotaMixin:
 
         # The bulk UPDATE bypasses the ORM flush listener, so record the debit here.
         self.db.add(WalletEntry(user_id=issuer_id, amount_kobo=-fee, kind=kind, reference=reference))
+        if _is_invoice_fee(kind):
+            from app.services.referral_rewards import record_fee_charged
+
+            record_fee_charged(self.db, issuer_id, reference, fee, "wallet")
         if commit:
             self.db.commit()
             self._sync_wallet_balance(user)

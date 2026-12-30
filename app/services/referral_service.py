@@ -1,7 +1,12 @@
 """
 Referral service for managing referral codes, tracking referrals, and distributing rewards.
 
-COMMISSION MODEL (Updated June 2026 — Influencer Program):
+CURRENT MODEL: rewards are tied to SuoOps invoice fees — see
+app/services/referral_rewards.py (activation bonus, fee share, two-sided wallet
+credit). The commission methods below (top-up, Pro Pack, storefront %) are no
+longer called for new rewards and are kept only for history/back-compat.
+
+LEGACY COMMISSION MODEL (June 2026 — Influencer Program):
 - Each user gets a unique 8-character referral code
 - Influencer codes can have custom vanity slugs (e.g. "coachade")
 - First Pro purchase commission: ₦500 (25% of ₦2,000 Pro Pack) — configurable per code
@@ -570,12 +575,12 @@ class ReferralService:
 
         self.db.commit()
 
-        logger.info(
-            f"Claimed referral reward {reward_id} for user {user_id}: "
-            f"₦{REFERRAL_COMMISSION_AMOUNT} cash payout pending"
-        )
+        from app.services.referral_rewards import reward_amount_kobo
 
-        return True, f"Reward claimed! ₦{REFERRAL_COMMISSION_AMOUNT} will be paid out at the end of this month."
+        amount = f"₦{reward_amount_kobo(reward) / 100:,.2f}".replace(".00", "")
+        logger.info("Claimed referral reward %s for user %s: %s cash payout pending", reward_id, user_id, amount)
+
+        return True, f"Reward claimed! {amount} will be paid out at the end of this month."
 
     # ==================== STATISTICS ====================
 
