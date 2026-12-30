@@ -246,6 +246,14 @@ class StockAdjustmentCreate(BaseModel):
             raise ValueError("Quantity cannot be zero")
         return v
 
+    @field_validator("movement_type")
+    @classmethod
+    def no_manual_sales(cls, v: str) -> str:
+        # Sales leave stock only through a paid invoice, so every sale carries the invoice fee.
+        if v == "sale":
+            raise ValueError("Sales reduce stock when their invoice is paid. Create an invoice or record a quick sale.")
+        return v
+
 
 class StockMovementOut(BaseModel):
     """Schema for stock movement API response."""

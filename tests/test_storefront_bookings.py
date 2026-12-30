@@ -237,14 +237,17 @@ def test_reminders_nudge_buyers_and_sellers_once(client, db_session, request):
     for request in db_session.query(models.StorefrontRequest):
         if request.customer_email == "unpaid@example.com":
             request.invoice.created_at = stale
-        request.created_at = stale
+        # The unanswered request is inside its 72-hour window; the invoiced ones are older.
+        request.created_at = now - dt.timedelta(hours=24) if request.status == "pending" else stale
     db_session.commit()
     notify.reset_mock()
     stats = storefront_orders.send_reminders(db_session, now)
-    assert stats == {"due_soon": 1, "unpaid": 1, "seller_digests": 1}
+    assert stats == {"due_soon": 1, "unpaid": 1, "seller_digests": 1, "expired": 0}
     sent = {call.args[0]: call.args[-1] for call in notify.call_args_list}
     assert "is due" in sent["due@example.com"] and "still unpaid" in sent["unpaid@example.com"]
-    assert "1 storefront order request has waited" in sent[owner.email]
+    assert "1 storefront order request is waiting with a draft invoice ready" in sent[owner.email]
     notify.reset_mock()
-    assert storefront_orders.send_reminders(db_session, now) == {"due_soon": 0, "unpaid": 0, "seller_digests": 0}
+    assert storefront_orders.send_reminders(db_session, now) == {
+        "due_soon": 0, "unpaid": 0, "seller_digests": 0, "expired": 0,
+    }
     notify.assert_not_called()

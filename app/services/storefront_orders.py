@@ -34,6 +34,40 @@ LABELS = {
 RANK = {None: 0, "preparing": 1, "ready": 2, "out_for_delivery": 2, "completed": 3}
 
 
+# A request the seller hasn't invoiced lapses; a stay request lapses with its 2-hour date hold.
+REQUEST_TTL = dt.timedelta(hours=72)
+REQUEST_REMINDER_AFTER = dt.timedelta(hours=12)
+STAY_REQUEST_REMINDER_AFTER = dt.timedelta(hours=1)
+
+
+def draft_invoice(lines: list[dict], amount) -> dict:
+    """The seller's draft invoice for a request. Drafts cost nothing; the fee is charged on issue."""
+    return {"amount": str(amount), "lines": [{**line, "unit_price": str(line["unit_price"])} for line in lines]}
+
+
+def draft_out(request: StorefrontRequest, paid_count: int) -> dict | None:
+    """The draft with the fee issuing it will charge, for the review-and-send screen."""
+    from decimal import Decimal
+
+    from app.utils.feature_gate import platform_fee_kobo
+
+    draft = request.draft_invoice
+    if not draft or request.status != "pending":
+        return None
+    return {
+        "amount": draft["amount"],
+        "lines": [{**line, "unit_price": float(line["unit_price"])} for line in draft["lines"]],
+        "fee_kobo": platform_fee_kobo(Decimal(draft["amount"]), channel="manual", paid_count=paid_count),
+    }
+
+
+def close_request(request: StorefrontRequest, status: str) -> None:
+    """Decline or expire an uninvoiced request: drop its draft and keep only what the tracking page shows."""
+    request.status = status
+    request.draft_invoice = None
+    request.customer_phone = request.customer_email = request.delivery_address = request.reference_photo = None
+
+
 def new_token() -> str:
     return secrets.token_urlsafe(24)
 
@@ -114,7 +148,11 @@ def next_statuses(request: StorefrontRequest, invoice: Invoice | None) -> list[s
         return []
     handover = "out_for_delivery" if request.fulfilment_method == "delivery" else "ready"
     current = RANK[request.fulfilment_status]
-    return [status for status in ("preparing", handover, "completed") if RANK[status] > current]
+    # A deposit invoice covers only part of the order: the rest must be invoiced before it's handed over.
+    stages = ("preparing",) if request.deposit_amount is not None and balance_invoice(request) is None else (
+        "preparing", handover, "completed",
+    )
+    return [status for status in stages if RANK[status] > current]
 
 
 def steps(request: StorefrontRequest, invoice: Invoice | None) -> list[dict]:
@@ -262,14 +300,15 @@ def send_reminders(db, now: dt.datetime) -> dict[str, int]:
 
     - Buyer: the order is due within 24 hours.
     - Buyer: an order invoice has been unpaid for 48 hours (once per order).
-    - Seller: requests waiting over 12 hours for review (one digest per business).
+    - Seller: requests waiting over 12 hours (1 hour for stays) for their draft invoice to be issued.
+    - Requests never invoiced expire after 72 hours (stays: when the 2-hour date hold lapses).
     """
     from sqlalchemy import func
 
     from app.models.models import User
 
     req = StorefrontRequest
-    stats = {"due_soon": 0, "unpaid": 0, "seller_digests": 0}
+    stats = {"due_soon": 0, "unpaid": 0, "seller_digests": 0, "expired": 0}
     names: dict[int, str] = {}
 
     def store_name(owner_id: int) -> str:
@@ -308,10 +347,30 @@ def send_reminders(db, now: dt.datetime) -> dict[str, int]:
                      f"Pay here: {pay}", tracking_url(row.tracking_token), buyer_phones(row))
         stats["unpaid"] += 1
 
+    from sqlalchemy import and_, exists, or_
+
+    from app.models.stay_models import StayBooking
+
+    is_stay = exists().where(StayBooking.request_id == req.id)
+    stay_ttl = _stay_hold()
+    for row in db.query(req).filter(
+        req.status == "pending",
+        or_(req.created_at <= now - REQUEST_TTL, and_(is_stay, req.created_at <= now - stay_ttl)),
+    ).limit(500).all():
+        email, phones = row.customer_email, buyer_phones(row)
+        close_request(row, "expired")
+        notify_buyer(email, store_name(row.user_id),
+                     f"{store_name(row.user_id)} didn't send an invoice in time, so this order request has expired. "
+                     "You haven't been charged.", tracking_url(row.tracking_token), phones)
+        stats["expired"] += 1
+
     waiting: dict[int, list[StorefrontRequest]] = defaultdict(list)
     for row in db.query(req).filter(
         req.status == "pending", req.merchant_reminded_at.is_(None),
-        req.created_at <= now - dt.timedelta(hours=12),
+        or_(
+            req.created_at <= now - REQUEST_REMINDER_AFTER,
+            and_(is_stay, req.created_at <= now - STAY_REQUEST_REMINDER_AFTER),
+        ),
     ).limit(500).all():
         waiting[row.user_id].append(row)
     for owner_id, rows in waiting.items():
@@ -323,15 +382,22 @@ def send_reminders(db, now: dt.datetime) -> dict[str, int]:
         count = len(rows)
         message = (
             f"{count} storefront order request{'s' if count != 1 else ''} "
-            f"{'have' if count != 1 else 'has'} waited over 12 hours. "
-            "Send invoices so buyers can pay, or decline what you can't fulfil:\n"
+            f"{'are' if count != 1 else 'is'} waiting with a draft invoice ready. "
+            "Issue the invoice or the order expires (booking requests within 2 hours, other orders after "
+            "72 hours). Decline what you can't fulfil:\n"
             f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/storefront/orders"
         )
         if notify_seller(owner.email, owner.phone if owner.phone_verified else None,
-                         "Order requests are waiting", message):
+                         "Issue the invoice or this order expires", message):
             stats["seller_digests"] += 1
     db.commit()
     return stats
+
+
+def _stay_hold() -> dt.timedelta:
+    from app.services.stays import STAY_HOLD
+
+    return STAY_HOLD
 
 
 def _lagos():

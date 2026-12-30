@@ -528,21 +528,15 @@ def test_cod_on_paid_deposit_sends_the_balance_invoice_and_confirms_it_once(
     assert db_session.query(models.Invoice).filter(models.Invoice.invoice_type == "revenue").count() == 2
 
 
-def test_cod_on_unpaid_deposit_collects_only_the_deposit_invoice(client, db_session, manual_store):  # noqa: F811
+def test_cod_on_unpaid_deposit_is_refused_until_the_deposit_is_paid(client, db_session, manual_store):  # noqa: F811
     owner, product, _, _ = manual_store
     logged, deposit = _deposit_order(client, product.id)
-    ride = _ride(client, logged["id"])
-    assert client.put(f"/ops/deliveries/{logged['id']}/cod", json={"amount": "19000"}).status_code == 422
     response = client.put(f"/ops/deliveries/{logged['id']}/cod", json={})
-    assert response.status_code == 200 and response.json()["cod_amount"] == "5000.00"
-
-    done = client.post(f"{ride}/deliver", json={"collected_amount": "5000", "method": "cash"})
-    assert done.status_code == 200, done.text
+    # Handover needs the balance invoiced, and the balance can only be invoiced once the deposit is paid.
+    assert response.status_code == 409 and "deposit paid first" in response.text
     row = db_session.get(models.StorefrontRequest, logged["id"])
     db_session.refresh(row)
-    db_session.refresh(row.invoice)
-    assert row.invoice.status == "awaiting_confirmation" and row.balance_invoice is None
-    assert db_session.query(models.InvoicePayment).count() == 0
+    assert row.balance_invoice is None
 
 
 def test_receiver_tracking_shows_what_to_pay_never_the_merchant_fee(client, db_session, manual_store):  # noqa: F811

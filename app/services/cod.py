@@ -282,6 +282,9 @@ def set_cod(
             row = owned_delivery(db, owner_id, request_id)
             cash = cash_for(db, row)
         due = orders.payable(row, row.invoice)
+        if due is not None and due is row.invoice and row.deposit_amount is not None:
+            # Handover needs the balance invoiced, which needs the deposit paid first.
+            raise CodError(409, "Get the deposit paid first. Cash on delivery can then collect the balance.")
         if due is None:
             raise CodError(409, "This order has nothing left to pay." if orders.fully_paid(row, row.invoice)
                            else "Send the balance invoice first.")

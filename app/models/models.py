@@ -863,6 +863,9 @@ class StorefrontRequest(Base):
     merchant_reminded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     # WhatsApp chat the buyer linked by messaging their tracking code; updates use the free 24-hour window.
     whatsapp_updates_to: Mapped[str | None] = mapped_column(String(20))
+    # The invoice the seller reviews and issues: {"amount", "lines"}. A draft costs nothing; the fee is
+    # charged when it's issued. Cleared when the request is invoiced, declined or expires.
+    draft_invoice: Mapped[dict | None] = mapped_column(JSON)
     # "store": the buyer asked through the storefront; "seller": logged by the business from a DM or call.
     source: Mapped[str] = mapped_column(String(10), default="store", server_default="store")
     notes: Mapped[str | None] = mapped_column(String(500))

@@ -194,7 +194,7 @@ def log_order(
         **contact, amount=total, lines=lines, reference_photo=photo, needed_by=needed_by,
         duration_minutes=payload.duration_minutes, notes=payload.notes or None,
         pickup_address=payload.pickup_address, rider_name=payload.rider_name, rider_phone=payload.rider_phone,
-        tracking_token=orders.new_token(),
+        tracking_token=orders.new_token(), draft_invoice=orders.draft_invoice(lines, total),
     )
     db.add(row)
     if stay_quote:
