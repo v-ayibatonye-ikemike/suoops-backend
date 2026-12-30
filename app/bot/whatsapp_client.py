@@ -170,10 +170,10 @@ class WhatsAppClient:
         if queued is not None:
             return queued
         if self._is_test_mode():
-            logger.info("[WHATSAPP DOC][TEST] Would send to %s: %s (%s)", mask_phone(to), filename, url)
+            logger.info("[WHATSAPP DOC][TEST] Would send: %s", filename)
             return True
         if not self.phone_number_id or not self.api_key:
-            logger.warning("[WHATSAPP DOC] Not configured, would send to %s: %s", mask_phone(to), filename)
+            logger.warning("[WHATSAPP DOC] Not configured, would send: %s", filename)
             return False
         recipient = self._clean_recipient(to)
         if not recipient:
@@ -226,10 +226,10 @@ class WhatsAppClient:
         if queued is not None:
             return queued
         if self._is_test_mode():
-            logger.info("[WHATSAPP IMG][TEST] Would send to %s: %s", mask_phone(to), url)
+            logger.info("[WHATSAPP IMG][TEST] Would send")
             return True
         if not self.phone_number_id or not self.api_key:
-            logger.warning("[WHATSAPP IMG] Not configured, would send to %s: %s", mask_phone(to), url)
+            logger.warning("[WHATSAPP IMG] Not configured, would send")
             return False
 
         try:
@@ -336,16 +336,14 @@ class WhatsAppClient:
         """
         if self._is_test_mode():
             logger.info(
-                "[WHATSAPP TEMPLATE][TEST] Would send to %s: %s (%s)",
-                mask_phone(to),
+                "[WHATSAPP TEMPLATE][TEST] Would send: %s (%s)",
                 template_name,
                 language,
             )
             return ""
         if not self.phone_number_id or not self.api_key:
             logger.warning(
-                "[WHATSAPP TEMPLATE] Not configured, would send to %s: %s",
-                mask_phone(to),
+                "[WHATSAPP TEMPLATE] Not configured, would send: %s",
                 template_name,
             )
             return None
@@ -367,7 +365,7 @@ class WhatsAppClient:
             payload["template"]["components"] = components
 
         try:
-            logger.info("[WHATSAPP TEMPLATE] Sending to %s, template=%s", mask_phone(to), template_name)
+            logger.info("[WHATSAPP TEMPLATE] Sending template=%s", template_name)
             response = requests.post(
                 self.base_url,
                 headers={
@@ -383,7 +381,7 @@ class WhatsAppClient:
                 response.text[:500] if response.text else "empty",
             )
             response.raise_for_status()
-            logger.info("[WHATSAPP TEMPLATE] ✓ Sent to %s with %s", mask_phone(to), template_name)
+            logger.info("[WHATSAPP TEMPLATE] ✓ Sent %s", template_name)
             try:
                 data = response.json() or {}
                 messages = data.get("messages") or []
