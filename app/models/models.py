@@ -383,6 +383,9 @@ class User(Base):
     # a ₦100 starter wallet.
     # invoice_balance above is legacy (migrated into this wallet at ₦30/credit).
     wallet_balance_kobo: Mapped[int] = mapped_column(Integer, default=10000, server_default="10000")
+    # Non-cash credit (signup grant, referral/concierge/admin credits) inside wallet_balance_kobo.
+    # Spent first on invoice fees; real money = wallet_balance_kobo - wallet_promo_kobo.
+    wallet_promo_kobo: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     # Legacy field - kept for backward compatibility, will be deprecated
     # Track monthly invoice usage (resets based on subscription start, not calendar month)
     invoices_this_month: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
@@ -665,6 +668,7 @@ class User(Base):
         "ReferralReward",
         back_populates="user",
         cascade="all, delete-orphan",
+        foreign_keys="ReferralReward.user_id",
     )  # type: ignore
 
 

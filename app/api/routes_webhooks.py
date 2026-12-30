@@ -567,16 +567,10 @@ def _handle_paystack_invoice_pack(payload: dict, db: Session, signature: str | N
         else None
     )
 
-    # Referral settlement: pay the referrer a share of this wallet top-up.
-    try:
-        from app.services.referral_service import ReferralService
-
-        ref_svc = ReferralService(db)
-        topup_naira = wallet_credit_kobo // 100
-        if topup_naira > 0:
-            ref_svc.process_topup_commission(user_id, topup_naira=topup_naira)
-    except Exception as e:
-        logger.warning("Failed to process referral commission for top-up: %s", e)
+    # Referral rewards are no longer created from wallet top-ups: a top-up is
+    # prepaid credit, not SuoOps revenue. Influencers now earn from the invoice
+    # fees actually charged (app/services/referral_rewards.py); paying on the
+    # top-up as well would double count the same money.
 
     logger.info(
         "✅ Invoice pack purchased: user %s added %d invoices (balance: %d → %d)" " pro_days=%d pro_until=%s ref: %s",
