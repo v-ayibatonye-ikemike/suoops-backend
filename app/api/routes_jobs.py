@@ -187,7 +187,9 @@ def list_jobs(
 def _search(owner_id: int, q: str):
     like = f"%{q.lower()}%"
     key = jobs.identifier_key(q)
-    tag = re.fullmatch(r"(?i)(?:jc-?)?0*(\d{1,9})", q)
+    tag = re.fullmatch(r"(?i)(?:jc-?)?(\d{1,18})", q.strip()) if len(q) <= 32 else None
+    if tag and int(tag.group(1)) >= 10**9:
+        tag = None
     conditions = [
         func.lower(JobCard.customer_name).like(like),
         func.lower(JobCard.item_description).like(like),
