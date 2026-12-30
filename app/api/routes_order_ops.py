@@ -413,11 +413,15 @@ def rider_status(
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     if payload.status not in orders.next_statuses(row, invoice):
         raise HTTPException(409, "This delivery can't move to that step. Refresh the page.")
+    from app.services import cod
+
+    if payload.status in ("out_for_delivery", "completed"):
+        blocked = cod.dispatch_block(db, row)
+        if blocked:
+            raise HTTPException(409, f"{blocked} Ask the business.")
     # A rider link is a bearer capability; it may start the run but must not close
     # out an order the buyer hasn't paid for.
     if payload.status == "completed":
-        from app.services import cod
-
         cash = cod.cash_for(db, row)
         if cash is not None and (cash.cod_amount is not None or cod.code_required(cash)):
             raise HTTPException(409, "Confirm the cash or enter the delivery code to finish this delivery.")

@@ -233,6 +233,7 @@ def board_orders(db: Session, owner_id: int, now: dt.datetime) -> list[Storefron
                 )),
                 and_(req.status == "pending", req.created_at >= now - PENDING_VISIBLE_FOR),
             ),
+            req.fulfilment_status.is_distinct_from("cancelled"),  # cancelled / no-show bookings
         )
         .order_by(req.needed_by.is_(None), req.needed_by, req.id)
         .limit(500)
@@ -274,7 +275,7 @@ def build_board(
             DeliveryCash.user_id == owner_id, DeliveryCash.request_id.in_([r.id for r in rows] or [0]),
         )
     }
-    keys = {c.fee_invoice_key for c in cash.values() if c.fee_invoice_key}
+    keys = {k for c in cash.values() for k in (c.fee_invoice_key, c.cod_invoice_key) if k}
     billed = {
         key for key, status in db.query(Invoice.source_message_key, Invoice.status).filter(
             Invoice.issuer_id == owner_id, Invoice.source_message_key.in_(keys),
@@ -292,13 +293,17 @@ def build_board(
         delivery_cash = cash.get(row.id)
         merchant_id = delivery_cash.merchant_id if delivery_cash else None
         # Every sale goes through a SuoOps invoice: an order request still needs one, and a
-        # delivered merchant job's fee needs to be on the merchant's invoice.
+        # merchant job can't be dispatched until its fee is on the merchant's invoice.
         invoice_needed = None
+        blocked = "Send the invoice first." if row.status == "pending" else None
         if row.status == "pending":
             invoice_needed = "order"
-        elif (orders.is_merchant_job(row) and merchant_id and stage == "done"
-              and delivery_cash.fee_invoice_key not in billed):
-            invoice_needed = "merchant_fee"
+        elif orders.is_merchant_job(row) and merchant_id:
+            if delivery_cash.fee_invoice_key not in billed:
+                invoice_needed = "merchant_fee"
+                blocked = "Invoice merchant before dispatch."
+            elif delivery_cash.cod_amount is not None and delivery_cash.cod_invoice_key not in billed:
+                blocked = "Send the receiver their invoice for the cash first."
         items.append({
             "key": f"order:{row.id}", "kind": "order", "id": row.id,
             "title": row.customer_name or f"Order #{row.id}",
@@ -313,7 +318,7 @@ def build_board(
             "payment": payment_state(row, invoice),
             "cod": bool(delivery_cash and delivery_cash.cod_amount is not None),
             "moves": order_moves(row, invoice, stage),
-            "blocked_reason": "Send the invoice first." if row.status == "pending" else None,
+            "blocked_reason": blocked if stage != "done" or row.status == "pending" else None,
             "invoice_needed": invoice_needed, "merchant_id": merchant_id,
             "assignee": people.get(assignee_id) if assignee_id else None,
             "members": None,
@@ -430,6 +435,11 @@ def move(db: Session, owner_id: int, kind: str, ref_id: int, target: str, backgr
         raise BoardError(409, "This order can't move to that step. Refresh the board.")
     forward = STAGES.index(target) > STAGES.index(current)
     if target == "done":
+        from app.services.cod import dispatch_block
+
+        blocked = dispatch_block(db, row)
+        if blocked:
+            raise BoardError(409, blocked)
         cash = db.query(DeliveryCash).filter_by(request_id=row.id).one_or_none()
         if cash is not None and cash.cod_amount is not None and cash.collected_at is None:
             raise BoardError(409, "The rider hasn't confirmed the cash yet. Remove cash on delivery if it was paid "
@@ -507,7 +517,7 @@ def digest_candidates(db: Session, now: dt.datetime) -> list[int]:
     order_owners = db.query(req.user_id).filter(
         req.needed_by.isnot(None), req.needed_by < end_of_today, req.needed_by >= now - dt.timedelta(days=14),
         or_(req.status == "invoiced", req.status == "pending"),
-        or_(req.fulfilment_status.is_(None), req.fulfilment_status != "completed"),
+        or_(req.fulfilment_status.is_(None), req.fulfilment_status.notin_(("completed", "cancelled"))),
     ).distinct()
     group_owners = db.query(GroupOrder.user_id).filter(
         GroupOrder.deadline.isnot(None), GroupOrder.deadline < end_of_today,

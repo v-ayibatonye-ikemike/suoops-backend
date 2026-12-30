@@ -1909,18 +1909,21 @@ def _active_orders(db: Session, owner_id: int):
     )
 
 
-def _order_out(row: models.StorefrontRequest, invoice: models.Invoice, cash: DeliveryCash | None = None) -> dict:
+def _order_out(
+    row: models.StorefrontRequest, invoice: models.Invoice | None, cash: DeliveryCash | None = None,
+) -> dict:
+    # ``invoice`` is None only for merchant (dispatch) jobs, whose fee is billed on the merchant's invoice.
     current = orders.stage(row, invoice)
     cod_pending = cash is not None and cash.cod_amount is not None and cash.collected_at is None
     return {
         "id": row.id, "customer_name": row.customer_name, "customer_phone": row.customer_phone,
         "customer_email": row.customer_email,
-        "delivery_address": invoice.storefront_delivery_address or row.delivery_address,
+        "delivery_address": getattr(invoice, "storefront_delivery_address", None) or row.delivery_address,
         "fulfilment_method": row.fulfilment_method, "needed_by": _iso(row.needed_by),
         "duration_minutes": row.duration_minutes,
         "stage": current, "stage_label": orders.label(current, row.fulfilment_method),
-        "invoice_id": invoice.invoice_id, "invoice_status": invoice.status,
-        "amount": str(row.order_total if row.deposit_amount is not None else invoice.amount),
+        "invoice_id": getattr(invoice, "invoice_id", None), "invoice_status": getattr(invoice, "status", None),
+        "amount": str(row.order_total if row.deposit_amount is not None else getattr(invoice, "amount", row.amount)),
         "deposit_amount": None if row.deposit_amount is None else str(row.deposit_amount),
         "balance_due": None if row.deposit_amount is None or orders.fully_paid(row, invoice)
         else str(row.order_total - row.deposit_amount),
@@ -2002,6 +2005,10 @@ def update_order_progress(
     invoice = db.get(models.Invoice, row.invoice_id) if row.invoice_id else None
     if payload.status not in orders.next_statuses(row, invoice):
         raise HTTPException(409, "This order can't move to that step. Refresh your orders.")
+    if payload.status in ("out_for_delivery", "completed"):
+        blocked = cod.dispatch_block(db, row)
+        if blocked:
+            raise HTTPException(409, blocked)
     row.fulfilment_status = payload.status
     row.fulfilment_updated_at = models.utcnow()
     if payload.status == "completed":

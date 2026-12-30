@@ -100,6 +100,9 @@ class DeliveryCash(Base):
     # Merchant deliveries: ``source_message_key`` of the SuoOps invoice that billed this fee
     # to the merchant. Unbilled while NULL or while that invoice is missing or cancelled.
     fee_invoice_key: Mapped[str | None] = mapped_column(String(64))
+    # Merchant deliveries with cash on delivery: ``source_message_key`` of the receiver's invoice for
+    # the COD amount (sent to them; the rider's cash settles it). No COD collection without it.
+    cod_invoice_key: Mapped[str | None] = mapped_column(String(64))
     code_hash: Mapped[str | None] = mapped_column(String(64))
     code_failures: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     code_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))

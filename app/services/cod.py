@@ -155,6 +155,101 @@ def cash_for(db: Session, row: StorefrontRequest) -> DeliveryCash | None:
     return db.query(DeliveryCash).filter_by(request_id=row.id).one_or_none()
 
 
+def _live_invoice(db: Session, owner_id: int, key: str | None) -> Invoice | None:
+    if not key:
+        return None
+    invoice = db.query(Invoice).filter(Invoice.issuer_id == owner_id, Invoice.source_message_key == key).one_or_none()
+    return invoice if invoice is not None and invoice.status != "cancelled" else None
+
+
+def fee_invoice(db: Session, cash: DeliveryCash | None) -> Invoice | None:
+    """The merchant's live SuoOps invoice that bills this delivery's fee."""
+    return _live_invoice(db, cash.user_id, cash.fee_invoice_key) if cash is not None else None
+
+
+def receiver_invoice(db: Session, cash: DeliveryCash | None) -> Invoice | None:
+    """The receiver's live SuoOps invoice for a merchant delivery's cash on delivery."""
+    return _live_invoice(db, cash.user_id, cash.cod_invoice_key) if cash is not None else None
+
+
+INVOICE_BEFORE_DISPATCH = "Invoice the merchant for this delivery before dispatch."
+RECEIVER_INVOICE_FIRST = "Send the receiver their invoice for the cash on delivery before dispatch."
+
+
+def dispatch_block(db: Session, row: StorefrontRequest) -> str | None:
+    """Why a merchant job can't go out for delivery or be completed yet (None when it can).
+
+    Every sale goes through a SuoOps invoice: the delivery fee must be on an issued merchant
+    invoice, and cash on delivery must be on an issued invoice sent to the receiver.
+    """
+    if not orders.is_merchant_job(row):
+        return None
+    cash = cash_for(db, row)
+    if fee_invoice(db, cash) is None:
+        return INVOICE_BEFORE_DISPATCH
+    if cash.cod_amount is not None and receiver_invoice(db, cash) is None:
+        return RECEIVER_INVOICE_FIRST
+    return None
+
+
+def issue_receiver_invoice(
+    db: Session, owner_id: int, row: StorefrontRequest, cash: DeliveryCash, amount: Decimal, *,
+    actor_id: int | None = None,
+) -> tuple[Invoice, bool]:
+    """Invoice the receiver of a merchant delivery for its cash on delivery (normal fee path). Commits.
+
+    Returns ``(invoice, created)``; an issued one is reused. The key is stamped on the job in the
+    same transaction that creates the invoice, under the business's row lock.
+    """
+    owner = db.query(User).filter(User.id == owner_id).with_for_update().one()
+    live = receiver_invoice(db, cash)
+    if live is not None:
+        return live, False
+    if owner.online_payments_active:
+        raise CodError(409, "Online payments are on, so the receiver pays through the invoice link; "
+                            "cash on delivery isn't available.")
+    merchant = db.get(DispatchMerchant, cash.merchant_id) if cash.merchant_id else None
+    seller = db.get(Customer, merchant.customer_id) if merchant is not None else None
+    key = f"merchant-cod:{secrets.token_hex(16)}"
+    cash.cod_invoice_key = key
+    description = f"Order from {seller.name}, delivery #{row.id}" if seller and seller.name else f"Delivery #{row.id}"
+    invoice = create_sent_invoice(db, owner_id, {
+        "amount": money(amount), "source_message_key": key, "below_minimum_sale": True,
+        "lines": [{"description": description[:200], "quantity": 1, "unit_price": money(amount)}],
+        "customer_name": row.customer_name or "Customer", "customer_phone": row.customer_phone,
+        "customer_email": row.customer_email,
+        "notes": "Pay on delivery: cash to the rider, or transfer to the account on this invoice.",
+    }, actor_id=actor_id)
+    return invoice, True
+
+
+def issue_receiver_invoices(db: Session, owner_id: int, request_ids: list[int], background_tasks=None) -> dict:
+    """Receiver invoices for newly added merchant jobs with cash on delivery (best effort per job)."""
+    sent, errors = 0, []
+    for request_id in request_ids:
+        row = db.get(StorefrontRequest, request_id)
+        cash = cash_for(db, row) if row is not None else None
+        if cash is None or cash.cod_amount is None:
+            continue
+        try:
+            invoice, created = issue_receiver_invoice(db, owner_id, row, cash, cash.cod_amount)
+        except CodError as exc:
+            db.rollback()
+            errors.append({"request_id": request_id, "error": str(exc)})
+            continue
+        if created:
+            _send_later(background_tasks, invoice.id, row.customer_email)
+            sent += 1
+    return {"receiver_invoices": sent, "receiver_invoice_errors": errors}
+
+
+def _send_later(background_tasks, invoice_pk: int, email: str | None) -> None:
+    if background_tasks is not None:
+        background_tasks.add_task(deliver_invoice, invoice_pk, email)
+    else:
+        deliver_invoice(invoice_pk, email)
+
+
 def set_cod(
     db: Session, owner_id: int, request_id: int, *, amount: Decimal | None, cod: bool, require_code: bool,
     background_tasks=None,
@@ -201,12 +296,24 @@ def set_cod(
         if amount is None:
             raise CodError(422, "Enter the amount to collect.")
         amount = money(amount)
+        live = receiver_invoice(db, cash)
+        if live is not None and money(live.amount) != amount:
+            raise CodError(409, f"The receiver already has invoice {live.invoice_id} for ₦{money(live.amount):,.2f}. "
+                                "Cancel it on Invoices to change the amount.")
     if cod and amount <= 0:
         raise CodError(422, "Enter the amount to collect.")
     if cash is None:
         cash = DeliveryCash(request_id=row.id, user_id=owner_id, code_failures=0)
         db.add(cash)
     cash.cod_amount = amount if cod else None
+    receiver_sent = None
+    if cod and orders.is_merchant_job(row):
+        # No cash on delivery without an invoice: the receiver gets one for the amount, sent like any other.
+        invoice, created = issue_receiver_invoice(db, owner_id, row, cash, amount)
+        if created:
+            _send_later(background_tasks, invoice.id, row.customer_email)
+            receiver_sent = invoice.invoice_id
+        cash = cash_for(db, owned_delivery(db, owner_id, request_id))
     channel = None
     if require_code and not code_required(cash):
         channel = issue_code(row, cash, owner)
@@ -216,7 +323,8 @@ def set_cod(
         cash.code_verified_at = None
     db.commit()
     return {**cash_out(cash), "code_sent_via": channel, "balance_invoice_sent": sent_balance,
-            "balance_invoice_fee": balance_fee}
+            "balance_invoice_fee": balance_fee, "receiver_invoice_sent": receiver_sent,
+            "receiver_invoice_fee": str(charged_fee(db, receiver_invoice(db, cash))) if receiver_sent else None}
 
 
 def resend_code(db: Session, owner_id: int, request_id: int) -> dict:
@@ -238,6 +346,9 @@ def clear_cod(db: Session, owner_id: int, request_id: int) -> None:
         return
     if cash.collected_at is not None:
         raise CodError(409, "The rider already confirmed the cash for this delivery.")
+    live = receiver_invoice(db, cash) if cash.cod_amount is not None else None
+    if live is not None:
+        raise CodError(409, f"The receiver has invoice {live.invoice_id} for this cash. Cancel it on Invoices first.")
     if cash.merchant_id is not None or cash.delivery_fee is not None:
         cash.cod_amount = None
         cash.code_hash = None
@@ -295,7 +406,11 @@ def open_deliveries(db: Session, owner_id: int, now: dt.datetime | None = None) 
     out = []
     for row in rows:
         entry = cash.get(row.id)
-        due = None if orders.is_merchant_job(row) else orders.payable(row, row.invoice)
+        merchant_job = orders.is_merchant_job(row)
+        due = receiver_invoice(db, entry) if merchant_job else orders.payable(row, row.invoice)
+        if merchant_job and due is not None and due.status not in ("pending", "awaiting_confirmation"):
+            due = None
+        billed = fee_invoice(db, entry) if merchant_job else None
         # Marking it COD will create and send the balance invoice; show the seller that invoice's fee.
         balance_fee = None
         if (due is None and not orders.is_merchant_job(row) and row.fulfilment_status != "completed"
@@ -312,6 +427,10 @@ def open_deliveries(db: Session, owner_id: int, now: dt.datetime | None = None) 
             "invoice_id": due.invoice_id if due is not None else None,
             "invoice_status": due.status if due is not None else None,
             "balance_invoice_fee": balance_fee,
+            # Merchant jobs: the fee's merchant invoice, and what still blocks dispatch.
+            "fee_invoice_id": billed.invoice_id if billed is not None else None,
+            "dispatch_blocked": dispatch_block(db, row) if merchant_job and row.fulfilment_status != "completed"
+            else None,
             "amount": str(money(row.order_total or row.amount)),
             "is_merchant_job": orders.is_merchant_job(row),
             **cash_out(entry),
@@ -339,6 +458,9 @@ def rider_deliver(
     invoice = row.invoice
     if "completed" not in orders.next_statuses(row, invoice):
         raise CodError(409, "This delivery can't be completed now. Refresh the page.")
+    blocked = dispatch_block(db, row)
+    if blocked:
+        raise CodError(409, f"{blocked} Ask the business.")
     cash = cash_for(db, row)
     if code_required(cash):
         result = check_code(cash, row.id, code)
@@ -366,7 +488,7 @@ def rider_deliver(
         raise CodError(409, "This order isn't paid yet — the seller must confirm payment first.")
     order_ops.advance(db, row, invoice, "completed", background_tasks, by_rider=True)
     db.commit()
-    if is_cod and collected > 0 and not orders.is_merchant_job(row):
+    if is_cod and collected > 0:
         _record_collection(db, row, cash, collected)
     return {"stage": orders.stage(row, row.invoice), "sharing": False,
             "variance": str(collected - money(cash.cod_amount)) if is_cod else None}
@@ -500,7 +622,10 @@ def _record_collection(db: Session, row: StorefrontRequest, cash: DeliveryCash, 
     from app.services.invoice_service import build_invoice_service
 
     owner = db.get(User, row.user_id)
-    due = orders.payable(row, row.invoice)
+    if orders.is_merchant_job(row):
+        due = receiver_invoice(db, cash)
+    else:
+        due = orders.payable(row, row.invoice)
     if owner is None or due is None or due.status != "pending" or not transfer_payable(due, owner):
         return
     balance = money(due.balance_due)
@@ -847,8 +972,8 @@ def statement(db: Session, owner_id: int, merchant_id: int, start: dt.date, end:
             "fee_invoice_id": fee_invoice.invoice_id if fee_invoice is not None and fee_invoice.status != "cancelled"
             else None,
         })
-        if done and items[-1]["fee_invoice_id"] is None:
-            unbilled += fee
+        if items[-1]["fee_invoice_id"] is None and row.fulfilment_status != "cancelled":
+            unbilled += money(cash.delivery_fee or 0)
             unbilled_count += 1
     return {
         "merchant": merchant_out(merchant, customer), "start": start.isoformat(), "end": end.isoformat(),
@@ -876,7 +1001,9 @@ def _fee_invoice_join():
 def unbilled_fees(
     db: Session, owner_id: int, merchant_id: int, lo: dt.datetime | None = None, hi: dt.datetime | None = None,
 ):
-    """Delivered merchant jobs that no live SuoOps invoice has billed yet, oldest first.
+    """Merchant jobs (delivered or not) that no live SuoOps invoice has billed yet, oldest first.
+
+    Jobs can't be dispatched until billed, so the merchant is invoiced up front.
 
     Free (₦0) deliveries are included: every job goes on an invoice and pays the normal fee.
     """
@@ -886,7 +1013,7 @@ def unbilled_fees(
         .outerjoin(Invoice, _fee_invoice_join())
         .filter(
             DeliveryCash.user_id == owner_id, DeliveryCash.merchant_id == merchant_id,
-            StorefrontRequest.fulfilment_status == "completed",
+            StorefrontRequest.status == "invoiced", StorefrontRequest.fulfilment_status.is_distinct_from("cancelled"),
             or_(DeliveryCash.fee_invoice_key.is_(None), Invoice.id.is_(None), Invoice.status == "cancelled"),
         )
     )
@@ -905,7 +1032,7 @@ def invoice_merchant(
     db: Session, owner_id: int, merchant_id: int, start: dt.date | None = None, end: dt.date | None = None,
     *, actor_id: int | None = None, background_tasks=None,
 ) -> dict:
-    """Bill a merchant's unbilled delivery fees (delivered jobs, Lagos dates inclusive) on one SuoOps invoice.
+    """Bill a merchant's unbilled delivery fees (any job, delivered or not; Lagos dates inclusive) on one invoice.
 
     Each job is stamped with the invoice's operation key in the same transaction that creates the
     invoice, under the business's row lock, so a fee is never billed twice (double taps, the weekly
@@ -920,7 +1047,7 @@ def invoice_merchant(
     rows = query.limit(MAX_FEE_LINES).all()
     if not rows:
         db.rollback()
-        raise NothingToInvoice(409, "No delivered jobs to invoice in this period.")
+        raise NothingToInvoice(409, "No jobs to invoice in this period.")
     key = f"merchant-fees:{secrets.token_hex(16)}"
     lines = []
     for cash, row in rows:

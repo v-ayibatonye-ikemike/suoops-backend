@@ -312,7 +312,9 @@ class BulkIn(BaseModel):
 
 @router.post("/merchants/{merchant_id}/deliveries/bulk", dependencies=Admin)
 @limiter.limit("30/hour")
-def bulk_deliveries(request: Request, merchant_id: int, payload: BulkIn, owner_id: Owner, db: Db) -> dict:
+def bulk_deliveries(
+    request: Request, merchant_id: int, payload: BulkIn, background_tasks: BackgroundTasks, owner_id: Owner, db: Db,
+) -> dict:
     """Check (``dry_run``) or create many deliveries for a merchant from pasted rows. All or nothing."""
     try:
         merchant, _ = cod.owned_merchant(db, owner_id, merchant_id)
@@ -320,7 +322,9 @@ def bulk_deliveries(request: Request, merchant_id: int, payload: BulkIn, owner_i
         raise _fail(exc) from exc
     rows, errors = cod.parse_bulk(payload.text, merchant.default_fee)
     if payload.dry_run or errors or not rows:
-        return {"rows": rows, "errors": errors, "created": []}
+        return {"rows": rows, "errors": errors, "created": [], "receiver_invoices": 0, "receiver_invoice_errors": []}
     needed_by = payload.needed_by.astimezone(dt.UTC) if payload.needed_by else None
     ids = cod.create_merchant_deliveries(db, owner_id, merchant_id, rows, needed_by=needed_by)
-    return {"rows": rows, "errors": [], "created": ids}
+    # Cash on delivery needs the receiver's invoice (sent to them); jobs whose invoice fails stay blocked.
+    sent = cod.issue_receiver_invoices(db, owner_id, ids, background_tasks)
+    return {"rows": rows, "errors": [], "created": ids, **sent}

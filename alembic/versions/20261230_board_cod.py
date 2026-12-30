@@ -80,6 +80,7 @@ def upgrade() -> None:
         sa.Column("collected_rider_phone", sa.String(20), nullable=True),
         sa.Column("recorded_payment", _MONEY, nullable=True),
         sa.Column("fee_invoice_key", sa.String(64), nullable=True),
+        sa.Column("cod_invoice_key", sa.String(64), nullable=True),
         sa.Column("code_hash", sa.String(64), nullable=True),
         sa.Column("code_failures", sa.Integer(), server_default="0", nullable=False),
         sa.Column("code_sent_at", _TS, nullable=True),
