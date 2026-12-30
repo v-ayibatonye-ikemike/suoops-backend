@@ -1,4 +1,4 @@
-"""The business niche: what kind of business this is (beauty, stays, food…).
+"""The business niche: what kind of business this is (beauty, stays, hotel, food…).
 
 The frontend owns the UI mapping (copy, default screens). The backend stores the niche,
 offers a cheap keyword-based guess for existing businesses, and exposes it on the public
@@ -17,13 +17,14 @@ from app.models.models import CustomerMeasurement, User
 from app.models.ticket_models import TicketEvent
 
 NICHES = (
-    "beauty", "food", "fashion", "photo_events", "stays", "events",
+    "beauty", "food", "fashion", "photo_events", "stays", "hotel", "events",
     "home_services", "laundry", "logistics", "retail", "other",
     "auto_repair", "device_repair", "shoes_leather",
 )
 SAMPLE = 50
 
 _WORDS = {
+    "hotel": r"hotel|guest ?house|\binn\b|lodge|suites|motel",
     "auto_repair": (
         r"mechanic|auto ?repair|car repair|vehicle repair|car service|vulcani[sz]|panel ?beat|oil change"
         r"|brake pad|gearbox|wheel alignment|engine repair|car diagnos|auto ?electric|rewire car"
@@ -59,8 +60,9 @@ def suggest(db: Session, owner_id: int) -> str | None:
         .limit(SAMPLE)
         .all()
     )
-    if any(kind == "stay" for _, _, kind in items):
-        return "stays"
+    stays_ = [f"{name or ''} {desc or ''}".lower() for name, desc, kind in items if kind == "stay"]
+    if stays_:
+        return "hotel" if _matches("hotel", " ".join(stays_)) else "stays"
     if db.query(TicketEvent.id).filter(TicketEvent.user_id == owner_id).first() is not None:
         return "events"
     if db.query(CustomerMeasurement.id).filter(CustomerMeasurement.user_id == owner_id).first() is not None:

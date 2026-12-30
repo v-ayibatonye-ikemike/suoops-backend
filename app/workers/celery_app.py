@@ -134,6 +134,10 @@ def _create_celery() -> Celery:
                 "task": "stays.morning_summary",
                 "schedule": crontab(minute=0, hour=6),  # 06:00 UTC = 07:00 WAT
             },
+            "stays-nightly-report": {
+                "task": "stays.nightly_report",
+                "schedule": crontab(minute=0, hour=22),  # 22:00 UTC = 23:00 WAT
+            },
             "ops-board-digest": {
                 "task": "ops.board_digest",
                 "schedule": crontab(minute=2, hour=6),  # 07:02 WAT

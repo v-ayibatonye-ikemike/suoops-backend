@@ -48,6 +48,7 @@ EXEMPT_PATHS = {
     "/public/orders/",  # Customer booking actions, authorised by the unguessable tracking token; no session
     "/public/feedback",  # Public feedback form (token-authenticated, no session)
     "/public/ride/",  # Rider link: capability token in the URL, riders have no session
+    "/public/stays/bookings/",  # Guest ID upload on the stay tracking link: token in the URL, guests have no session
     "/public/group/",  # Group-order join link: token in the URL, guests have no session
     "/public/expense-confirmations/",  # Single-use supplier email token; no account session
     "/public/quotes/",  # Customer approve/decline by unguessable quote token; no session

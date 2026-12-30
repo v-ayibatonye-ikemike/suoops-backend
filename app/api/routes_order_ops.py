@@ -69,7 +69,9 @@ class LogOrderIn(BaseModel):
     check_in: date | None = None
     check_out: date | None = None
     guests: int | None = Field(default=None, ge=1, le=500)
+    # A stay the guest already paid for: invoiced and marked paid by this method.
     confirmed: bool = False
+    paid_via: Literal["cash", "transfer", "pos"] | None = None
 
     @model_validator(mode="after")
     def validate_order(self) -> LogOrderIn:
@@ -77,8 +79,10 @@ class LogOrderIn(BaseModel):
             raise ValueError("Choose both the check-in and check-out dates.")
         if self.check_in is not None and (self.needed_by is not None or self.duration_minutes):
             raise ValueError("A stay is booked by check-in and check-out dates, not a time.")
-        if self.check_in is None and (self.guests is not None or self.confirmed):
+        if self.check_in is None and (self.guests is not None or self.confirmed or self.paid_via):
             raise ValueError("Guests and confirmation are only for stays.")
+        if self.paid_via is not None and not self.confirmed:
+            raise ValueError("Only a paid (confirmed) stay has a payment method.")
         if self.fulfilment_method != "delivery":
             if self.pickup_address or self.rider_name or self.rider_phone:
                 raise ValueError("Pickup address and rider details are only for deliveries.")
@@ -194,32 +198,34 @@ def log_order(
     )
     db.add(row)
     if stay_quote:
-        from app.services import stays
+        from app.services import hotel, stays
 
+        paid_via = (payload.paid_via or "transfer") if payload.confirmed else None
+        if paid_via is None and not hotel.can_invoice_unpaid(owner):
+            db.rollback()
+            raise HTTPException(400, "Add your bank details in Settings so the guest knows where to pay, "
+                                     "or mark the stay as already paid.")
         db.flush()
         try:
             booking, _ = stays.reserve(
                 db, owner, stay_quote.product, payload.check_in, payload.check_out, stay_quote.guests,
-                stay_quote.units, request=row, source="seller", secured=payload.confirmed, enforce_rules=False,
+                stay_quote.units, request=row, source="seller", enforce_rules=False,
             )
         except stays.StayError as exc:
             db.rollback()
             raise HTTPException(exc.status, str(exc)) from exc
         booking.nights_total = Decimal(lines[0]["unit_price"]) * stay_quote.units
+        # Every stay sale goes through a SuoOps invoice; one marked paid secures the booking
+        # and queues the check-in pack through the payment hook. Booking + invoice commit together.
+        try:
+            hotel.invoice_booking(db, owner, booking, None, paid_via=paid_via)
+        except stays.StayError as exc:
+            db.rollback()
+            raise HTTPException(exc.status, str(exc)) from exc
+        db.refresh(row)
+        return {**_request_out(row), "warnings": warnings}
     db.commit()
-    if stay_quote and payload.confirmed:
-        _queue_checkin_pack(booking.id)
     return {**_request_out(row), "warnings": warnings}
-
-
-def _queue_checkin_pack(booking_id: int) -> None:
-    """A confirmed host-logged stay is secured now: send the guest's check-in pack."""
-    try:
-        from app.workers.tasks.stay_tasks import send_checkin_pack
-
-        send_checkin_pack.delay(booking_id)
-    except Exception:  # noqa: BLE001 - the automation sweep sends it otherwise
-        logger.warning("Could not queue check-in pack for stay booking %s", booking_id)
 
 
 def _stay_quote(payload: LogOrderIn, products: dict[int, Product]):
