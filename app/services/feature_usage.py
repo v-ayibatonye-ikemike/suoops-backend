@@ -138,5 +138,6 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
         has_booking_policy=bool((user.cancellation_policy or "").strip()),
         business_niche=user.business_niche,
         business_niche_set=user.business_niche_confirmed_at is not None,
+        menu_tools=user.menu_tools or None,
     )
     return usage
