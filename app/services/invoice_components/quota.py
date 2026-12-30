@@ -26,6 +26,11 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 
+def _is_invoice_fee(kind: str) -> bool:
+    """Wallet debits that are SuoOps invoice fees (issue, offline confirm, cancel of an issued invoice)."""
+    return kind.startswith("invoice_fee")
+
+
 class InvoiceQuotaMixin:
     """Provides invoice wallet utilities for invoice flows."""
 
@@ -98,15 +103,22 @@ class InvoiceQuotaMixin:
         user = self.db.query(models.User).with_for_update().filter(models.User.id == issuer_id).one_or_none()
         if not user:
             raise UserNotFoundError()
+        # Promo (non-cash) credit is spent first, so referral rewards only ever see real money.
+        promo = int(
+            self.db.query(models.User.wallet_promo_kobo).filter(models.User.id == issuer_id).scalar() or 0
+        )
+        promo_spent = min(fee, max(promo, 0))
         charged = (
             self.db.query(models.User)
             .filter(
                 models.User.id == issuer_id,
                 models.User.wallet_balance_kobo >= fee,
+                models.User.wallet_promo_kobo >= promo_spent,
             )
             .update(
                 {
                     models.User.wallet_balance_kobo: models.User.wallet_balance_kobo - fee,
+                    models.User.wallet_promo_kobo: models.User.wallet_promo_kobo - promo_spent,
                 },
                 synchronize_session="fetch",
             )
@@ -119,7 +131,13 @@ class InvoiceQuotaMixin:
         from app.models.integrity_models import WalletEntry
 
         # The bulk UPDATE bypasses the ORM flush listener, so record the debit here.
-        self.db.add(WalletEntry(user_id=issuer_id, amount_kobo=-fee, kind=kind, reference=reference))
+        self.db.add(WalletEntry(
+            user_id=issuer_id, amount_kobo=-fee, kind=kind, reference=reference, promo_kobo=-promo_spent,
+        ))
+        if _is_invoice_fee(kind):
+            from app.services.referral_rewards import record_fee_charged
+
+            record_fee_charged(self.db, issuer_id, reference, fee, "wallet", real_fee_kobo=fee - promo_spent)
         if commit:
             self.db.commit()
             self._sync_wallet_balance(user)
