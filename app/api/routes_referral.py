@@ -365,17 +365,29 @@ def delete_payout_bank_details(
 
 
 class EarningsBreakdown(BaseModel):
-    """Influencer earnings (flat-commission model: you earn a % of SuoOps' 3%
-    on every referred business's activity, ongoing)."""
+    """Influencer earnings, all tied to SuoOps invoice fees (amounts in naira).
 
-    total_earned: int
-    online_earned: int  # commission from referred businesses' online/storefront sales
-    topup_earned: int  # commission from referred businesses' wallet top-ups
+    - activation_earned: one-off bonus when a referred business issues its Nth fee-charged invoice
+    - fee_share_earned: % of every SuoOps fee a referred business pays, for a limited window
+    - legacy_earned: older commission types (top-ups, Pro Pack, online %), kept for history
+    """
+
+    total_earned: float
+    activation_earned: float
+    fee_share_earned: float
+    legacy_earned: float
+    online_earned: float  # deprecated: legacy online-sale commission (part of legacy_earned)
+    topup_earned: float  # deprecated: legacy top-up/Pro Pack commission (part of legacy_earned)
     total_signups: int
-    total_conversions: int  # Free → paid
-    pending_payout: int
+    activated_businesses: int
+    total_conversions: int  # referred businesses that have paid at least one SuoOps fee
+    pending_payout: float
     custom_link: str | None = None
-    commission_pct: int  # your ongoing % of SuoOps' fee
+    commission_pct: int  # deprecated alias of fee_share_pct
+    fee_share_pct: int
+    fee_share_months: int
+    activation_bonus_naira: int
+    activation_invoice_count: int
     recent_earnings: list[dict]
 
 
@@ -384,62 +396,70 @@ def get_influencer_earnings(
     user_id: CurrentUserDep,
     db: DbDep,
 ):
-    """
-    Get detailed earnings breakdown for influencer dashboard.
-
-    Only meaningful for users with is_influencer=True on their
-    referral code, but any authenticated user can call it.
-    """
+    """Earnings breakdown for the influencer dashboard (any user may call it)."""
     from sqlalchemy import func, select
 
     from app.models.referral_models import (
         Referral,
         ReferralCode,
         ReferralReward,
-        ReferralStatus,
         ReferralType,
         RewardStatus,
     )
+    from app.services.referral_rewards import (
+        DEFAULT_ACTIVATION_BONUS_NAIRA,
+        DEFAULT_ACTIVATION_INVOICE_COUNT,
+        DEFAULT_FEE_SHARE_MONTHS,
+        DEFAULT_FEE_SHARE_PCT,
+        reward_amount_kobo,
+    )
     from app.services.referral_share import build_referral_link
 
-    # Get referral code
     code_obj = db.execute(select(ReferralCode).where(ReferralCode.user_id == user_id)).scalar_one_or_none()
 
     if not code_obj:
         return EarningsBreakdown(
             total_earned=0,
+            activation_earned=0,
+            fee_share_earned=0,
+            legacy_earned=0,
             online_earned=0,
             topup_earned=0,
             total_signups=0,
+            activated_businesses=0,
             total_conversions=0,
             pending_payout=0,
             custom_link=None,
-            commission_pct=20,
+            commission_pct=DEFAULT_FEE_SHARE_PCT,
+            fee_share_pct=DEFAULT_FEE_SHARE_PCT,
+            fee_share_months=DEFAULT_FEE_SHARE_MONTHS,
+            activation_bonus_naira=DEFAULT_ACTIVATION_BONUS_NAIRA,
+            activation_invoice_count=DEFAULT_ACTIVATION_INVOICE_COUNT,
             recent_earnings=[],
         )
 
-    # Build link
     if code_obj.custom_slug:
         custom_link = f"https://suoops.com/join/{code_obj.custom_slug}"
     else:
         custom_link = build_referral_link(code_obj.code)
 
-    # Count signups (all referrals)
     total_signups = db.execute(select(func.count(Referral.id)).where(Referral.referrer_id == user_id)).scalar() or 0
-
-    # Count conversions (paid signups)
+    activated = (
+        db.execute(
+            select(func.count(Referral.id)).where(Referral.referrer_id == user_id, Referral.activated_at.isnot(None))
+        ).scalar()
+        or 0
+    )
     total_conversions = (
         db.execute(
             select(func.count(Referral.id)).where(
                 Referral.referrer_id == user_id,
                 Referral.referral_type == ReferralType.PAID_SIGNUP,
-                Referral.status == ReferralStatus.COMPLETED,
             )
         ).scalar()
         or 0
     )
 
-    # Get all rewards to calculate earnings by type
     rewards = (
         db.execute(
             select(ReferralReward).where(ReferralReward.user_id == user_id).order_by(ReferralReward.created_at.desc())
@@ -448,58 +468,77 @@ def get_influencer_earnings(
         .all()
     )
 
-    online_earned = 0
-    topup_earned = 0
-    pending_payout = 0
-
+    buckets = {"activation_bonus": 0, "fee_share": 0, "commission_online": 0, "legacy": 0}
+    pending_kobo = 0
     for r in rewards:
-        # Parse amount from reward_description (e.g. "₦500 commission...")
-        amount = _extract_amount(r.reward_description)
-        if r.reward_type == "commission_online":
-            # % of SuoOps' 3% on a referred business's storefront/online sale.
-            online_earned += amount
-        else:
-            # Wallet-top-up commission (commission_perpetual) + any legacy
-            # first-purchase/recurring rewards all roll into the top-up bucket.
-            topup_earned += amount
-
+        if r.status == RewardStatus.EXPIRED:
+            continue  # voided (refunded fee) or expired — not owed
+        amount = reward_amount_kobo(r)
+        buckets[r.reward_type if r.reward_type in buckets else "legacy"] += amount
         if r.status == RewardStatus.PENDING:
-            pending_payout += amount
+            pending_kobo += amount
 
-    total_earned = online_earned + topup_earned
-
-    # Recent earnings (last 20)
-    recent = []
-    for r in rewards[:20]:
-        amount = _extract_amount(r.reward_description)
-        recent.append(
-            {
-                "date": r.created_at.isoformat(),
-                "type": r.reward_type,
-                "amount": amount,
-                "description": r.reward_description,
-                "status": r.status.value,
-            }
-        )
+    recent = [
+        {
+            "date": r.created_at.isoformat(),
+            "type": r.reward_type,
+            "amount": reward_amount_kobo(r) / 100,
+            "description": r.reward_description,
+            "status": r.status.value,
+        }
+        for r in rewards[:20]
+    ]
+    legacy_kobo = buckets["commission_online"] + buckets["legacy"]
 
     return EarningsBreakdown(
-        total_earned=total_earned,
-        online_earned=online_earned,
-        topup_earned=topup_earned,
+        total_earned=sum(buckets.values()) / 100,
+        activation_earned=buckets["activation_bonus"] / 100,
+        fee_share_earned=buckets["fee_share"] / 100,
+        legacy_earned=legacy_kobo / 100,
+        online_earned=buckets["commission_online"] / 100,
+        topup_earned=buckets["legacy"] / 100,
         total_signups=total_signups,
+        activated_businesses=activated,
         total_conversions=total_conversions,
-        pending_payout=pending_payout,
+        pending_payout=pending_kobo / 100,
         custom_link=custom_link,
-        commission_pct=int(code_obj.commission_perpetual_pct or 20),
+        commission_pct=int(code_obj.fee_share_pct),
+        fee_share_pct=int(code_obj.fee_share_pct),
+        fee_share_months=int(code_obj.fee_share_months),
+        activation_bonus_naira=int(code_obj.activation_bonus_naira),
+        activation_invoice_count=int(code_obj.activation_invoice_count),
         recent_earnings=recent,
     )
 
 
-def _extract_amount(description: str) -> int:
-    """Extract naira amount from reward description like '₦500 commission...'."""
-    import re
+# ==================== REFER A BUSINESS (all users) ====================
 
-    match = re.search(r"[₦N]?([\d,]+)", description)
-    if match:
-        return int(match.group(1).replace(",", ""))
-    return 0
+
+class ReferredBusiness(BaseModel):
+    id: int
+    business_name: str  # first word only, for privacy
+    joined_at: str | None
+    status: str  # joined | first_paid_invoice | activated
+    credit_naira: float
+
+
+class ReferSummaryResponse(BaseModel):
+    code: str
+    link: str
+    is_influencer: bool
+    credit_per_referral_naira: int
+    monthly_cap: int
+    credits_this_month: int
+    credits_earned_naira: float
+    referrals: list[ReferredBusiness]
+
+
+@router.get("/refer", response_model=ReferSummaryResponse)
+def get_refer_summary(
+    user_id: CurrentUserDep,
+    db: DbDep,
+):
+    """Share link, referred businesses and wallet credits earned for the Refer a business page."""
+    from app.services.referral_rewards import refer_summary
+
+    return ReferSummaryResponse(**refer_summary(db, user_id))

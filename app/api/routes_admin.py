@@ -486,7 +486,7 @@ def credit_user_wallet(
 
     adjust(
         user, int(payload.amount_naira) * 100, "admin_credit",
-        note=(payload.reason or "")[:255] or None, admin_id=admin_user.id,
+        note=(payload.reason or "")[:255] or None, admin_id=admin_user.id, promo=True,
     )
     db.commit()
 
@@ -666,7 +666,7 @@ class PayoutUserInfo(BaseModel):
     payout_account_number: str | None
     payout_account_name: str | None
     paid_referrals: int
-    commission_amount: int  # In Naira
+    commission_amount: float  # In Naira
     has_bank_details: bool
 
     model_config = ConfigDict(from_attributes=True)
@@ -676,7 +676,7 @@ class PayoutListResponse(BaseModel):
     """Response for payout list endpoint."""
 
     total_users: int
-    total_amount: int
+    total_amount: float
     users_with_bank: int
     users_without_bank: int
     payouts: list[PayoutUserInfo]
@@ -714,19 +714,10 @@ def get_referral_payouts(
     payout run). Returns payout bank details (falling back to the user's
     invoice bank account) so you can process payments.
     """
-    import re
-
-    from app.models.referral_models import ReferralReward
+    from app.models.referral_models import ReferralReward, RewardStatus
+    from app.services.referral_rewards import reward_amount_kobo
 
     log_audit_event("admin.referrals.payouts", user_id=admin_user.id, month=month, year=year)
-
-    def _extract_amount(description: str | None) -> int:
-        if not description:
-            return 0
-        match = re.search(r"[₦N]?([\d,]+)", description)
-        if match:
-            return int(match.group(1).replace(",", ""))
-        return 0
 
     now = dt.datetime.now(dt.timezone.utc)
 
@@ -756,10 +747,13 @@ def get_referral_payouts(
                     "commission_recurring",
                     "commission_perpetual",
                     "commission_online",  # storefront/online 3%-based commission
+                    "activation_bonus",  # invoice-fee model: Nth fee-charged invoice
+                    "fee_share",  # invoice-fee model: % of SuoOps fees
                 ]
             ),
             ReferralReward.created_at >= start_date,
             ReferralReward.created_at < end_date,
+            ReferralReward.status != RewardStatus.EXPIRED,  # voided (e.g. refunded fee) or expired
         )
         .all()
     )
@@ -768,7 +762,7 @@ def get_referral_payouts(
     by_user: dict[int, dict[str, int]] = {}
     for r in rewards:
         bucket = by_user.setdefault(r.user_id, {"amount": 0, "count": 0})
-        bucket["amount"] += _extract_amount(r.reward_description)
+        bucket["amount"] += reward_amount_kobo(r)
         bucket["count"] += 1
 
     payouts = []
@@ -777,6 +771,7 @@ def get_referral_payouts(
     users_without_bank = 0
 
     for referrer_id, agg in by_user.items():
+        agg_naira = agg["amount"] / 100
         if agg["amount"] <= 0:
             continue
         user = db.query(models.User).filter(models.User.id == referrer_id).first()
@@ -800,12 +795,12 @@ def get_referral_payouts(
                 payout_account_number=_mask_account_number(account_number),
                 payout_account_name=account_name,
                 paid_referrals=agg["count"],
-                commission_amount=agg["amount"],
+                commission_amount=agg_naira,
                 has_bank_details=has_bank,
             )
         )
 
-        total_amount += agg["amount"]
+        total_amount += agg_naira
         if has_bank:
             users_with_bank += 1
         else:
@@ -842,8 +837,13 @@ class InfluencerCreate(BaseModel):
     commission_first: int = 0  # retired: ₦ on first purchase
     commission_recurring: int = 0  # retired: ₦ on purchases 2–N
     commission_months: int = 0  # retired: recurring window length
-    commission_perpetual_pct: int = 20  # % of SuoOps' 3% commission, every referred sale, forever
-    bonus_invoices: int = 3  # extra free invoices for signups
+    commission_perpetual_pct: int = 0  # retired: legacy % of top-ups / online fee
+    bonus_invoices: int = 3  # signup wallet bonus: this many × the minimum invoice fee (₦50)
+    # Invoice-fee rewards (current model)
+    activation_bonus_naira: int = Field(300, ge=0, le=100_000)
+    activation_invoice_count: int = Field(5, ge=1, le=1_000)
+    fee_share_pct: int = Field(10, ge=0, le=100)
+    fee_share_months: int = Field(6, ge=0, le=120)
     notes: str | None = None
 
 
@@ -858,6 +858,10 @@ class InfluencerUpdate(BaseModel):
     commission_months: int | None = None
     commission_perpetual_pct: int | None = None
     bonus_invoices: int | None = None
+    activation_bonus_naira: int | None = Field(None, ge=0, le=100_000)
+    activation_invoice_count: int | None = Field(None, ge=1, le=1_000)
+    fee_share_pct: int | None = Field(None, ge=0, le=100)
+    fee_share_months: int | None = Field(None, ge=0, le=120)
     notes: str | None = None
     is_active: bool | None = None
 
@@ -875,6 +879,10 @@ class InfluencerInfo(BaseModel):
     commission_months: int
     commission_perpetual_pct: int
     bonus_invoices: int
+    activation_bonus_naira: int = 300
+    activation_invoice_count: int = 5
+    fee_share_pct: int = 10
+    fee_share_months: int = 6
     notes: str | None
     is_active: bool
     created_at: dt.datetime
@@ -883,7 +891,10 @@ class InfluencerInfo(BaseModel):
     activated_users: int = 0  # created at least 1 invoice
     pro_conversions: int = 0  # retired (flat-3% model has no Pro) — kept for compat
     gmv_referred: int = 0  # total paid revenue (₦) generated by referred businesses
-    total_commission_earned: int = 0
+    total_commission_earned: float = 0
+    activated_businesses: int = 0  # reached the Nth fee-charged invoice
+    activation_earned: float = 0
+    fee_share_earned: float = 0
     signup_link: str = ""
 
     model_config = ConfigDict(from_attributes=True)
@@ -892,6 +903,15 @@ class InfluencerInfo(BaseModel):
 class InfluencerListResponse(BaseModel):
     total: int
     influencers: list[InfluencerInfo]
+
+
+def _influencer_reward_terms(code) -> dict[str, int]:
+    return {
+        "activation_bonus_naira": int(code.activation_bonus_naira),
+        "activation_invoice_count": int(code.activation_invoice_count),
+        "fee_share_pct": int(code.fee_share_pct),
+        "fee_share_months": int(code.fee_share_months),
+    }
 
 
 @router.post("/influencers", response_model=InfluencerInfo, status_code=201)
@@ -954,6 +974,10 @@ def create_influencer(
         existing_code.commission_months = payload.commission_months
         existing_code.commission_perpetual_pct = payload.commission_perpetual_pct
         existing_code.bonus_invoices = payload.bonus_invoices
+        existing_code.activation_bonus_naira = payload.activation_bonus_naira
+        existing_code.activation_invoice_count = payload.activation_invoice_count
+        existing_code.fee_share_pct = payload.fee_share_pct
+        existing_code.fee_share_months = payload.fee_share_months
         existing_code.notes = payload.notes
         existing_code.is_active = True
         db.commit()
@@ -978,6 +1002,10 @@ def create_influencer(
             commission_months=payload.commission_months,
             commission_perpetual_pct=payload.commission_perpetual_pct,
             bonus_invoices=payload.bonus_invoices,
+            activation_bonus_naira=payload.activation_bonus_naira,
+            activation_invoice_count=payload.activation_invoice_count,
+            fee_share_pct=payload.fee_share_pct,
+            fee_share_months=payload.fee_share_months,
             notes=payload.notes,
         )
         db.add(code)
@@ -995,6 +1023,7 @@ def create_influencer(
         commission_months=code.commission_months,
         commission_perpetual_pct=code.commission_perpetual_pct,
         bonus_invoices=code.bonus_invoices,
+        **_influencer_reward_terms(code),
         notes=code.notes,
         is_active=code.is_active,
         created_at=code.created_at,
@@ -1015,6 +1044,7 @@ def list_influencers(
         ReferralCode,
         ReferralReward,
         ReferralType,
+        RewardStatus,
     )
 
     log_audit_event("admin.influencer.list", user_id=admin_user.id)
@@ -1071,37 +1101,21 @@ def list_influencers(
             .scalar()
         ) or 0
 
-        # Total commission earned (sum of all reward descriptions with amounts)
-        total_commission = 0
-        # Calculate from the commission structure
-        total_commission = pro_conversions * code.commission_first
-        # Add recurring commissions
-        recurring_rewards = (
-            db.query(func.count(ReferralReward.id))
-            .filter(
-                ReferralReward.user_id == code.user_id,
-                ReferralReward.reward_type == "commission_recurring",
-            )
+        # Commission earned = every reward this influencer has been credited
+        # (legacy types parse their naira amount from the description).
+        from app.services.referral_rewards import reward_amount_kobo
+
+        by_type: dict[str, int] = {}
+        for reward in db.query(ReferralReward).filter(
+            ReferralReward.user_id == code.user_id, ReferralReward.status != RewardStatus.EXPIRED,
+        ).all():
+            by_type[reward.reward_type] = by_type.get(reward.reward_type, 0) + reward_amount_kobo(reward)
+        total_commission = sum(by_type.values()) / 100
+        activated_businesses = (
+            db.query(func.count(Referral.id))
+            .filter(Referral.referral_code_id == code.id, Referral.activated_at.isnot(None))
             .scalar()
         ) or 0
-        total_commission += recurring_rewards * code.commission_recurring
-
-        # Add perpetual commissions (variable amounts — sum from reward descriptions)
-        perpetual_rewards = (
-            db.query(ReferralReward)
-            .filter(
-                ReferralReward.user_id == code.user_id,
-                ReferralReward.reward_type == "commission_perpetual",
-            )
-            .all()
-        )
-        for pr in perpetual_rewards:
-            # Parse amount from description "₦{amount} commission for..."
-            try:
-                amt_str = pr.reward_description.split("₦")[1].split(" ")[0].replace(",", "")
-                total_commission += int(amt_str)
-            except (IndexError, ValueError):
-                total_commission += code.commission_perpetual_pct * 2000 // 100  # fallback
 
         influencers.append(
             InfluencerInfo(
@@ -1115,6 +1129,7 @@ def list_influencers(
                 commission_months=code.commission_months,
                 commission_perpetual_pct=code.commission_perpetual_pct,
                 bonus_invoices=code.bonus_invoices,
+                **_influencer_reward_terms(code),
                 notes=code.notes,
                 is_active=code.is_active,
                 created_at=code.created_at,
@@ -1123,6 +1138,9 @@ def list_influencers(
                 pro_conversions=pro_conversions,
                 gmv_referred=gmv_referred,
                 total_commission_earned=total_commission,
+                activated_businesses=activated_businesses,
+                activation_earned=by_type.get("activation_bonus", 0) / 100,
+                fee_share_earned=by_type.get("fee_share", 0) / 100,
                 signup_link=f"https://suoops.com/join/{code.custom_slug}" if code.custom_slug else "",
             )
         )
@@ -1156,6 +1174,9 @@ def update_influencer(
         raise HTTPException(404, "Influencer not found")
 
     updates = payload.model_dump(exclude_unset=True)
+    for key in ("activation_bonus_naira", "activation_invoice_count", "fee_share_pct", "fee_share_months"):
+        if updates.get(key, 0) is None:
+            updates.pop(key)
 
     if "custom_slug" in updates and updates["custom_slug"]:
         slug = updates["custom_slug"].strip().lower()
@@ -1190,6 +1211,7 @@ def update_influencer(
         commission_months=code.commission_months,
         commission_perpetual_pct=code.commission_perpetual_pct,
         bonus_invoices=code.bonus_invoices,
+        **_influencer_reward_terms(code),
         notes=code.notes,
         is_active=code.is_active,
         created_at=code.created_at,

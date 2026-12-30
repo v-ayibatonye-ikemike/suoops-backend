@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import log_audit_event
 from app.core.config import settings
 from app.core.encryption import decrypt_value, encrypt_value
-from app.models.integrity_models import adjust
+from app.models.integrity_models import adjust, debited_promo_kobo
 from app.models.models import MerchantVerification, User
 from app.services.fastcac_service import registry_status_for_review, verification_options
 from app.services.merchant_payment_policy import (
@@ -311,7 +311,10 @@ def apply_snapshot(
         and "consent_at" in snapshot.model_fields_set and snapshot.consent_at is None
     )
     if terminal_unused and attempt.fee_reserved_kobo:
-        adjust(user, attempt.fee_reserved_kobo, "identity_check_release", reference=attempt.reference)
+        adjust(
+            user, attempt.fee_reserved_kobo, "identity_check_release", reference=attempt.reference,
+            promo=debited_promo_kobo(db, ("identity_check_hold",), attempt.reference),
+        )
         attempt.fee_reserved_kobo = 0
     attempt.provider_status = snapshot.status
     attempt.provider_outcome = snapshot.outcome
@@ -530,7 +533,10 @@ def release_unconfirmed_reservation(
     if datetime.now(timezone.utc) - utc(attempt.created_at) < timedelta(minutes=2):
         db.rollback()
         raise VerificationError("Link creation may still be in progress. Reconcile it before releasing funds.", 409)
-    adjust(user, attempt.fee_reserved_kobo, "identity_check_release", reference=attempt.reference, admin_id=admin_id)
+    adjust(
+        user, attempt.fee_reserved_kobo, "identity_check_release", reference=attempt.reference, admin_id=admin_id,
+        promo=debited_promo_kobo(db, ("identity_check_hold",), attempt.reference),
+    )
     released = attempt.fee_reserved_kobo
     attempt.fee_reserved_kobo = 0
     attempt.status = "rejected"

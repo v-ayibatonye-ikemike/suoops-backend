@@ -22,9 +22,9 @@ def build_referral_share_text(name: str, code: str) -> str:
     link = build_referral_link(code)
     sender = (name or "I").split()[0] if name else "I"
     return (
-        f"Hey! {sender} uses SuoOps to send invoices and get paid faster. "
-        f"You get 2 free invoices to try it — no card needed. "
-        f"Sign up with my link and we both win:\n{link}"
+        f"Hey! {sender} uses SuoOps to send invoices on WhatsApp and see who has paid. "
+        f"Sign up with my link — once your first invoice is paid, we both get ₦250 credit "
+        f"for invoice fees:\n{link}"
     )
 
 

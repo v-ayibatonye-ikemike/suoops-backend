@@ -395,6 +395,10 @@ class InvoiceStatusMixin:
                 )
             self._handle_manual_payment(invoice, via_online=via_online)
 
+            from app.services.referral_rewards import on_invoice_paid
+
+            on_invoice_paid(self.db, invoice)
+
             # ── First-paid referral nudge: when this paid invoice is the
             #    user's first, queue a one-tap WhatsApp referral card. The
             #    Celery task itself confirms "first paid" + dedups, so we
@@ -442,6 +446,10 @@ class InvoiceStatusMixin:
         invoice.payment_reviewed_at = dt.datetime.now(dt.timezone.utc)
         invoice.payment_reviewed_by_admin_id = admin_user_id
         self.db.commit()
+        if decision == "approved":
+            from app.services.referral_rewards import on_invoice_paid
+
+            on_invoice_paid(self.db, invoice)
         if self.cache:
             self.cache.invalidate_invoice(invoice_id)
             self.cache.invalidate_user_invoices(invoice.issuer_id)
@@ -624,25 +632,20 @@ class InvoiceStatusMixin:
         if via_online or getattr(invoice, "channel", None) == "storefront":
             self._notify_business_of_order(invoice)
 
-        # Referral settlement for online/storefront sales: SuoOps collects the
-        # flat 3% via Paystack on a storefront order (the wallet is untouched),
-        # so pay the referrer their share of THAT 3% fee — never the gross sale.
-        if getattr(invoice, "channel", None) == "storefront":
+        # Referral rewards for online checkout: SuoOps' fee on an online/storefront
+        # invoice is collected at checkout (the wallet is untouched), so record it
+        # here. Idempotent per invoice, so an offline-confirm wallet charge already
+        # recorded for the same invoice is never counted twice.
+        if via_online and (getattr(invoice, "channel", None) == "storefront" or invoice.online_fee_kobo is not None):
             try:
-                from app.services.referral_service import ReferralService
-                from app.utils.feature_gate import platform_fee_kobo
+                from app.services.referral_rewards import record_fee_charged
 
-                fee_naira = platform_fee_kobo(invoice.amount) // 100
-                if fee_naira > 0:
-                    ReferralService(self.db).process_storefront_commission(
-                        invoice.issuer_id, suoops_fee_naira=fee_naira
-                    )
+                fee_kobo = int(invoice.platform_fee_kobo or invoice.online_fee_kobo or 0)
+                if record_fee_charged(self.db, invoice.issuer_id, invoice_id, fee_kobo, "online"):
+                    self.db.commit()
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Failed to process storefront referral commission for %s: %s",
-                    invoice_id,
-                    exc,
-                )
+                self.db.rollback()
+                logger.warning("Failed to record referral fee reward for %s: %s", invoice_id, exc)
 
         # Check for low stock and send alerts (non-critical, done after receipt is sent)
         self._check_and_send_low_stock_alerts(invoice)
