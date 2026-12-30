@@ -730,3 +730,18 @@ def test_online_payments_status_counts_pending_online_invoices(db_session):
     assert get_online_payments_status(issuer.id, db_session).pending_online_invoices == 1
     out = disable_online_payments.__wrapped__(Mock(), issuer.id, db_session)
     assert out.pending_online_invoices == 1 and not out.enabled
+
+
+def test_busy_checkout_rows_block_cancel_without_waiting(db_session):
+    from sqlalchemy.exc import OperationalError
+
+    from app.services.invoice_components import online_cancel
+
+    svc, issuer, invoice, txn = _abandoned_checkout(db_session)
+    busy = OperationalError("SELECT ... FOR UPDATE NOWAIT", {}, Exception("could not obtain lock"))
+    with _provider_says(status="failed"), patch.object(online_cancel, "_attempts", side_effect=[[txn], busy]):
+        with pytest.raises(ValueError, match="payment in progress"):
+            svc.update_status(issuer.id, invoice.invoice_id, "cancelled")
+    assert db_session.query(models.Invoice).filter_by(id=invoice.id).one().status == "pending"
+    db_session.rollback()
+    assert txn.status == PaymentStatus.PENDING and issuer.wallet_balance_kobo == 5_000

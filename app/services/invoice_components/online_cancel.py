@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import logging
 
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.models import models
@@ -52,14 +53,14 @@ def _attempts(db: Session, invoice: models.Invoice, *, lock: bool = False) -> li
         PaymentTransaction.payment_metadata["invoice_id"].as_string() == invoice.invoice_id,
     )
     if lock:
-        query = query.order_by(PaymentTransaction.id).populate_existing().with_for_update()
+        query = query.order_by(PaymentTransaction.id).populate_existing().with_for_update(nowait=True)
     return query.all()
 
 
 def _escrow(db: Session, invoice: models.Invoice, *, lock: bool = False):
     query = db.query(models.StorefrontOrderEscrow).filter_by(invoice_id=invoice.id)
     if lock:
-        query = query.populate_existing().with_for_update()
+        query = query.populate_existing().with_for_update(nowait=True)
     return query.one_or_none()
 
 
@@ -154,8 +155,15 @@ def verify_open_checkouts(db: Session, issuer_id: int, invoice_id: str) -> dict[
 def ensure_cancellable(db: Session, invoice: models.Invoice, verdicts: dict[str, str]):
     """Caller holds the invoice lock. Raises a specific ValueError unless every open
     attempt was confirmed unpaid. Returns ``(escrow, open_attempts)`` to close."""
-    escrow = _escrow(db, invoice, lock=True)
-    attempts = _attempts(db, invoice, lock=True)
+    # Webhooks lock the payment row before the invoice; we hold the invoice lock, so
+    # never wait on those rows (deadlock). A busy row means a payment is being processed.
+    try:
+        with db.begin_nested():
+            escrow = _escrow(db, invoice, lock=True)
+            attempts = _attempts(db, invoice, lock=True)
+    except OperationalError as exc:
+        logger.info("Checkout rows busy during cancel of %s: %s", invoice.invoice_id, exc)
+        raise ValueError(block_message(CHECKOUT_IN_PROGRESS, invoice.invoice_id)) from exc
     if reason := _block_reason(invoice, escrow, attempts, dt.datetime.now(dt.timezone.utc)):
         raise ValueError(block_message(reason, invoice.invoice_id))
     open_attempts = [txn for txn in attempts if _open_attempt(txn)]
