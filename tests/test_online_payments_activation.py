@@ -52,7 +52,7 @@ def test_online_payment_activation_endpoints(client, db_session, monkeypatch):
 
     status = client.get("/invoices/online-payments-status", headers=headers)
     assert status.status_code == 200
-    assert status.json() == {"enabled": False, "has_bank_details": True}
+    assert status.json() == {"enabled": False, "has_bank_details": True, "pending_online_invoices": 0}
 
     assert client.post("/invoices/enable-online-payments", headers=headers).status_code == 422
     assert client.post("/invoices/enable-online-payments", headers=headers,
@@ -63,7 +63,7 @@ def test_online_payment_activation_endpoints(client, db_session, monkeypatch):
     assert enabled.json()["subaccount_code"] == "ACCT_test"
 
     active_status = client.get("/invoices/online-payments-status", headers=headers)
-    assert active_status.json() == {"enabled": True, "has_bank_details": True}
+    assert active_status.json() == {"enabled": True, "has_bank_details": True, "pending_online_invoices": 0}
 
     disabled = client.post("/invoices/disable-online-payments", headers=headers)
     assert disabled.status_code == 200

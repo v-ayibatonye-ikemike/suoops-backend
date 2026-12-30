@@ -31,12 +31,28 @@ DbDep: TypeAlias = Annotated[Session, Depends(get_db)]
 class OnlinePaymentsStatusOut(BaseModel):
     enabled: bool
     has_bank_details: bool
+    # Unpaid online-only invoices: they stay checkout-only even after online payments are off.
+    pending_online_invoices: int = 0
 
 
 class OnlinePaymentsUpdateOut(BaseModel):
     enabled: bool
     message: str
     subaccount_code: str | None = None
+    pending_online_invoices: int = 0
+
+
+def _pending_online_invoices(db: Session, user_id: int) -> int:
+    return (
+        db.query(models.Invoice.id)
+        .filter(
+            models.Invoice.issuer_id == user_id,
+            models.Invoice.invoice_type == "revenue",
+            models.Invoice.status == "pending",
+            models.Invoice.online_fee_kobo.isnot(None),
+        )
+        .count()
+    )
 
 
 class InvoiceWhatsAppDeliveryOut(BaseModel):
@@ -66,6 +82,7 @@ def get_online_payments_status(current_user_id: CurrentUserDep, db: DbDep):
     return OnlinePaymentsStatusOut(
         enabled=user.online_payments_active,
         has_bank_details=bool(user.bank_name and user.account_number and user.account_name),
+        pending_online_invoices=_pending_online_invoices(db, user.id),
     )
 
 
@@ -148,6 +165,7 @@ def disable_online_payments(
     return OnlinePaymentsUpdateOut(
         enabled=False,
         message="Online payments turned off.",
+        pending_online_invoices=_pending_online_invoices(db, user.id),
     )
 
 
@@ -556,10 +574,12 @@ def get_invoice(invoice_id: str, current_user_id: CurrentUserDep, data_owner_id:
 
 
 def _invoice_detail(db, invoice):
+    from app.services.invoice_components.online_cancel import cancel_block_reason
     from app.services.usd_checkout import checkout_reserved
 
     detail = schemas.InvoiceOutDetailed.model_validate(invoice)
     detail.pdf_share_available = invoice_pdf_share.can_share(invoice)
+    detail.cancel_block_reason = cancel_block_reason(db, invoice)
     if invoice.status == "cancelled":
         detail.checkout_closed = bool(
             invoice.online_fee_kobo is not None or invoice.bitnob_checkout_reference
