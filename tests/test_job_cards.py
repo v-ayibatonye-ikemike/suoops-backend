@@ -423,3 +423,13 @@ def test_free_and_small_jobs_are_invoiced_with_the_minimum_fee(client, shop, db_
     plain = {"amount": "50", "customer_name": "C", "below_minimum_sale": True,
              "lines": [{"description": "x", "quantity": 1, "unit_price": "50"}]}
     assert client.post("/invoices/", json=plain).status_code in (400, 422)
+
+
+def test_handover_without_invoice_is_refused_by_the_route(client, shop, db_session):
+    job = _job(client)
+    row = db_session.get(JobCard, job["id"])
+    row.status = "ready"  # e.g. a legacy job already marked ready before the invoice rule
+    db_session.commit()
+    collected = client.post(f"/jobs/{job['id']}/status", json={"status": "collected"})
+    assert collected.status_code == 409 and "Create the invoice before handing over" in collected.text
+    assert client.get(f"/jobs/{job['id']}").json()["status"] == "ready"

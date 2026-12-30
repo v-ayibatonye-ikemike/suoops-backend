@@ -47,6 +47,7 @@ EXEMPT_PATHS = {
     "/public/store/",  # Public storefront ordering (unauthenticated customers, no session)
     "/public/feedback",  # Public feedback form (token-authenticated, no session)
     "/public/expense-confirmations/",  # Single-use supplier email token; no account session
+    "/public/quotes/",  # Customer approve/decline by unguessable quote token; no session
     "/referrals/",  # Public referral code validation (pre-signup, no session)
     "/support/",  # Public contact form
     "/admin/",  # Admin endpoints use JWT Bearer auth, not session cookies

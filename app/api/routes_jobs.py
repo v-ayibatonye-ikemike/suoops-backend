@@ -328,10 +328,14 @@ def set_status(
     job = _job(db, owner_id, job_id, lock=True)
     warning = None
     note = payload.note or None
-    if payload.status == "collected" and job.status != "collected":
+    invoiced = None
+    if payload.status in jobs.HANDOVER_STATUSES and payload.status != job.status:
         invoiced = jobs.job_invoice_quote(db, job)
+        if invoiced is None:
+            raise HTTPException(409, jobs.INVOICE_REQUIRED)
+    if payload.status == "collected" and invoiced is not None:
         # Never blocks the handover: the owner may trust the customer to pay later.
-        warning = jobs.unpaid_warning(jobs.invoice_state(invoiced) if invoiced else None)
+        warning = jobs.unpaid_warning(jobs.invoice_state(invoiced))
         if warning:
             note = "; ".join(filter(None, [note, "Handed over before the invoice was fully paid"]))[:300]
     try:
