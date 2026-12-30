@@ -71,9 +71,31 @@ class StayBooking(Base):
     checkout_reminder_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     thanks_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     caution_reminder_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Front desk (see hotel_models / services.hotel).
+    checked_in_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    checked_out_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Guest ID check before the address goes out: None (not needed) | required | submitted
+    # | approved | rejected. The file is private (object key, served to the owner only).
+    id_status: Mapped[str | None] = mapped_column(String(12))
+    id_file_key: Mapped[str | None] = mapped_column(String(300))
+    id_file_type: Mapped[str | None] = mapped_column(String(40))
+    id_uploaded_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    id_reviewed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    id_note: Mapped[str | None] = mapped_column(String(200))
+    id_request_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Balance-before-arrival reminders (each sent once).
+    balance_nudge_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    balance_reminder_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    balance_overdue_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Balance invoice created automatically after the deposit was paid (claimed once).
+    balance_auto_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    balance_waived_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
+    # Invoice numbers raised for stay extensions: ["INV-...", ...].
+    extra_invoice_ids: Mapped[list[str] | None] = mapped_column(JSON)
 
     product = relationship("Product")
     request = relationship("StorefrontRequest")
+    rooms = relationship("StayBookingRoom", cascade="all, delete-orphan", passive_deletes=True)
 
 
 class StayBlock(Base):
@@ -115,3 +137,6 @@ class StayCalendarSource(Base):
     last_attempt_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     last_error: Mapped[str | None] = mapped_column(String(300))
     event_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+
+
+from app.models import hotel_models  # noqa: E402,F401  (register hotel tables)

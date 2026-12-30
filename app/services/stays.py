@@ -104,9 +104,18 @@ def _discounted(price: Decimal, product: Product) -> Decimal:
 
 def night_price(product: Product, night: dt.date) -> tuple[Decimal, bool]:
     """(price, weekend) for one night. Friday and Saturday nights use the weekend rate."""
-    weekend = night.weekday() in (4, 5)
-    base = product.weekend_price if weekend and product.weekend_price else product.selling_price
-    return _discounted(Decimal(base or 0), product), bool(weekend and product.weekend_price)
+    price, weekend, _ = night_price_rule(product, night)
+    return price, weekend
+
+
+def night_price_rule(product: Product, night: dt.date, settings=None) -> tuple[Decimal, bool, str | None]:
+    """(price, weekend, price-rule label) for one night, after seasonal rules and the store discount."""
+    from app.services import stay_pricing
+
+    if settings is None:
+        settings = stay_pricing.unit_settings(product)
+    base, weekend, rule = stay_pricing.base_night_price(product, night, settings)
+    return _discounted(base, product), weekend, rule
 
 
 def date_label(check_in: dt.date, check_out: dt.date) -> str:
@@ -136,6 +145,12 @@ class Quote:
     nights_total: Decimal = Decimal("0")
     cleaning_fee: Decimal = Decimal("0")
     caution_fee: Decimal = Decimal("0")
+    # Per unit: the nights before a long-stay discount, and the discount taken off them.
+    nights_subtotal: Decimal = Decimal("0")
+    long_stay_discount: Decimal = Decimal("0")
+    long_stay_tier: dict | None = None
+    deposit_percent: int | None = None
+    balance_due_hours: int | None = None
 
     @property
     def nights(self) -> int:
@@ -148,8 +163,9 @@ class Quote:
     def lines(self) -> list[dict]:
         """Invoice lines: the stay, the cleaning fee, then the refundable caution fee."""
         nights = f"{self.nights} night{'s' if self.nights != 1 else ''}"
+        discount = f", incl. {self.long_stay_tier['percent']}% long-stay discount" if self.long_stay_discount else ""
         lines = [{
-            "description": f"{self.product.name} × {nights} ({date_label(self.check_in, self.check_out)})",
+            "description": f"{self.product.name} × {nights} ({date_label(self.check_in, self.check_out)}{discount})",
             "quantity": self.units, "unit_price": self.nights_total, "product_id": self.product.id,
         }]
         if self.cleaning_fee:
@@ -174,7 +190,40 @@ class Quote:
             "total": str(self.total), "total_kobo": int(self.total * 100),
             "check_in_time": self.product.check_in_time or "14:00",
             "check_out_time": self.product.check_out_time or "12:00",
+            "nights_subtotal": str(self.nights_subtotal * self.units),
+            "long_stay_discount": {
+                "percent": self.long_stay_tier["percent"], "min_nights": self.long_stay_tier["min_nights"],
+                "amount": str(self.long_stay_discount * self.units),
+            } if self.long_stay_discount else None,
+            **self.deposit_terms(),
         }
+
+    def deposit_terms(self) -> dict:
+        """Deposit due now and the balance due before arrival, when the unit asks for a deposit."""
+        if not self.deposit_percent:
+            return {"deposit_percent": None, "deposit_due": None, "balance_due": None, "balance_due_at": None}
+        from app.services import stay_pricing
+
+        deposit = stay_pricing.percent_of(self.total, self.deposit_percent)
+        return {
+            "deposit_percent": self.deposit_percent, "deposit_due": str(deposit),
+            "balance_due": str(self.total - deposit),
+            "balance_due_at": balance_due_at(self.product, self.check_in, self.balance_due_hours).isoformat(),
+        }
+
+
+def check_in_moment(product: Product, check_in: dt.date) -> dt.datetime:
+    """Check-in date and time in Lagos (aware)."""
+    hour, minute = (int(x) for x in (product.check_in_time or "14:00").split(":"))
+    return dt.datetime(check_in.year, check_in.month, check_in.day, hour, minute, tzinfo=LAGOS)
+
+
+def balance_due_at(product: Product, check_in: dt.date, hours: int | None = None) -> dt.datetime:
+    from app.services import stay_pricing
+
+    if hours is None:
+        hours = stay_pricing.balance_due_hours(stay_pricing.unit_settings(product))
+    return check_in_moment(product, check_in) - dt.timedelta(hours=hours)
 
 
 def quote(
@@ -206,11 +255,23 @@ def quote(
         raise StayError("Add at least one guest.")
     if enforce_rules and product.max_guests and guests > product.max_guests * units:
         raise StayError(f"{product.name} sleeps at most {product.max_guests * units} guests.")
+    from app.services import stay_pricing
+
+    settings = stay_pricing.unit_settings(product)
     result = Quote(product, check_in, check_out, guests, units)
     for night in nights_of(check_in, check_out):
-        price, weekend = night_price(product, night)
-        result.nightly.append({"date": night.isoformat(), "price": str(price), "weekend": weekend})
-        result.nights_total += price
+        price, weekend, rule = night_price_rule(product, night, settings)
+        entry = {"date": night.isoformat(), "price": str(price), "weekend": weekend}
+        if rule:
+            entry["rule"] = rule
+        result.nightly.append(entry)
+        result.nights_subtotal += price
+    result.long_stay_tier = stay_pricing.long_stay_tier(settings, nights)
+    if result.long_stay_tier:
+        result.long_stay_discount = stay_pricing.percent_of(result.nights_subtotal, result.long_stay_tier["percent"])
+    result.nights_total = result.nights_subtotal - result.long_stay_discount
+    result.deposit_percent = stay_pricing.deposit_percent(settings)
+    result.balance_due_hours = stay_pricing.balance_due_hours(settings)
     result.cleaning_fee = Decimal(product.cleaning_fee or 0)
     result.caution_fee = Decimal(product.caution_fee or 0)
     return result
@@ -278,7 +339,21 @@ def taken_nights(
     for block in _blocks(db, product_ids, start, end):
         for night in nights_of(max(block.start_date, start), min(block.end_date, end)):
             taken[block.product_id][night] += block.units or ALL_UNITS
+    # An out-of-order room takes one unit off sale for its nights (existing bookings stay).
+    for room in out_of_order_rooms(db, product_ids, start, end):
+        for night in nights_of(max(room.out_of_order_from, start), min(room.out_of_order_until or end, end)):
+            taken[room.product_id][night] += 1
     return taken
+
+
+def out_of_order_rooms(db: Session, product_ids: list[int], start: dt.date, end: dt.date) -> list:
+    from app.models.hotel_models import StayRoom
+
+    return db.query(StayRoom).filter(
+        StayRoom.product_id.in_(product_ids), StayRoom.is_active.is_(True),
+        StayRoom.out_of_order_from.isnot(None), StayRoom.out_of_order_from < end,
+        (StayRoom.out_of_order_until.is_(None)) | (StayRoom.out_of_order_until > start),
+    ).all()
 
 
 def is_available(
@@ -328,10 +403,59 @@ def reserve(
         caution_fee=priced.caution_fee * units, source=source, created_at=now, held_at=now,
         secured_at=now if secured else None,
         caution_status="held" if secured and priced.caution_fee else None,
+        id_status="required" if source == "store" and _requires_id(locked) else None,
     )
     db.add(booking)
     db.flush()
     return booking, priced
+
+
+def _requires_id(product: Product) -> bool:
+    from app.services import stay_pricing
+
+    return stay_pricing.requires_guest_id(stay_pricing.unit_settings(product))
+
+
+def id_cleared(booking: StayBooking) -> bool:
+    """True when the guest's ID isn't needed or the host approved it."""
+    return booking.id_status in (None, "approved")
+
+
+def balance_info(
+    booking: StayBooking, request: StorefrontRequest | None, invoice: Invoice | None, product: Product | None,
+    now: dt.datetime | None = None,
+) -> dict | None:
+    """Deposit/balance status for a stay paid in two parts; ``None`` when there is no deposit.
+
+    status: deposit_unpaid | not_sent (deposit paid, balance invoice not sent yet) | due | overdue | paid
+    | waived (the host let the guest off the balance)
+    """
+    from app.services import storefront_orders as orders
+
+    if request is None or request.deposit_amount is None or invoice is None:
+        return None
+    total = Decimal(request.order_total or 0)
+    amount = (total - Decimal(request.deposit_amount)).quantize(Decimal("0.01"))
+    due_at = balance_due_at(product, booking.check_in) if product is not None else None
+    balance = orders.balance_invoice(request)
+    if orders.fully_paid(request, invoice):
+        status = "paid"
+    elif booking.balance_waived_at is not None and invoice.status == "paid":
+        status = "waived"
+    elif invoice.status != "paid":
+        status = "deposit_unpaid"
+    elif balance is None:
+        status = "not_sent"
+    elif due_at is not None and _aware(now or utcnow()) >= due_at:
+        status = "overdue"
+    else:
+        status = "due"
+    return {
+        "status": status, "amount": str(amount),
+        "deposit": str(Decimal(request.deposit_amount).quantize(Decimal("0.01"))),
+        "due_at": due_at.isoformat() if due_at else None,
+        "invoice_id": balance.invoice_id if balance is not None else None,
+    }
 
 
 def booking_for_request(db: Session, request_id: int) -> StayBooking | None:
@@ -659,6 +783,14 @@ def booking_out(
             (_aware(booking.held_at or booking.created_at) + STAY_HOLD).isoformat() if state == "held" else None
         ),
         "created_at": _aware(booking.created_at).isoformat(),
+        "checked_in_at": _aware(booking.checked_in_at).isoformat() if booking.checked_in_at else None,
+        "checked_out_at": _aware(booking.checked_out_at).isoformat() if booking.checked_out_at else None,
+        "id_check": {
+            "status": booking.id_status, "uploaded_at": _iso(booking.id_uploaded_at), "note": booking.id_note,
+        } if booking.id_status else None,
+        "balance": balance_info(booking, request, invoice, product, now),
+        "suggested_deposit": _suggested_deposit(booking, product),
+        "extra_invoice_ids": list(booking.extra_invoice_ids or []),
     }
     if with_guest:
         out["guest_name"] = request.customer_name if request is not None else None
@@ -667,6 +799,20 @@ def booking_out(
         out["guest_phone"] = request.customer_phone if invoiced else None
         out["guest_email"] = request.customer_email if invoiced else None
     return out
+
+
+def _iso(value: dt.datetime | None) -> str | None:
+    return _aware(value).isoformat() if value else None
+
+
+def _suggested_deposit(booking: StayBooking, product: Product | None) -> str | None:
+    from app.services import stay_pricing
+
+    percent = stay_pricing.deposit_percent(stay_pricing.unit_settings(product)) if product is not None else None
+    if not percent:
+        return None
+    total = Decimal(booking.nights_total or 0) + Decimal(booking.cleaning_fee or 0) + Decimal(booking.caution_fee or 0)
+    return str(stay_pricing.percent_of(total, percent))
 
 
 def occupancy(db: Session, owner_id: int, start: dt.date, end: dt.date, now: dt.datetime | None = None) -> dict:

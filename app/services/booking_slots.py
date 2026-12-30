@@ -40,9 +40,11 @@ def _aware(value: dt.datetime) -> dt.datetime:
     return value if value.tzinfo else value.replace(tzinfo=dt.UTC)
 
 
-def _held(db: Session, owner_id: int, start: dt.datetime, end: dt.datetime) -> list[tuple[dt.datetime, dt.datetime]]:
-    """Bookings that still hold time between ``start`` and ``end``."""
-    rows = (
+def _held(
+    db: Session, owner_id: int, start: dt.datetime, end: dt.datetime, exclude_id: int | None = None,
+) -> list[tuple[dt.datetime, dt.datetime]]:
+    """Bookings that still hold time between ``start`` and ``end`` (``exclude_id``: a booking being moved)."""
+    query = (
         db.query(StorefrontRequest.needed_by, StorefrontRequest.duration_minutes, Invoice.status,
                  StorefrontRequest.status, StorefrontRequest.fulfilment_status)
         .outerjoin(Invoice, Invoice.id == StorefrontRequest.invoice_id)
@@ -54,19 +56,27 @@ def _held(db: Session, owner_id: int, start: dt.datetime, end: dt.datetime) -> l
             StorefrontRequest.needed_by >= start - dt.timedelta(hours=24),
             StorefrontRequest.status.in_(("pending", "invoiced")),
         )
-        .all()
     )
+    if exclude_id is not None:
+        query = query.filter(StorefrontRequest.id != exclude_id)
+    rows = query.all()
     held = []
     for begins, minutes, invoice_status, status, fulfilment in rows:
-        if status == "invoiced" and (invoice_status in (None, "cancelled") or fulfilment == "cancelled"):
+        if fulfilment == "cancelled" or (status == "invoiced" and invoice_status in (None, "cancelled")):
             continue
         begins = _aware(begins)
         held.append((begins, begins + dt.timedelta(minutes=minutes)))
     return held
 
 
-def free_slots(db: Session, owner: User, day: dt.date, minutes: int, now: dt.datetime | None = None) -> list[str]:
-    """Start times ("HH:MM", Lagos) on ``day`` where a booking of ``minutes`` fits."""
+def free_slots(
+    db: Session, owner: User, day: dt.date, minutes: int, now: dt.datetime | None = None,
+    exclude_id: int | None = None,
+) -> list[str]:
+    """Start times ("HH:MM", Lagos) on ``day`` where a booking of ``minutes`` fits.
+
+    ``exclude_id`` ignores one existing booking, so it can move into time it overlaps.
+    """
     now = now or dt.datetime.now(dt.UTC)
     hours = (owner.storefront_hours or {}).get(str(day.weekday()))
     today = now.astimezone(LAGOS).date()
@@ -74,7 +84,7 @@ def free_slots(db: Session, owner: User, day: dt.date, minutes: int, now: dt.dat
         return []
     opens, closes = _minutes(hours["open"]), _minutes(hours["close"])
     midnight = dt.datetime.combine(day, dt.time(), LAGOS)
-    held = _held(db, owner.id, midnight, midnight + dt.timedelta(days=1))
+    held = _held(db, owner.id, midnight, midnight + dt.timedelta(days=1), exclude_id)
     capacity = max(1, owner.booking_capacity or 1)
     slots = []
     start = opens + (-opens % STEP_MINUTES)
@@ -88,9 +98,12 @@ def free_slots(db: Session, owner: User, day: dt.date, minutes: int, now: dt.dat
     return slots
 
 
-def is_free(db: Session, owner: User, start: dt.datetime, minutes: int, now: dt.datetime | None = None) -> bool:
+def is_free(
+    db: Session, owner: User, start: dt.datetime, minutes: int, now: dt.datetime | None = None,
+    exclude_id: int | None = None,
+) -> bool:
     """Whether a booking can start exactly at ``start`` (must be one of the day's free slots)."""
     local = _aware(start).astimezone(LAGOS)
     if local.second or local.microsecond:
         return False
-    return local.strftime("%H:%M") in free_slots(db, owner, local.date(), minutes, now)
+    return local.strftime("%H:%M") in free_slots(db, owner, local.date(), minutes, now, exclude_id)

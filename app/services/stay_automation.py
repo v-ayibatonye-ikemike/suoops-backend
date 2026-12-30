@@ -97,6 +97,44 @@ def notify_guest(request: StorefrontRequest | None, owner: User | None, message:
         return False
 
 
+def send_invoice(db: Session, invoice: Invoice) -> dict[str, bool]:
+    """Send a stay invoice to the guest through the normal invoice flow. Commits.
+
+    Every stay sale is billed on an invoice the guest actually receives: the WhatsApp
+    invoice (durable outbox: PDF, the lines, bank details or the pay link) and the invoice
+    email. Never raises: a delivery problem must not undo the sale.
+    """
+    from app.services.invoice_whatsapp import queue_invoice_delivery
+    from app.services.notification.service import NotificationService
+    from app.utils.async_utils import run_async
+
+    sent = {"whatsapp": False, "email": False}
+    customer = invoice.customer
+    phone = getattr(customer, "phone", None)
+    email = getattr(customer, "email", None)
+    if phone:
+        try:
+            queue_invoice_delivery(db, invoice, phone)
+            db.commit()
+            sent["whatsapp"] = True
+        except Exception:  # noqa: BLE001 - a bad number must not undo the sale
+            db.rollback()
+            logger.warning("Could not queue WhatsApp invoice %s", invoice.invoice_id, exc_info=True)
+        if sent["whatsapp"]:
+            try:
+                from app.bot.message_delivery import flush_replies
+
+                flush_replies(invoice_id=invoice.id)
+            except Exception:  # noqa: BLE001 - the outbox recovery task retries it
+                logger.warning("WhatsApp invoice %s left queued", invoice.invoice_id, exc_info=True)
+    if email:
+        try:
+            sent["email"] = bool(run_async(NotificationService().send_invoice_email(invoice, email, invoice.pdf_url)))
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not email invoice %s", invoice.invoice_id, exc_info=True)
+    return sent
+
+
 def notify_host(owner: User | None, subject: str, message: str) -> bool:
     if owner is None:
         return False
@@ -119,13 +157,14 @@ def _stay_line(booking: StayBooking, product: Product) -> str:
     )
 
 
-def _balance_line(request: StorefrontRequest | None) -> str:
+def _balance_line(request: StorefrontRequest | None, booking: StayBooking | None = None) -> str:
     if request is None:
         return ""
     due = orders.payable(request, request.invoice)
     if due is None:
         return ""
-    return f"\n\nBalance due: ₦{Decimal(due.amount):,.2f}. Pay before arrival: {_pay_url(due)}"
+    when = f" by {_balance_due_text(booking)}" if booking is not None and request.deposit_amount is not None else ""
+    return f"\n\nBalance due{when}: ₦{Decimal(due.amount):,.2f}. Pay before arrival: {_pay_url(due)}"
 
 
 def checkin_pack(booking: StayBooking, request: StorefrontRequest | None, owner: User | None) -> str:
@@ -141,7 +180,7 @@ def checkin_pack(booking: StayBooking, request: StorefrontRequest | None, owner:
         parts.append(f"Refundable caution fee: ₦{Decimal(booking.caution_fee):,.2f}, returned after check-out.")
     if contact := _host_contact(owner):
         parts.append(f"Host contact: {contact}")
-    return "\n\n".join(parts) + _balance_line(request)
+    return "\n\n".join(parts) + _balance_line(request, booking)
 
 
 def send_checkin_pack(db: Session, booking_id: int, now: dt.datetime | None = None) -> bool:
@@ -150,7 +189,26 @@ def send_checkin_pack(db: Session, booking_id: int, now: dt.datetime | None = No
     booking = db.get(StayBooking, booking_id)
     if booking is None or booking.status != "active" or booking.secured_at is None or booking.overbooked_at:
         return False
-    if booking.check_out < stays.lagos_today(now) or not _claim(db, booking.id, "checkin_pack_sent_at", now):
+    if booking.check_out < stays.lagos_today(now):
+        return False
+    # The check-in pack carries the balance pay link; only message separately if the pack waits.
+    pack_now = stays.id_cleared(booking) and booking.checkin_pack_sent_at is None
+    if create_balance_invoice(db, booking.id, now, notify=not pack_now) is not None:
+        db.refresh(booking)
+    if not stays.id_cleared(booking):
+        # The host wants to see the guest's ID before the address goes out: ask for it once.
+        if booking.id_status == "required" and _claim(db, booking.id, "id_request_sent_at", now):
+            db.refresh(booking)
+            owner = db.get(User, booking.user_id)
+            notify_guest(
+                booking.request, owner,
+                f"Your booking with {_store_name(owner)} is confirmed 🎉 {_stay_line(booking, booking.product)}.\n\n"
+                "Before we share the address and check-in details, please upload a photo of your ID "
+                "(NIN, passport, driver's licence or voter's card) on your booking page.",
+                "Your booking is confirmed. Upload your ID on your booking page to get the check-in details.",
+            )
+        return False
+    if not _claim(db, booking.id, "checkin_pack_sent_at", now):
         return False
     db.refresh(booking)
     owner = db.get(User, booking.user_id)
@@ -181,7 +239,8 @@ def run(db: Session, now: dt.datetime | None = None) -> dict[str, int]:
     local = stays.lagos_now(now)
     today = local.date()
     stats = dict.fromkeys(
-        ("hold_reminders", "checkin_packs", "pre_arrival", "checkout", "thanks", "caution_reminders"), 0,
+        ("hold_reminders", "checkin_packs", "pre_arrival", "checkout", "thanks", "caution_reminders",
+         "balance_invoices", "balance_nudges", "balance_reminders", "balance_overdue", "cleaning_tasks"), 0,
     )
     owners: dict[int, User | None] = {}
 
@@ -223,6 +282,11 @@ def run(db: Session, now: dt.datetime | None = None) -> dict[str, int]:
         StayBooking.check_out >= today,
         or_(StayBooking.secured_at.isnot(None), Invoice.status == "paid"),
         or_(StorefrontRequest.id.is_(None), StorefrontRequest.status.in_(("pending", "invoiced"))),
+        # Waiting on the guest's ID: only the one-off ID request is due, never the pack.
+        or_(
+            StayBooking.id_status.is_(None), StayBooking.id_status == "approved",
+            (StayBooking.id_status == "required") & StayBooking.id_request_sent_at.is_(None),
+        ),
     ):
         if secured(booking, request, invoice):
             if booking.secured_at is None and invoice is not None:
@@ -241,7 +305,7 @@ def run(db: Session, now: dt.datetime | None = None) -> dict[str, int]:
             address = f"\nAddress: {product.stay_address}" if product.stay_address else ""
             notify_guest(
                 request, owner_of(booking),
-                f"See you tomorrow! {_stay_line(booking, product)}.{address}{_balance_line(request)}",
+                f"See you tomorrow! {_stay_line(booking, product)}.{address}{_balance_line(request, booking)}",
                 "Your stay starts tomorrow. Open your booking link for the address and check-in time.",
             )
             stats["pre_arrival"] += 1
@@ -307,7 +371,165 @@ def run(db: Session, now: dt.datetime | None = None) -> dict[str, int]:
             f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/stays/bookings/{booking.id}",
         )
         stats["caution_reminders"] += 1
+
+    _balance_sweep(db, now, today, owner_of, stats)
+    _cleaning_sweep(db, now, local, today, stats)
     return stats
+
+
+BALANCE_REMINDER_LEAD = dt.timedelta(hours=24)
+MAX_BALANCE_DAYS = 15
+
+
+def _balance_due_text(booking: StayBooking) -> str:
+    return stays.lagos_now(stays.balance_due_at(booking.product, booking.check_in)).strftime("%a %d %b, %I:%M %p")
+
+
+def create_balance_invoice(
+    db: Session, booking_id: int, now: dt.datetime | None = None, *, notify: bool = True,
+) -> Invoice | None:
+    """Deposit stays: once the deposit is paid, invoice the balance automatically. Commits.
+
+    Claimed once (``balance_auto_at``): if the host later cancels or waives it, it is never
+    recreated behind their back. Reuses the storefront balance invoice, so the amount is
+    computed server-side (total − deposit) and the caution-fee split is unchanged. When
+    it can't be created (no bank details, invoice limit, online-only shop) the host gets
+    the usual "send the balance" nudge instead.
+    """
+    from app.services.invoice_service import build_invoice_service
+    from app.utils.feature_gate import check_invoice_limit
+
+    now = now or stays.utcnow()
+    booking = db.get(StayBooking, booking_id)
+    request = booking.request if booking is not None else None
+    if (
+        booking is None or request is None or booking.status != "active" or booking.secured_at is None
+        or booking.overbooked_at is not None or booking.balance_waived_at is not None
+        or booking.balance_auto_at is not None or booking.checked_out_at is not None
+        or booking.check_out <= stays.lagos_today(now)
+        or not orders.can_send_balance(request, request.invoice)
+        or not (request.customer_phone or request.customer_email)
+    ):
+        return None
+    owner = db.get(User, booking.user_id)
+    if owner is None or (not owner.online_payments_active and not (owner.bank_name and owner.account_number)):
+        return None
+    if not _claim(db, booking.id, "balance_auto_at", now):
+        return None
+    try:
+        check_invoice_limit(db, owner.id)
+        invoice = build_invoice_service(db).create_invoice(
+            owner.id,
+            {
+                "invoice_type": "revenue", "currency": "NGN", "storefront_request_id": request.id,
+                "request_balance": True,
+                "amount": Decimal(request.order_total) - Decimal(request.deposit_amount),
+                "customer_name": request.customer_name or "Guest",
+                "customer_phone": request.customer_phone, "customer_email": request.customer_email,
+            },
+            async_pdf=False, created_by_user_id=owner.id,
+        )
+    except Exception:  # noqa: BLE001 - the host is nudged to send it by hand
+        db.rollback()
+        logger.warning("Could not auto-create the balance invoice for stay booking %s", booking_id, exc_info=True)
+        return None
+    send_invoice(db, invoice)
+    db.refresh(booking)
+    if not notify:
+        return invoice
+    amount = f"₦{Decimal(invoice.amount):,.2f}"
+    when = _balance_due_text(booking)
+    notify_guest(
+        request, owner,
+        f"Thanks, your deposit for {booking.product.name} ({stays.date_label(booking.check_in, booking.check_out)}) "
+        f"is received. The {amount} balance is due by {when}. Pay here: {_pay_url(invoice)}",
+        f"Your deposit is received. The balance is due by {when}. Open your booking link to pay.",
+    )
+    # Booked inside the reminder window: this message already is the reminder.
+    if now >= stays.balance_due_at(booking.product, booking.check_in) - BALANCE_REMINDER_LEAD:
+        _claim(db, booking.id, "balance_reminder_sent_at", now)
+    return invoice
+
+
+def _balance_sweep(db: Session, now: dt.datetime, today: dt.date, owner_of, stats: dict[str, int]) -> None:
+    """Deposit stays: nudge the host to send the balance invoice, remind the guest a day before
+    it's due, then tell both once it's overdue. Each message is claimed once."""
+    for booking, request, invoice in _candidates(
+        db, StorefrontRequest.deposit_amount.isnot(None), Invoice.status == "paid",
+        StayBooking.overbooked_at.is_(None), StayBooking.check_in >= today,
+        StayBooking.check_in <= today + dt.timedelta(days=MAX_BALANCE_DAYS),
+        # The overdue notice is the last balance message; after it the booking leaves this sweep.
+        StayBooking.balance_overdue_sent_at.is_(None),
+    ):
+        info = stays.balance_info(booking, request, invoice, booking.product, now)
+        if info is not None and info["status"] == "not_sent" and booking.balance_auto_at is None:
+            if create_balance_invoice(db, booking.id, now) is not None:
+                stats["balance_invoices"] += 1
+                continue
+            db.refresh(booking)
+        if info is None or info["status"] in ("paid", "waived"):
+            continue
+        due_at = dt.datetime.fromisoformat(info["due_at"])
+        owner = owner_of(booking)
+        guest = request.customer_name or "Your guest"
+        amount = f"₦{Decimal(info['amount']):,.2f}"
+        when = stays.lagos_now(due_at).strftime("%a %d %b, %I:%M %p")
+        link = f"{settings.FRONTEND_URL.rstrip('/')}/dashboard/stays/bookings/{booking.id}"
+        if now >= due_at - BALANCE_REMINDER_LEAD and info["status"] == "not_sent" and _claim(
+            db, booking.id, "balance_nudge_sent_at", now,
+        ):
+            notify_host(
+                owner, "Send the stay balance",
+                f"{guest} paid the deposit for {booking.product.name} "
+                f"({stays.date_label(booking.check_in, booking.check_out)}). The {amount} balance is due by "
+                f"{when}. Send the balance invoice:\n{link}",
+            )
+            stats["balance_nudges"] += 1
+        if now >= due_at:
+            if _claim(db, booking.id, "balance_overdue_sent_at", now):
+                due = orders.payable(request, invoice)
+                pay = f" Pay here: {_pay_url(due)}" if due is not None and due is not invoice else ""
+                notify_guest(
+                    request, owner,
+                    f"Your {amount} balance for {booking.product.name} was due by {when}.{pay} "
+                    "Please pay before arrival to keep your booking.",
+                    "Your stay balance is overdue. Open your booking link to pay.",
+                )
+                notify_host(owner, "Stay balance overdue",
+                            f"{guest}'s {amount} balance for {booking.product.name} is overdue.\n{link}")
+                stats["balance_overdue"] += 1
+        elif info["status"] == "due" and now >= due_at - BALANCE_REMINDER_LEAD and _claim(
+            db, booking.id, "balance_reminder_sent_at", now,
+        ):
+            due = orders.payable(request, invoice)
+            pay = f" Pay here: {_pay_url(due)}" if due is not None else ""
+            notify_guest(
+                request, owner,
+                f"A reminder: your {amount} balance for {booking.product.name} is due by {when}.{pay}",
+                f"Your stay balance is due by {when}. Open your booking link to pay.",
+            )
+            stats["balance_reminders"] += 1
+
+
+def _cleaning_sweep(db: Session, now: dt.datetime, local: dt.datetime, today: dt.date, stats: dict[str, int]) -> None:
+    """After check-out time, create a cleaning task (and mark rooms dirty) for stays the front desk
+    didn't check out by hand. Front-desk check-ins are left to the manual check-out."""
+    from sqlalchemy import exists
+
+    from app.models.hotel_models import StayHousekeepingTask
+    from app.services import hotel
+
+    for booking, request, invoice in _candidates(
+        db, StayBooking.check_out <= today, StayBooking.check_out >= today - dt.timedelta(days=2),
+        StayBooking.checked_out_at.is_(None), StayBooking.checked_in_at.is_(None),
+        ~exists().where(StayHousekeepingTask.booking_id == StayBooking.id),
+    ):
+        if booking.overbooked_at is not None or stays.booking_state(booking, request, invoice, now) != "secured":
+            continue
+        if booking.check_out == today and local.strftime("%H:%M") < (booking.product.check_out_time or "12:00"):
+            continue
+        if hotel.ensure_cleaning_task(db, booking, now):
+            stats["cleaning_tasks"] += 1
 
 
 def _digest_once(owner_id: int, day: dt.date) -> bool:

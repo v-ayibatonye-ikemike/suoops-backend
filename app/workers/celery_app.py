@@ -114,6 +114,14 @@ def _create_celery() -> Celery:
                 "task": "storefront.order_reminders",
                 "schedule": crontab(minute=15),
             },
+            "appointment-reminders": {
+                "task": "bookings.appointment_reminders",
+                "schedule": crontab(minute="2,17,32,47"),
+            },
+            "daily-rebook-nudges": {
+                "task": "bookings.rebook_nudges",
+                "schedule": crontab(minute=0, hour=9),  # 09:00 UTC = 10:00 WAT
+            },
             "stays-automation": {
                 "task": "stays.automation",
                 "schedule": crontab(minute="*/15"),
@@ -125,6 +133,22 @@ def _create_celery() -> Celery:
             "stays-morning-summary": {
                 "task": "stays.morning_summary",
                 "schedule": crontab(minute=0, hour=6),  # 06:00 UTC = 07:00 WAT
+            },
+            "stays-nightly-report": {
+                "task": "stays.nightly_report",
+                "schedule": crontab(minute=0, hour=22),  # 22:00 UTC = 23:00 WAT
+            },
+            "ops-board-digest": {
+                "task": "ops.board_digest",
+                "schedule": crontab(minute=2, hour=6),  # 07:02 WAT
+            },
+            "ops-cod-summary": {
+                "task": "ops.cod_summary",
+                "schedule": crontab(minute=0, hour=18),  # 19:00 WAT
+            },
+            "ops-weekly-merchant-invoices": {
+                "task": "ops.weekly_merchant_invoices",
+                "schedule": crontab(minute=5, hour=7, day_of_week=1),  # Monday 08:05 WAT
             },
             "daily-financial-integrity": {
                 "task": "integrity.reconcile",

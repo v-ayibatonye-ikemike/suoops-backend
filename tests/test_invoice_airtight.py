@@ -97,7 +97,7 @@ def test_deposit_order_cannot_be_handed_over_before_the_balance_is_invoiced():
     deposit_paid = SimpleNamespace(status="paid")
     request = SimpleNamespace(
         status="invoiced", fulfilment_status=None, fulfilment_method="delivery",
-        deposit_amount=Decimal("5000"), balance_invoice=None,
+        deposit_amount=Decimal("5000"), balance_invoice=None, source="storefront", invoice_id=1,
     )
     assert storefront_orders.next_statuses(request, deposit_paid) == ["preparing"]
     request.balance_invoice = SimpleNamespace(status="pending")

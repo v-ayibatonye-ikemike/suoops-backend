@@ -31,6 +31,7 @@ def business_share_numbers(db: Session, owner_id: int, start: dt.datetime, end: 
     paid = (Invoice.status == "paid", Invoice.paid_at >= start, Invoice.paid_at < end)
     accepted = db.query(StorefrontRequest).filter(
         StorefrontRequest.user_id == owner_id, StorefrontRequest.status == "invoiced",
+        StorefrontRequest.source != "merchant",
         StorefrontRequest.created_at >= start, StorefrontRequest.created_at < end,
     )
     linked = db.query(StorefrontRequest.invoice_id).filter(
