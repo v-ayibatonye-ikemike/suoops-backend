@@ -152,6 +152,7 @@ def test_usage_reflects_records_and_team_members_see_owner_business(client, db_s
         "bank_details_set": True,
         "tax_profile_set": True,
         "team_members_count": 1,
+        "menu_tools": None,
     }
 
     # The stranger only sees their own single invoice.
@@ -174,3 +175,45 @@ def test_default_tax_profile_and_ticket_event(client, db_session):
     # A default (auto-created) tax profile does not count as filled in.
     assert body["tax_profile_set"] is False
     assert body["has_ticket_event"] is True
+
+
+def _as(client, user_id: int, method: str, path: str, **kwargs):
+    app.dependency_overrides[routes_auth.get_current_user_id] = lambda: user_id
+    try:
+        return getattr(client, method)(path, headers={"Authorization": "Bearer test"}, **kwargs)
+    finally:
+        app.dependency_overrides.pop(routes_auth.get_current_user_id, None)
+
+
+def test_quotes_flag_and_menu_tools_choices(client, db_session):
+    from app.models.job_models import Quote
+
+    owner = models.User(name="Tunde", email="menu-owner@example.com", business_niche="retail")
+    member = models.User(name="Helper", email="menu-member@example.com")
+    db_session.add_all([owner, member])
+    db_session.flush()
+    team = Team(name="Tunde team", admin_user_id=owner.id)
+    db_session.add(team)
+    db_session.flush()
+    db_session.add(TeamMember(user_id=member.id, team_id=team.id))
+    db_session.add(Quote(
+        user_id=owner.id, quote_number=1, customer_name="Buyer", total=Decimal("1000"), public_token="menu-quote",
+    ))
+    db_session.commit()
+
+    usage = _get_usage(client, owner.id).json()
+    assert usage["has_quotes"] is True and usage["menu_tools"] is None
+
+    path = "/users/me/menu-tools"
+    assert _as(client, owner.id, "put", path, json={"menu_tools": {"spa": True}}).status_code == 422
+    assert _as(client, member.id, "put", path, json={"menu_tools": {"quotes": True}}).status_code == 403
+
+    saved = _as(client, owner.id, "put", path, json={"menu_tools": {"job_cards": True, "board": False}})
+    assert saved.status_code == 200 and saved.json()["menu_tools"] == {"job_cards": True, "board": False}
+    assert _get_usage(client, member.id).json()["menu_tools"] == {"job_cards": True, "board": False}
+
+    assert _as(client, owner.id, "put", "/users/me/niche", json={"niche": "hotel"}).status_code == 200
+    assert _get_usage(client, owner.id).json()["menu_tools"] == {"job_cards": True, "board": False}
+
+    cleared = _as(client, owner.id, "put", path, json={"menu_tools": {}})
+    assert cleared.json()["menu_tools"] == {} and _get_usage(client, owner.id).json()["menu_tools"] is None

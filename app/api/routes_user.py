@@ -101,6 +101,9 @@ class FeatureUsageOut(BaseModel):
     )
     business_niche: str | None = Field(default=None, description="The business niche, if set.")
     business_niche_set: bool = Field(default=False, description="The owner confirmed the business niche.")
+    menu_tools: dict[str, bool] | None = Field(
+        default=None, description="Optional tools the owner turned on or off in the menu (others follow the niche).",
+    )
     has_bookable_services: bool = Field(description="At least one active service item customers can book.")
     has_rebook_nudges: bool = Field(
         default=False, description="At least one active service reminds customers to rebook after some weeks.",
@@ -318,10 +321,23 @@ class BusinessNicheOut(BaseModel):
 
 class BusinessNicheIn(BaseModel):
     niche: Literal[
-        "beauty", "food", "fashion", "photo_events", "stays", "events",
+        "beauty", "food", "fashion", "photo_events", "stays", "hotel", "events",
         "home_services", "laundry", "logistics", "retail", "other",
         "auto_repair", "device_repair", "shoes_leather",
     ]
+
+
+MenuTool = Literal["stays", "job_cards", "quotes", "board", "deliveries"]
+
+
+class MenuToolsIn(BaseModel):
+    menu_tools: dict[MenuTool, bool] = Field(
+        description="Only the tools the owner changed; tools left out follow the business niche.",
+    )
+
+
+class MenuToolsOut(BaseModel):
+    menu_tools: dict[str, bool] = Field(description="The owner's saved menu choices.")
 
 
 @router.get("/me/niche", response_model=BusinessNicheOut)
@@ -349,6 +365,20 @@ def set_business_niche(
     business_niche.set_niche(owner, body.niche)
     db.commit()
     return BusinessNicheOut(**business_niche.niche_out(db, owner))
+
+
+@router.put("/me/menu-tools", response_model=MenuToolsOut, dependencies=[Depends(require_admin_role)])
+@limiter.limit("30/minute")
+def set_menu_tools(
+    request: Request, body: MenuToolsIn, data_owner_id: DataOwnerDep, db: Annotated[Session, Depends(get_db)],
+) -> MenuToolsOut:
+    """Replace the business's own menu choices for optional tools (owner/admin only)."""
+    owner = db.get(models.User, data_owner_id)
+    if owner is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    owner.menu_tools = dict(body.menu_tools) or None
+    db.commit()
+    return MenuToolsOut(menu_tools=owner.menu_tools or {})
 
 
 @router.get("/me/features", response_model=FeatureAccessOut)
