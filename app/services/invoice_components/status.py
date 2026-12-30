@@ -281,6 +281,10 @@ class InvoiceStatusMixin:
 
         if status == "paid" and invoice.paid_at is None:
             invoice.paid_at = dt.datetime.now(dt.timezone.utc)
+        if status in {"paid", "cancelled"} and previous_status != status:
+            from app.services import repeat_orders
+
+            repeat_orders.on_invoice_status(self.db, invoice, status)
         if bitnob_credit_verified:
             from app.services.escrow_service import activate_escrow_on_payment
 

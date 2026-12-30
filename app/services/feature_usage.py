@@ -19,6 +19,7 @@ from app.models.inventory_models import Product
 from app.models.job_models import JobCard, Quote
 from app.models.models import Invoice, InvoicePayment, StorefrontRequest, StorefrontReview, User
 from app.models.ops_models import BoardCard, DeliveryCash, DispatchMerchant
+from app.models.repeat_models import RepeatOrder
 from app.models.stay_models import StayCalendarSource
 from app.models.tax_models import TaxProfile
 from app.models.team_models import Team, TeamMember
@@ -79,6 +80,12 @@ def get_feature_usage(db: Session, owner_id: int, viewer_id: int | None = None) 
                 Product, *active_product, Product.fulfilment_type == "service", Product.rebook_after_weeks.isnot(None),
             ).label("has_rebook_nudges"),
             _exists(StayCalendarSource, StayCalendarSource.user_id == owner_id).label("has_calendar_sync"),
+            _exists(
+                Product, *active_product,
+                or_(Product.option_groups.isnot(None), Product.checkout_questions.isnot(None)),
+            ).label("has_item_options"),
+            _exists(Product, *active_product, Product.allow_repeat.is_(True)).label("has_repeat_items"),
+            _exists(RepeatOrder, RepeatOrder.user_id == owner_id).label("has_repeat_orders"),
             _exists(StayRoom, StayRoom.user_id == owner_id, StayRoom.is_active.is_(True)).label("has_rooms"),
             _exists(StayGuestRegister, StayGuestRegister.user_id == owner_id).label("has_guest_register"),
             _exists(StayUnitSettings, StayUnitSettings.user_id == owner_id).label("has_stay_settings"),

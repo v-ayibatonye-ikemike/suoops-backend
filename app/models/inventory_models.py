@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     Enum,
@@ -188,6 +189,14 @@ class Product(Base):
         nullable=False,
     )
     storefront_bundle_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+    # Item options and checkout questions (see app/services/item_options.py). None = a plain item.
+    option_groups: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    checkout_questions: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    # Suggested deposit for manual requests, e.g. 60 for bakers. None = no suggestion.
+    deposit_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Buyers may ask for this item on a repeat schedule (daily, weekly, every 2 weeks, monthly).
+    allow_repeat: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false", nullable=False)
 
     # Opt-out of the storefront-wide social promotion opt-in (User.
     # social_promotion_opt_in) for this specific product — e.g. a business

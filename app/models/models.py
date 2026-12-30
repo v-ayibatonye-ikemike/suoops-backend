@@ -831,6 +831,7 @@ class StorefrontRequest(Base):
             "ix_storefront_request_bookings", "user_id", "needed_by",
             postgresql_where=text("duration_minutes IS NOT NULL"),
         ),
+        UniqueConstraint("repeat_order_id", "repeat_run_on", name="uq_storefront_request_repeat_run"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -889,6 +890,12 @@ class StorefrontRequest(Base):
     appt_reschedule_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
     rebook_nudge_sent_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True))
     rebook_opt_out: Mapped[bool] = mapped_column(default=False, server_default="false", nullable=False)
+
+    # Set when a repeat order created this request; one request per repeat per run date.
+    repeat_order_id: Mapped[int | None] = mapped_column(
+        ForeignKey("repeat_order.id", ondelete="SET NULL"), index=True,
+    )
+    repeat_run_on: Mapped[dt.date | None] = mapped_column(Date)
 
     invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[invoice_id])
     balance_invoice: Mapped[Invoice | None] = relationship("Invoice", foreign_keys=[balance_invoice_id])
@@ -1282,6 +1289,7 @@ from app.models import (  # noqa: E402,F401
     integrity_models,
     job_models,
     ops_models,
+    repeat_models,
     stay_models,
     ticket_models,
 )

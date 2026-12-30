@@ -17,3 +17,14 @@ def send_order_reminders() -> dict:
         stats = storefront_orders.send_reminders(db, dt.datetime.now(dt.UTC))
     logger.info("Storefront order reminders: %s", stats)
     return stats
+
+
+@celery_app.task(name="storefront.repeat_orders", soft_time_limit=300, time_limit=360)
+def run_repeat_orders() -> dict:
+    """Hourly: turn due repeat orders into new order requests (Lagos time, from 7am)."""
+    from app.services import repeat_orders
+
+    with session_scope() as db:
+        stats = repeat_orders.run_due(db)
+    logger.info("Repeat orders: %s", stats)
+    return stats

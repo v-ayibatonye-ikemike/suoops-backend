@@ -48,6 +48,8 @@ from app.api.routes_order_ops import public_router as order_ops_public_router
 from app.api.routes_order_ops import router as order_ops_router
 from app.api.routes_records import router as records_router
 from app.api.routes_referral import router as referral_router
+from app.api.routes_repeat_orders import public_router as repeat_orders_public_router
+from app.api.routes_repeat_orders import router as repeat_orders_router
 from app.api.routes_stays import public_router as stays_public_router
 from app.api.routes_stays import router as stays_router
 from app.api.routes_storefront import public_router as storefront_public_router
@@ -284,6 +286,8 @@ def create_app() -> FastAPI:
     app.include_router(storefront_public_router, prefix="/public", tags=["storefront"])
     app.include_router(order_ops_router, prefix="/inventory", tags=["orders"])
     app.include_router(order_ops_public_router, prefix="/public", tags=["orders"])
+    app.include_router(repeat_orders_router, prefix="/inventory", tags=["orders"])
+    app.include_router(repeat_orders_public_router, prefix="/public", tags=["orders"])
     app.include_router(appointments_router, prefix="/inventory", tags=["appointments"])
     app.include_router(appointments_public_router, prefix="/public", tags=["appointments"])
     app.include_router(ops_router)

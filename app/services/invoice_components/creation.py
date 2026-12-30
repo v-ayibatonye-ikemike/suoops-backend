@@ -352,6 +352,10 @@ class InvoiceCreationMixin:
             pending.status = "invoiced"
             pending.invoice = invoice
             pending.reference_photo = None
+            if pending.repeat_order_id is not None:
+                from app.services import repeat_orders
+
+                repeat_orders.on_request_invoiced(self.db, pending)
         invoice.source_message_key = source_message_key
         try:
             if invoice_type == "expense" and data.get("purchase_order_id") is not None:
@@ -655,12 +659,14 @@ def _request_invoice_terms(request: models.StorefrontRequest, data: dict, balanc
         return one_line(remaining, f"Balance for order #{request.id}", (
             f"Order total ₦{request.order_total:,.2f}. Deposit of ₦{request.deposit_amount:,.2f} received."
         ))
+    from app.services.item_options import carry_over
+
     lines = data.get("lines") or []
-    request.lines = [
+    request.lines = carry_over(request.lines, [
         {"description": line["description"], "quantity": line["quantity"],
          "unit_price": str(line["unit_price"]), "product_id": line.get("product_id")}
         for line in lines
-    ] or request.lines
+    ]) or request.lines
     if data.get("deposit_amount") is None:
         return data
     if data.get("discount_amount"):

@@ -61,7 +61,7 @@ from .morning_insights_tasks import (
     send_morning_insights,
 )
 from .ops_tasks import send_board_digests, send_cod_summaries, send_weekly_merchant_invoices
-from .order_tasks import send_order_reminders
+from .order_tasks import run_repeat_orders, send_order_reminders
 
 # Re-export all tasks for backward compatibility
 from .pdf_tasks import (
@@ -93,6 +93,7 @@ __all__ = [
     "send_admin_announcement",
     "reconcile_financial_integrity",
     "send_order_reminders",
+    "run_repeat_orders",
     "send_appointment_reminders",
     "send_rebook_nudges",
     "run_stay_automation",

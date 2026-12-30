@@ -359,6 +359,10 @@ def send_reminders(db, now: dt.datetime) -> dict[str, int]:
     ).limit(500).all():
         email, phones = row.customer_email, buyer_phones(row)
         close_request(row, "expired")
+        if row.repeat_order_id is not None:
+            from app.services import repeat_orders
+
+            repeat_orders.on_request_closed(db, row)
         notify_buyer(email, store_name(row.user_id),
                      f"{store_name(row.user_id)} didn't send an invoice in time, so this order request has expired. "
                      "You haven't been charged.", tracking_url(row.tracking_token), phones)

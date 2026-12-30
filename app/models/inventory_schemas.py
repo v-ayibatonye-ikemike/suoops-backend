@@ -7,10 +7,11 @@ Following the same patterns as schemas.py for consistency.
 from __future__ import annotations
 
 import datetime as dt
+import secrets
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 # ============================================================================
 # Product Category Schemas
@@ -91,7 +92,126 @@ class StayFieldsIn(BaseModel):
         return self
 
 
-class ProductCreate(StayFieldsIn):
+# ============================================================================
+# Item options and checkout questions
+# ============================================================================
+
+_OPTION_ID = r"^[A-Za-z0-9_-]{1,16}$"
+OPTION_FIELDS = ("option_groups", "checkout_questions", "deposit_percent", "allow_repeat")
+
+
+def _new_option_id() -> str:
+    return secrets.token_hex(4)
+
+
+class OptionChoiceIn(BaseModel):
+    """One choice in an option group, e.g. "8 inch" adding ₦5,000."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(None, pattern=_OPTION_ID)
+    name: str = Field(..., min_length=1, max_length=60)
+    price: Decimal = Field(Decimal("0"), ge=0, le=10_000_000, decimal_places=2)
+
+    @field_serializer("price")
+    def _price_str(self, value: Decimal) -> str:
+        return str(value)
+
+
+class OptionGroupIn(BaseModel):
+    """A set of choices like Size or Flavour. ``single`` = pick one, ``multi`` = pick several."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(None, pattern=_OPTION_ID)
+    name: str = Field(..., min_length=1, max_length=40)
+    type: Literal["single", "multi"] = "single"
+    required: bool = False
+    min: int | None = Field(None, ge=0, le=30)
+    max: int | None = Field(None, ge=1, le=30)
+    choices: list[OptionChoiceIn] = Field(..., min_length=1, max_length=30)
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.type == "single":
+            self.min = self.max = None
+        else:
+            if self.max is not None and self.max > len(self.choices):
+                self.max = len(self.choices)
+            if self.min is not None and self.max is not None and self.min > self.max:
+                raise ValueError(f"{self.name}: minimum picks can't be more than maximum picks.")
+            if self.min is not None and self.min > len(self.choices):
+                raise ValueError(f"{self.name}: minimum picks can't be more than the number of choices.")
+        names = [c.name.strip().lower() for c in self.choices]
+        if len(set(names)) != len(names):
+            raise ValueError(f"{self.name}: each choice needs a different name.")
+        seen: set[str] = set()
+        for choice in self.choices:
+            while not choice.id or choice.id in seen:
+                choice.id = _new_option_id()
+            seen.add(choice.id)
+        return self
+
+
+class CheckoutQuestionIn(BaseModel):
+    """Something the buyer fills in at checkout, e.g. "Inscription on cake"."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str | None = Field(None, pattern=_OPTION_ID)
+    label: str = Field(..., min_length=1, max_length=80)
+    type: Literal["text", "date", "choice", "photo"] = "text"
+    required: bool = False
+    # Answers for ``choice`` questions, e.g. ["Pickup", "Delivery"]; ignored for other types.
+    choices: list[str] | None = Field(None, max_length=20)
+
+    @model_validator(mode="after")
+    def _check_choices(self):
+        if self.type != "choice":
+            self.choices = None
+            return self
+        cleaned = [" ".join(c.split())[:60] for c in self.choices or [] if c and c.strip()]
+        if len(cleaned) < 2:
+            raise ValueError(f"{self.label}: add at least 2 answers to choose from.")
+        if len({c.lower() for c in cleaned}) != len(cleaned):
+            raise ValueError(f"{self.label}: each answer needs to be different.")
+        self.choices = cleaned
+        return self
+
+
+class ItemOptionsIn(BaseModel):
+    """Options, questions, deposit suggestion and repeat setting for an item; all optional."""
+
+    option_groups: list[OptionGroupIn] | None = Field(None, max_length=10)
+    checkout_questions: list[CheckoutQuestionIn] | None = Field(None, max_length=10)
+    # Suggested deposit for manual requests (10-90%), e.g. 60 for cakes.
+    deposit_percent: int | None = Field(None, ge=10, le=90)
+
+    @model_validator(mode="after")
+    def _ids(self):
+        seen: set[str] = set()
+        for group in self.option_groups or []:
+            while not group.id or group.id in seen:
+                group.id = _new_option_id()
+            seen.add(group.id)
+        if len({g.name.strip().lower() for g in self.option_groups or []}) != len(self.option_groups or []):
+            raise ValueError("Each option needs a different name.")
+        photos = 0
+        for question in self.checkout_questions or []:
+            while not question.id or question.id in seen:
+                question.id = _new_option_id()
+            seen.add(question.id)
+            photos += question.type == "photo"
+        if photos > 1:
+            raise ValueError("Ask for at most one photo per item.")
+        if self.option_groups == []:
+            self.option_groups = None
+        if self.checkout_questions == []:
+            self.checkout_questions = None
+        return self
+
+
+class ProductCreate(ItemOptionsIn, StayFieldsIn):
     """Schema for creating a product."""
 
     # Optional — auto-generated from the name when blank, so non-technical users
@@ -126,9 +246,11 @@ class ProductCreate(StayFieldsIn):
     storefront_featured: bool = False
     storefront_discount_percent: int = 0
     storefront_bundle_label: str | None = None
+    # Buyers may choose to repeat this order weekly, every 2 weeks or monthly.
+    allow_repeat: bool = False
 
 
-class ProductUpdate(StayFieldsIn):
+class ProductUpdate(ItemOptionsIn, StayFieldsIn):
     """Schema for updating a product."""
 
     sku: str | None = Field(None, min_length=1, max_length=50)
@@ -156,6 +278,7 @@ class ProductUpdate(StayFieldsIn):
     image_url: str | None = None
     # Opt out of the storefront-wide social promotion opt-in for this one item.
     exclude_from_social: bool | None = None
+    allow_repeat: bool | None = None
 
 
 class ProductOut(BaseModel):
@@ -199,6 +322,11 @@ class ProductOut(BaseModel):
     house_rules: str | None = None
     stay_address: str | None = None
     stay_directions: str | None = None
+    # Item options (see ItemOptionsIn); None for plain items.
+    option_groups: list[dict] | None = None
+    checkout_questions: list[dict] | None = None
+    deposit_percent: int | None = None
+    allow_repeat: bool = False
 
     image_url: str | None = None
 
