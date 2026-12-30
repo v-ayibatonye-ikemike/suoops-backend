@@ -79,12 +79,6 @@ class LogOrderIn(BaseModel):
             raise ValueError("A stay is booked by check-in and check-out dates, not a time.")
         if self.check_in is None and (self.guests is not None or self.confirmed):
             raise ValueError("Guests and confirmation are only for stays.")
-        # A stay is secured by its paid invoice, never by the seller's say-so.
-        if self.confirmed:
-            raise ValueError(
-                "Send the guest an invoice. The booking is secured and the check-in pack goes out once it's paid "
-                "(mark it paid if they've already transferred)."
-            )
         if self.fulfilment_method != "delivery":
             if self.pickup_address or self.rider_name or self.rider_phone:
                 raise ValueError("Pickup address and rider details are only for deliveries.")
@@ -202,6 +196,11 @@ def log_order(
     if stay_quote:
         from app.services import stays
 
+        if payload.confirmed:
+            # This path creates no invoice, so it can't secure a stay: only a paid invoice does.
+            db.rollback()
+            raise HTTPException(422, "Send the guest an invoice. The booking is secured and the check-in pack "
+                                     "goes out once it's paid (mark it paid if they've already transferred).")
         db.flush()
         try:
             booking, _ = stays.reserve(
