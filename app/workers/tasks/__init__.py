@@ -55,6 +55,7 @@ from .messaging_tasks import (
     send_customer_payment_reminders,
     send_daily_summaries,
     send_overdue_reminders,
+    send_weekly_recaps,
     sync_provider_status,
 )
 from .morning_insights_tasks import (
@@ -114,6 +115,7 @@ __all__ = [
     "send_overdue_reminders",
     "send_customer_payment_reminders",
     "send_daily_summaries",
+    "send_weekly_recaps",
     "sync_provider_status",
     "ocr_parse_image",
     # Tax tasks

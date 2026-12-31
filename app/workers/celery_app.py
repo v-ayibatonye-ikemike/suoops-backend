@@ -187,9 +187,11 @@ def _create_celery() -> Celery:
                 "task": "growth.send_aggregate_unpaid_alerts",
                 "schedule": crontab(minute=0, hour=8, day_of_week="1,4"),  # Mon+Thu 08:00 UTC = 09:00 WAT
             },
-            "weekly-free-user-summary": {
-                "task": "growth.send_weekly_free_summary",
-                "schedule": crontab(minute=0, hour=8, day_of_week=1),  # Mon 08:00 UTC = 09:00 WAT
+            # Replaces the old "weekly-free-user-summary": every owner without an evening
+            # recap that week gets this one instead, so nobody receives both.
+            "weekly-business-recap": {
+                "task": "summary.send_weekly_recaps",
+                "schedule": crontab(minute=0, hour=7, day_of_week=1),  # Mon 07:00 UTC = 08:00 WAT
             },
             "daily-payment-upsells": {
                 "task": "growth.send_payment_upsells",

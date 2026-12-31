@@ -3833,6 +3833,7 @@ ALLOWED_TASKS = {
     "welcome": "welcome.broadcast_welcome",
     "engagement": "engagement.send_lifecycle_emails",
     "daily_summary": "summary.send_daily_summaries",
+    "weekly_recap": "summary.send_weekly_recaps",
     "overdue_reminders": "maintenance.send_overdue_reminders",
     "customer_reminders": "reminders.send_customer_payment_reminders",
     "mark_paid_nudges": "reminders.send_mark_paid_nudges",

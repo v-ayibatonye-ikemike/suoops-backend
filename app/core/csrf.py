@@ -53,6 +53,7 @@ EXEMPT_PATHS = {
     "/public/repeats/",  # Buyer's repeat-order link: token in the URL, buyers have no session
     "/public/expense-confirmations/",  # Single-use supplier email token; no account session
     "/public/quotes/",  # Customer approve/decline by unguessable quote token; no session
+    "/public/email/",  # Signed unsubscribe links (incl. RFC 8058 one-click POST from mail providers); no session
     "/referrals/",  # Public referral code validation (pre-signup, no session)
     "/support/",  # Public contact form
     "/admin/",  # Admin endpoints use JWT Bearer auth, not session cookies

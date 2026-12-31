@@ -404,6 +404,11 @@ class User(Base):
     # Owner's own menu choices for optional tools ({"quotes": true, "board": false}); only explicit
     # changes are stored so the niche keeps supplying the defaults.
     menu_tools: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # Evening recap (and the Monday catch-up for weeks without one). Only sent when something
+    # happened or needs the owner; the last-sent stamps keep reruns idempotent.
+    daily_summary_email_enabled: Mapped[bool] = mapped_column(default=True, server_default="true", nullable=False)
+    recap_last_daily_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recap_last_weekly_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     bank_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     account_number: Mapped[str | None] = mapped_column(String(20), nullable=True)
     account_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
