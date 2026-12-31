@@ -49,6 +49,13 @@ class SignupStart(BaseModel):
     device_fingerprint: str | None = Field(
         None, max_length=64, description="Client-generated device fingerprint (anti-fraud; hashed on the client)"
     )
+    # Campaign tags from the landing URL. Optional and lenient: over-long values are
+    # truncated and unsafe characters stripped when stored, never rejected.
+    utm_source: str | None = Field(None, max_length=500)
+    utm_medium: str | None = Field(None, max_length=500)
+    utm_campaign: str | None = Field(None, max_length=500)
+    utm_content: str | None = Field(None, max_length=500)
+    utm_term: str | None = Field(None, max_length=500)
 
     @field_validator("email")
     @classmethod

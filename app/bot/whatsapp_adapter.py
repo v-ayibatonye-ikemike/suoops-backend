@@ -1323,8 +1323,8 @@ class WhatsAppHandler:
             self.client.send_text(
                 sender,
                 "🛒 *Set up your storefront* · Preview. Full rollout planned for January 2027.\n\n"
-                "Let customers browse your products, order, and pay you online "
-                "(you keep 97%, no upfront cost).\n\n"
+                "Let customers browse your products, order, and pay you online. "
+                "Customers pay a small fee at checkout — you keep your full price, nothing upfront.\n\n"
                 "Enable it here: suoops.com/dashboard/settings",
             )
 

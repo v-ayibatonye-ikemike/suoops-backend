@@ -1,8 +1,8 @@
 """Coverage tests for app/workers/tasks/engagement_tasks.py.
 
 Exercises lifecycle engagement email logic: the main scheduled task plus the
-individual helper functions (_send_activation, _send_monetization,
-_send_zero_invoice_nudge, _send_wa_template, _process_user).
+individual helpers (_send_monetization, _send_wa_template), the elapsed-time
+new-business steps, celebrations, store-share and win-back.
 
 All email/WhatsApp I/O is mocked. Real Jinja templates on disk are rendered.
 """
@@ -17,7 +17,6 @@ import pytest
 
 from app.core.config import settings
 from app.models import models
-from app.models.models import SubscriptionPlan
 from app.workers.tasks import engagement_tasks as et
 
 _counter = itertools.count(1)
@@ -175,62 +174,6 @@ def test_send_wa_template_exception(db_session, monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# _send_activation
-# ─────────────────────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize("day", [0, 1, 3])
-def test_send_activation_days(db_session, monkeypatch, day):
-    u = _make_user(db_session, phone=None)  # no phone -> skip WA branch
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._send_activation(db_session, u, "Jane", day, stats)
-    db_session.commit()
-    assert stats["activation_sent"] == 1
-
-
-def test_send_activation_unknown_day(db_session):
-    u = _make_user(db_session)
-    stats = _new_stats()
-    et._send_activation(db_session, u, "Jane", 5, stats)
-    assert stats["skipped"] == 1
-
-
-def test_send_activation_already_sent(db_session, monkeypatch):
-    u = _make_user(db_session, phone=None)
-    et._record_sent(db_session, u.id, et.EMAIL_WELCOME_FIRST_INVOICE)
-    db_session.commit()
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._send_activation(db_session, u, "Jane", 0, stats)
-    assert stats["skipped"] == 1
-
-
-def test_send_activation_email_fails(db_session, monkeypatch):
-    u = _make_user(db_session, phone=None)
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: False)
-    stats = _new_stats()
-    et._send_activation(db_session, u, "Jane", 0, stats)
-    assert stats["failed"] == 1
-
-
-def test_send_activation_with_phone_does_not_acquire_whatsapp(db_session, monkeypatch):
-    u = _make_user(db_session, phone="+2348090001111")
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_ACTIVATION_WELCOME", "act_welcome")
-
-    def fail():
-        raise AssertionError("activation email must not acquire a WhatsApp client")
-
-    monkeypatch.setattr("app.core.whatsapp.get_whatsapp_client", fail)
-    stats = _new_stats()
-    et._send_activation(db_session, u, "Jane", 0, stats)
-    db_session.commit()
-    assert stats["activation_sent"] == 1
-    assert stats["whatsapp_sent"] == 0
-
-
-# ─────────────────────────────────────────────────────────────────────
 # _send_monetization
 # ─────────────────────────────────────────────────────────────────────
 
@@ -307,291 +250,402 @@ def test_send_monetization_no_duplicate_whatsapp_low(db_session, monkeypatch):
 
 
 # ─────────────────────────────────────────────────────────────────────
-# _send_zero_invoice_nudge
+# Elapsed-time step selection
 # ─────────────────────────────────────────────────────────────────────
 
-
-@pytest.mark.parametrize("day", [7, 14])
-def test_send_zero_invoice_nudge_email(db_session, monkeypatch, day):
-    u = _make_user(db_session, phone=None)
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._send_zero_invoice_nudge(db_session, u, "Jane", day, stats)
-    db_session.commit()
-    assert stats["activation_sent"] == 1
+H = dt.timedelta(hours=1)
 
 
-def test_send_zero_invoice_nudge_unknown_day(db_session):
-    u = _make_user(db_session)
-    stats = _new_stats()
-    et._send_zero_invoice_nudge(db_session, u, "Jane", 3, stats)
-    assert stats["skipped"] == 1
+@pytest.mark.parametrize(
+    ("age_h", "verified", "activated", "sent", "expected"),
+    [
+        (2, True, False, set(), None),  # the instant welcome covers the first day
+        (2, False, False, set(), None),
+        (21, False, False, set(), et.STEP_VERIFY_PHONE),
+        (21, False, False, {et.STEP_VERIFY_PHONE}, None),  # verify nudge at most once
+        (30, False, False, {et.STEP_VERIFY_PHONE}, None),  # unverified: no marketing nudges
+        (23, True, False, set(), None),
+        (24, True, False, set(), et.STEP_FIRST_ORDER),
+        (71, True, False, set(), et.STEP_FIRST_ORDER),
+        (30, True, True, set(), None),  # activated: no nudges
+        (80, True, False, set(), et.EMAIL_DAILY_HABIT),
+        (7 * 24, True, False, set(), et.EMAIL_NUDGE_DAY7),
+        (7 * 24, True, False, {et.EMAIL_NUDGE_DAY7}, None),
+        (15 * 24, True, False, set(), et.EMAIL_NUDGE_DAY14),
+        (18 * 24, True, False, set(), None),
+    ],
+)
+def test_due_step_uses_elapsed_hours(age_h, verified, activated, sent, expected):
+    step = et.due_step(age_h * H, phone_verified=verified, activated=activated, sent=sent)
+    assert (step.key if step else None) == expected
 
 
-def test_send_zero_invoice_nudge_already_sent(db_session, monkeypatch):
-    u = _make_user(db_session, phone=None)
-    et._record_sent(db_session, u.id, et.EMAIL_NUDGE_DAY7)
-    db_session.commit()
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._send_zero_invoice_nudge(db_session, u, "Jane", 7, stats)
-    assert stats["skipped"] == 1
+@pytest.mark.parametrize("signup_minute", range(0, 24 * 60, 37))
+def test_every_step_window_has_lagos_daytime_runs(signup_minute):
+    """Whatever the signup time, each step's window contains an hourly run inside 08:00-20:00 WAT."""
+    from app.services.lifecycle_messages import in_send_window
+
+    signup = dt.datetime(2026, 3, 2, tzinfo=dt.timezone.utc) + dt.timedelta(minutes=signup_minute)
+    for step in et.NEW_USER_STEPS:
+        run = (signup + step.start).replace(minute=5, second=0, microsecond=0)
+        runs = []
+        while run < signup + step.end:
+            if run >= signup + step.start:
+                runs.append(run)
+            run += H
+        assert any(in_send_window(r) for r in runs), step.key
 
 
-def test_send_zero_invoice_nudge_has_no_whatsapp_window_fallback(db_session, monkeypatch):
-    u = _make_user(db_session, email=None, phone="+2348090004444")
-    monkeypatch.setattr("app.bot.conversation_window.is_window_open", lambda phone: True)
-    _patch_wa(monkeypatch, ok=True)
-    stats = _new_stats()
-    et._send_zero_invoice_nudge(db_session, u, "Jane", 7, stats)
-    db_session.commit()
-    assert stats["activation_sent"] == 0
-    assert stats["whatsapp_sent"] == 0
-    assert stats["failed"] == 1
+def _sweep(monkeypatch):
+    monkeypatch.setattr(et, "in_send_window", lambda now: True)
+    return et.send_engagement_emails()
 
 
-def test_send_zero_invoice_nudge_has_no_whatsapp_template_fallback(db_session, monkeypatch):
-    u = _make_user(db_session, email=None, phone="+2348090005555")
-    monkeypatch.setattr("app.bot.conversation_window.is_window_open", lambda phone: False)
-    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_WIN_BACK", "winback")
-    _patch_wa(monkeypatch, ok=True)
-    stats = _new_stats()
-    et._send_zero_invoice_nudge(db_session, u, "Jane", 7, stats)
-    db_session.commit()
-    assert stats["activation_sent"] == 0
-    assert stats["whatsapp_sent"] == 0
-    assert stats["failed"] == 1
+def _emails(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        "app.utils.smtp.send_email_with_fallback",
+        lambda to, subject, html, plain, **kw: sent.append((to, subject, plain)) or True,
+    )
+    return sent
 
 
-def test_send_zero_invoice_nudge_all_fail(db_session, monkeypatch):
-    # No email, no phone -> failed
-    u = _make_user(db_session, email=None, phone=None)
-    stats = _new_stats()
-    et._send_zero_invoice_nudge(db_session, u, "Jane", 7, stats)
-    assert stats["failed"] == 1
+def test_sweep_outside_lagos_daytime_sends_nothing(db_session, monkeypatch):
+    sent = _emails(monkeypatch)
+    _make_user(db_session, phone_verified=True, created_at=_now() - 30 * H)
+    monkeypatch.setattr(et, "in_send_window", lambda now: False)
+
+    result = et.send_engagement_emails()
+
+    assert result["outside_send_window"] is True
+    assert sent == []
 
 
-# ─────────────────────────────────────────────────────────────────────
-# _process_user branch dispatch
-# ─────────────────────────────────────────────────────────────────────
-
-
-def test_process_user_activation_day0(db_session, monkeypatch):
-    now = _now()
-    u = _make_user(db_session, phone=None, created_at=now)
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    db_session.commit()
-    assert stats["activation_sent"] == 1
-
-
-def test_process_user_day1_skipped(db_session, monkeypatch):
-    now = _now()
-    u = _make_user(db_session, phone=None, created_at=now - dt.timedelta(days=1))
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    assert stats["skipped"] == 1
-
-
-def test_process_user_day0_instant_welcome_skipped(db_session, monkeypatch):
-    now = _now()
-    u = _make_user(db_session, phone=None, created_at=now)
+def test_sweep_never_sends_a_second_welcome(db_session, monkeypatch):
+    sent = _emails(monkeypatch)
+    u = _make_user(db_session, phone_verified=True, created_at=_now() - 2 * H)
     et._record_sent(db_session, u.id, "instant_welcome")
     db_session.commit()
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    assert stats["skipped"] == 1
+
+    result = _sweep(monkeypatch)
+
+    assert result["activation_sent"] == 0
+    assert sent == []
 
 
-def test_process_user_day7_nudge(db_session, monkeypatch):
-    now = _now()
-    u = _make_user(db_session, phone=None, created_at=now - dt.timedelta(days=7))
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
+def test_sweep_sends_first_order_tips_once(db_session, monkeypatch):
+    sent = _emails(monkeypatch)
+    u = _make_user(db_session, phone_verified=True, business_niche="beauty", created_at=_now() - 30 * H)
+
+    first = _sweep(monkeypatch)
+    second = _sweep(monkeypatch)
+
+    assert first["activation_sent"] == 1 and second["activation_sent"] == 0
+    assert len(sent) == 1
+    assert et._was_sent(db_session, u.id, et.STEP_FIRST_ORDER)
+    assert "beauty" in sent[0][1].lower() or "booking" in sent[0][2].lower()
+
+
+def test_sweep_unverified_user_gets_only_verify_nudge(db_session, monkeypatch):
+    sent = _emails(monkeypatch)
+    u = _make_user(db_session, phone=None, phone_verified=False, created_at=_now() - 30 * H)
+
+    result = _sweep(monkeypatch)
+
+    assert result["phone_nudge_sent"] == 1 and result["activation_sent"] == 0
+    assert et._was_sent(db_session, u.id, et.STEP_VERIFY_PHONE)
+    assert len(sent) == 1
+
+
+def test_sweep_respects_min_gap_and_opt_out(db_session, monkeypatch):
+    from app.models.retention_models import MerchantLifecycle
+
+    sent = _emails(monkeypatch)
+    recent = _make_user(db_session, phone_verified=True, created_at=_now() - 8 * 24 * H)
+    db_session.add(models.UserEmailLog(user_id=recent.id, email_type="other", sent_at=_now() - 2 * H))
+    opted_out = _make_user(db_session, phone_verified=True, created_at=_now() - 8 * 24 * H)
+    db_session.add(MerchantLifecycle(user_id=opted_out.id, email_opted_out=True, state_since=models.utcnow()))
     db_session.commit()
-    assert stats["activation_sent"] == 1
+
+    _sweep(monkeypatch)
+
+    assert sent == []
 
 
-def test_process_user_day14_nudge(db_session, monkeypatch):
-    now = _now()
-    u = _make_user(db_session, phone=None, created_at=now - dt.timedelta(days=14))
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    db_session.commit()
-    assert stats["activation_sent"] == 1
-
-
-def test_process_user_first_invoice_uses_email_not_whatsapp(db_session, monkeypatch):
-    now = _now()
-    u = _make_user(
-        db_session,
-        phone="+2348090006666",
-        plan=SubscriptionPlan.PRO,
-        created_at=now - dt.timedelta(days=30),
-    )
-    cust = _make_customer(db_session)
-    _make_invoice(db_session, u, cust, created_at=now - dt.timedelta(days=1))
-    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_FIRST_INVOICE", "first_inv")
+def test_day7_whatsapp_skipped_without_template_or_window(db_session, monkeypatch):
+    _emails(monkeypatch)
     _patch_wa(monkeypatch, ok=True)
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    db_session.commit()
-    assert stats["whatsapp_sent"] == 0
-    assert stats.get("emails_sent", 0) == 1
+    u = _make_user(db_session, phone_verified=True, created_at=_now() - 8 * 24 * H)
+
+    result = _sweep(monkeypatch)
+
+    assert result["activation_sent"] == 1 and result["whatsapp_sent"] == 0
+    assert not et._was_sent(db_session, u.id, f"wa_{et.EMAIL_NUDGE_DAY7}")
 
 
-def test_process_user_first_invoice_email_fallback(db_session, monkeypatch):
-    # PRO user, one invoice, WA unavailable (no template) -> email fallback
-    now = _now()
-    u = _make_user(
-        db_session,
-        phone=None,
-        plan=SubscriptionPlan.PRO,
-        created_at=now - dt.timedelta(days=30),
-    )
-    cust = _make_customer(db_session)
-    _make_invoice(db_session, u, cust, created_at=now - dt.timedelta(days=1))
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    db_session.commit()
-    assert stats.get("emails_sent", 0) == 1
-
-
-def test_process_user_monetization(db_session, monkeypatch):
-    # FREE user with invoices + empty wallet -> monetization send + return
-    now = _now()
-    u = _make_user(
-        db_session,
-        phone=None,
-        plan=SubscriptionPlan.FREE,
-        wallet_balance_kobo=0,
-        created_at=now - dt.timedelta(days=30),
-    )
-    cust = _make_customer(db_session)
-    _make_invoice(db_session, u, cust)
-    # mark first-invoice WA already handled so we go straight to monetization
-    et._record_sent(db_session, u.id, "wa_first_invoice")
-    db_session.commit()
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    db_session.commit()
-    assert stats["monetization_sent"] == 1
-
-
-def test_process_user_tips_disabled_skip(db_session, monkeypatch):
-    # FREE user with invoices, high wallet, already monetized -> tips-disabled skip
-    now = _now()
-    u = _make_user(
-        db_session,
-        phone=None,
-        plan=SubscriptionPlan.FREE,
-        wallet_balance_kobo=500000,
-        created_at=now - dt.timedelta(days=40),
-    )
-    cust = _make_customer(db_session)
-    _make_invoice(db_session, u, cust)
-    et._record_sent(db_session, u.id, "wa_first_invoice")
-    et._record_sent(db_session, u.id, et.EMAIL_3_INVOICES_SENT)
-    db_session.commit()
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    assert stats["skipped"] >= 1
-
-
-def test_process_user_winback_does_not_use_whatsapp(db_session, monkeypatch):
-    now = _now()
-    u = _make_user(
-        db_session,
-        phone="+2348090008888",
-        plan=SubscriptionPlan.PRO,
-        created_at=now - dt.timedelta(days=60),
-    )
-    cust = _make_customer(db_session)
-    _make_invoice(db_session, u, cust, created_at=now - dt.timedelta(days=10))
-    et._record_sent(db_session, u.id, "wa_first_invoice")
-    db_session.commit()
-    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_WIN_BACK", "winback")
+def test_day7_whatsapp_uses_approved_template(db_session, monkeypatch):
+    _emails(monkeypatch)
     _patch_wa(monkeypatch, ok=True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    db_session.commit()
-    assert stats["whatsapp_sent"] == 0
-    assert stats["skipped"] >= 1
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_LIFECYCLE_NUDGE", "lifecycle_nudge")
+    u = _make_user(db_session, phone_verified=True, created_at=_now() - 8 * 24 * H)
+
+    result = _sweep(monkeypatch)
+
+    assert result["whatsapp_sent"] == 1
+    assert et._was_sent(db_session, u.id, f"wa_{et.EMAIL_NUDGE_DAY7}")
 
 
-def test_process_user_recent_pro_no_winback(db_session, monkeypatch):
-    # PRO user, recent invoice (<7 days) -> falls to final skip
-    now = _now()
-    u = _make_user(
-        db_session,
-        phone="+2348090009999",
-        plan=SubscriptionPlan.PRO,
-        created_at=now - dt.timedelta(days=60),
-    )
-    cust = _make_customer(db_session)
-    _make_invoice(db_session, u, cust, created_at=now - dt.timedelta(days=1))
-    et._record_sent(db_session, u.id, "wa_first_invoice")
-    db_session.commit()
-    _patch_wa(monkeypatch, ok=True)
-    stats = _new_stats()
-    et._process_user(db_session, u, now, stats)
-    assert stats["skipped"] >= 1
+def test_sweep_isolates_user_errors(db_session, monkeypatch):
+    _make_user(db_session, phone_verified=True, created_at=_now() - 30 * H)
 
-
-# ─────────────────────────────────────────────────────────────────────
-# send_engagement_emails (main scheduled task)
-# ─────────────────────────────────────────────────────────────────────
-
-
-def test_send_engagement_emails_empty(db_session, monkeypatch):
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    result = et.send_engagement_emails()
-    assert result["success"] is True
-
-
-def test_send_engagement_emails_mixed(db_session, monkeypatch):
-    now = _now()
-    # Day 0 activation user
-    _make_user(db_session, phone=None, created_at=now)
-    # FREE user with invoice + empty wallet (monetization)
-    u2 = _make_user(
-        db_session,
-        phone=None,
-        plan=SubscriptionPlan.FREE,
-        wallet_balance_kobo=0,
-        created_at=now - dt.timedelta(days=40),
-    )
-    cust = _make_customer(db_session)
-    _make_invoice(db_session, u2, cust)
-    et._record_sent(db_session, u2.id, "wa_first_invoice")
-    db_session.commit()
-
-    monkeypatch.setattr(et, "_send_smtp_email", lambda *a, **k: True)
-    _patch_wa(monkeypatch, ok=True)
-
-    result = et.send_engagement_emails()
-    assert result["success"] is True
-    assert result["activation_sent"] >= 1
-    assert result["monetization_sent"] >= 1
-
-
-def test_send_engagement_emails_handles_user_error(db_session, monkeypatch):
-    now = _now()
-    _make_user(db_session, phone=None, created_at=now)
-
-    def boom(db, user, now_, stats, invoice_count_map=None):
+    def boom(*a, **k):
         raise RuntimeError("processing error")
 
     monkeypatch.setattr(et, "_process_user", boom)
-    result = et.send_engagement_emails()
+    result = _sweep(monkeypatch)
     assert result["success"] is True
     assert result["failed"] == 1
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Celebrations
+# ─────────────────────────────────────────────────────────────────────
+
+
+def test_first_paid_celebration_includes_referral_ask_once(db_session, monkeypatch):
+    sent = _emails(monkeypatch)
+    u = _make_user(db_session, phone_verified=True)
+    cust = _make_customer(db_session)
+    _make_invoice(db_session, u, cust, status="paid", paid_at=_now() - H)
+
+    assert et._celebrate(db_session, u, et.CELEBRATE_FIRST_PAID, _now()) is True
+    assert et._celebrate(db_session, u, et.CELEBRATE_FIRST_PAID, _now()) is False
+    assert len(sent) == 1
+    assert "suoops.com/join/" in sent[0][2]
+    assert "₦250" in sent[0][2]
+
+
+def test_old_or_unreviewed_payments_are_not_celebrated(db_session, monkeypatch):
+    sent = _emails(monkeypatch)
+    old = _make_user(db_session)
+    cust = _make_customer(db_session)
+    long_ago = _now() - 10 * 24 * H
+    _make_invoice(db_session, old, cust, status="paid", paid_at=long_ago, created_at=long_ago)
+    held = _make_user(db_session)
+    _make_invoice(
+        db_session,
+        held,
+        cust,
+        status="paid",
+        paid_at=_now() - H,
+        payment_review_status="pending",
+        created_at=long_ago,
+    )
+
+    stats = _new_stats() | {"celebrations_sent": 0}
+    et._run_celebrations(db_session, _now(), stats)
+
+    assert stats["celebrations_sent"] == 0
+    assert sent == []
+
+
+def test_celebration_sweep_catches_first_store_order(db_session, monkeypatch):
+    sent = _emails(monkeypatch)
+    u = _make_user(db_session)
+    db_session.add(
+        models.StorefrontRequest(
+            user_id=u.id,
+            customer_name="Buyer",
+            customer_phone="+2348000000001",
+            amount=Decimal("500"),
+            lines=[],
+            status="pending",
+        )
+    )
+    db_session.commit()
+
+    stats = _new_stats() | {"celebrations_sent": 0}
+    et._run_celebrations(db_session, _now(), stats)
+
+    assert stats["celebrations_sent"] == 1
+    assert et._was_sent(db_session, u.id, et.CELEBRATE_FIRST_STORE_ORDER)
+    assert [to for to, _, _ in sent] == [u.email]
+
+
+def test_queue_celebration_swallows_broker_errors(monkeypatch):
+    def down(*a, **k):
+        raise ConnectionError("broker down")
+
+    monkeypatch.setattr(et.celebrate_milestone, "delay", down)
+    et.queue_celebration(1, et.CELEBRATE_FIRST_PAID)  # must not raise
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Store share + win-back
+# ─────────────────────────────────────────────────────────────────────
+
+
+def test_store_share_nudge_once_for_unshared_live_store(db_session, monkeypatch):
+    sent = _emails(monkeypatch)
+    u = _make_user(
+        db_session,
+        phone_verified=True,
+        storefront_enabled=True,
+        storefront_slug="ada-store",
+        created_at=_now() - 4 * 24 * H,
+    )
+    _make_user(  # has views from customers -> it was shared
+        db_session,
+        phone_verified=True,
+        storefront_enabled=True,
+        storefront_slug="busy-store",
+        storefront_views=50,
+        created_at=_now() - 4 * 24 * H,
+    )
+    for uid in (u.id,):
+        et._record_sent(db_session, uid, "instant_welcome")
+    db_session.query(models.UserEmailLog).update({"sent_at": _now() - 3 * 24 * H})
+    db_session.commit()
+
+    for _ in range(2):
+        stats = _new_stats() | {"store_share_sent": 0}
+        et._run_store_share(db_session, _now(), stats)
+
+    assert len(sent) == 1
+    assert "WhatsApp Status" in sent[0][2]
+    assert "/store/ada-store" in sent[0][2]
+
+
+@pytest.mark.parametrize(
+    ("signed_up_d", "activity_d", "winback_d", "expected"),
+    [
+        (20, None, None, False),  # too new
+        (40, None, None, True),
+        (40, 10, None, False),  # active recently
+        (90, 31, None, True),
+        (90, 31, 59, False),  # at most once per 60 days
+        (90, 31, 60, True),
+    ],
+)
+def test_winback_cadence(signed_up_d, activity_d, winback_d, expected):
+    now = _now()
+
+    def ago(days):
+        return None if days is None else now - dt.timedelta(days=days)
+
+    assert (
+        et.winback_due(
+            signed_up=ago(signed_up_d),
+            last_activity=ago(activity_d),
+            last_winback=ago(winback_d),
+            now=now,
+        )
+        is expected
+    )
+
+
+def test_winback_sends_once_and_skips_opted_out(db_session, monkeypatch):
+    from app.models.retention_models import MerchantLifecycle
+
+    monkeypatch.setattr(settings, "RETENTION_OUTREACH_ENABLED", False)
+    sent = _emails(monkeypatch)
+    dormant = _make_user(db_session, phone_verified=True, created_at=_now() - 45 * 24 * H)
+    opted_out = _make_user(db_session, phone_verified=True, created_at=_now() - 45 * 24 * H)
+    db_session.add(MerchantLifecycle(user_id=opted_out.id, email_opted_out=True, state_since=models.utcnow()))
+    db_session.commit()
+
+    for _ in range(2):
+        et._run_winback(db_session, _now(), _new_stats() | {"winback_sent": 0})
+
+    assert [to for to, _, _ in sent] == [dormant.email]
+
+
+def _make_staff(db, owner, **kw):
+    from app.models.team_models import Team, TeamMember
+
+    team = db.query(Team).filter_by(admin_user_id=owner.id).one_or_none()
+    if team is None:
+        team = Team(name=f"Team {owner.id}", admin_user_id=owner.id)
+        db.add(team)
+        db.flush()
+    staff = _make_user(db, **kw)
+    db.add(TeamMember(user_id=staff.id, team_id=team.id))
+    db.commit()
+    return staff
+
+
+def test_team_members_get_no_lifecycle_or_winback_emails(db_session, monkeypatch):
+    from app.services.lifecycle_messages import can_email
+
+    monkeypatch.setattr(settings, "RETENTION_OUTREACH_ENABLED", False)
+    sent = _emails(monkeypatch)
+    owner = _make_user(db_session, phone_verified=True, created_at=_now() - 60 * 24 * H)
+    new_staff = _make_staff(db_session, owner, phone_verified=False, created_at=_now() - 30 * H)
+    old_staff = _make_staff(db_session, owner, phone_verified=True, created_at=_now() - 45 * 24 * H)
+
+    _sweep(monkeypatch)
+    et._run_winback(db_session, _now(), _new_stats() | {"winback_sent": 0})
+
+    recipients = {to for to, _, _ in sent}
+    assert new_staff.email not in recipients and old_staff.email not in recipients
+    assert owner.email in recipients  # the owner is still reachable
+    assert not can_email(db_session, new_staff)
+
+
+@pytest.mark.parametrize("blocker", ["opted_out", "suppressed", "staff", "enrolled", "flagged"])
+def test_winback_blocked_businesses_cannot_starve_the_queue(db_session, monkeypatch, blocker):
+    from app.models.retention_models import (
+        MerchantLifecycle,
+        RetentionEnrollment,
+        RetentionExperiment,
+    )
+
+    monkeypatch.setattr(settings, "RETENTION_OUTREACH_ENABLED", False)
+    monkeypatch.setattr(et, "MAX_SENDS_PER_RUN", 2)
+    sent = _emails(monkeypatch)
+    old = _now() - 45 * 24 * H
+    owner = _make_user(db_session, phone_verified=True, created_at=old)
+    et._record_sent(db_session, owner.id, f"{et.WINBACK_PREFIX}earlier")  # owner already won back
+    db_session.commit()
+    experiment = None
+    if blocker == "enrolled":
+        from app.models.admin_models import AdminUser
+
+        admin = AdminUser(name="A", email=f"a{next(_counter)}@suoops.com", hashed_password="x")
+        db_session.add(admin)
+        db_session.flush()
+        experiment = RetentionExperiment(
+            id=900 + next(_counter),
+            created_at=_now(),
+            created_by=admin.id,
+            enabled=True,
+            started_at=_now(),
+            ends_at=_now() + 24 * H,
+        )
+        db_session.add(experiment)
+        db_session.flush()
+    blocked = []
+    for _ in range(3):  # lower ids than the eligible business, more than the per-run cap
+        if blocker == "staff":
+            user = _make_staff(db_session, owner, phone_verified=True, created_at=old)
+        else:
+            user = _make_user(db_session, phone_verified=True, created_at=old, flagged_for_review=blocker == "flagged")
+        if blocker == "opted_out":
+            db_session.add(MerchantLifecycle(user_id=user.id, email_opted_out=True, state_since=models.utcnow()))
+        elif blocker == "suppressed":
+            db_session.add(models.EmailSuppression(email=user.email, reason="bounce"))
+        elif blocker == "enrolled":
+            db_session.add(
+                RetentionEnrollment(
+                    user_id=user.id, experiment_id=experiment.id, arm="control", initial_state="dormant", baseline={}
+                )
+            )
+        blocked.append(user)
+    eligible = _make_user(db_session, phone_verified=True, created_at=old)
+    db_session.commit()
+
+    et._run_winback(db_session, _now(), _new_stats() | {"winback_sent": 0})
+
+    recipients = [to for to, _, _ in sent]
+    assert eligible.email in recipients
+    assert not {u.email for u in blocked} & set(recipients)

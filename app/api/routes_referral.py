@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from app.api.dependencies import CurrentUserDep, DbDep
 from app.api.rate_limit import limiter
 from app.services.referral_service import ReferralService
+from app.services.referral_share import build_referral_link
 
 router = APIRouter(prefix="/referrals", tags=["Referrals"])
 
@@ -116,7 +117,7 @@ def get_referral_code(
 
     return ReferralCodeResponse(
         code=referral_code.code,
-        referral_link=f"https://suoops.ng/register?ref={referral_code.code}",
+        referral_link=build_referral_link(referral_code.code),
         is_active=referral_code.is_active,
     )
 
@@ -413,7 +414,6 @@ def get_influencer_earnings(
         DEFAULT_FEE_SHARE_PCT,
         reward_amount_kobo,
     )
-    from app.services.referral_share import build_referral_link
 
     code_obj = db.execute(select(ReferralCode).where(ReferralCode.user_id == user_id)).scalar_one_or_none()
 

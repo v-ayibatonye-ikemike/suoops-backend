@@ -483,6 +483,18 @@ class InvoiceCreationMixin:
             )
             metrics.invoice_created()
 
+            from app.workers.tasks.engagement_tasks import (
+                CELEBRATE_FIRST_INVOICE,
+                CELEBRATE_FIRST_STORE_ORDER,
+                queue_celebration,
+            )
+
+            # Never raises; the task itself checks it really is the first one.
+            queue_celebration(
+                issuer_id,
+                CELEBRATE_FIRST_STORE_ORDER if invoice.channel == "storefront" else CELEBRATE_FIRST_INVOICE,
+            )
+
             # Once-a-day WhatsApp professionalism-score nudge for the business
             # owner when they create a manual invoice (deduped inside the task).
             # Skip storefront orders — those are placed by the customer.

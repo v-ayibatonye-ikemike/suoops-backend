@@ -17,6 +17,7 @@ from app.api.routes_admin_announcements import public_router as announcement_ima
 from app.api.routes_admin_announcements import router as admin_announcements_router
 from app.api.routes_admin_auth import router as admin_auth_router
 from app.api.routes_admin_concierge import router as admin_concierge_router
+from app.api.routes_admin_funnel import router as admin_funnel_router
 from app.api.routes_admin_integrity import router as admin_integrity_router
 from app.api.routes_admin_share import router as admin_share_router
 from app.api.routes_ai import router as ai_router
@@ -316,6 +317,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_share_router)
     app.include_router(admin_concierge_router)
     app.include_router(admin_announcements_router)
+    app.include_router(admin_funnel_router)
     app.include_router(announcement_images_router)
     app.include_router(health_router)
 

@@ -530,6 +530,15 @@ class User(Base):
     # Attribution: where the user came from (google_ads, instagram, whatsapp_ad,
     # social_media, referral, google_oauth, organic, etc.)
     signup_source: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
+    # Campaign tags from the signup link (?utm_source=...), cleaned and shortened.
+    utm_source: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    utm_medium: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    utm_campaign: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    utm_content: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    utm_term: Mapped[str | None] = mapped_column(String(100), nullable=True)
+
+    # Set once the owner finishes the dashboard onboarding steps (synced across devices).
+    onboarding_completed_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     @property
     def effective_plan(self) -> SubscriptionPlan:

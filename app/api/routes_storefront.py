@@ -1849,6 +1849,9 @@ def request_store_invoice(
             url, orders.buyer_phones(entry),
         )
     db.commit()
+    from app.workers.tasks.engagement_tasks import CELEBRATE_FIRST_STORE_ORDER, queue_celebration
+
+    background_tasks.add_task(queue_celebration, owner.id, CELEBRATE_FIRST_STORE_ORDER)
     return {"received": True, "tracking_url": url, **({"repeat_url": repeat_link} if repeat_link else {})}
 
 

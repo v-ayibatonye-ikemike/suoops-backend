@@ -48,7 +48,7 @@ def _invoice(db, user, *, status="paid"):
 
 def test_welcome_activation_uses_email_not_whatsapp(db_session, monkeypatch, forbid_whatsapp):
     user = _user(db_session)
-    monkeypatch.setattr(welcome_tasks, "_send_email", lambda *args, **kwargs: True)
+    monkeypatch.setattr("app.utils.smtp.send_email_with_fallback", lambda *args, **kwargs: True)
 
     result = welcome_tasks.send_instant_welcome(user.id)
 
@@ -56,13 +56,11 @@ def test_welcome_activation_uses_email_not_whatsapp(db_session, monkeypatch, for
 
 
 def test_engagement_activation_has_no_whatsapp_fallback(db_session, forbid_whatsapp):
+    """Without an approved template and outside the 24h window, lifecycle WhatsApp is skipped."""
     user = _user(db_session, email=None)
-    stats = {"activation_sent": 0, "whatsapp_sent": 0, "skipped": 0, "failed": 0}
 
-    engagement_tasks._send_zero_invoice_nudge(db_session, user, "Ada", 7, stats)
-
-    assert stats["whatsapp_sent"] == 0
-    assert stats["failed"] == 1
+    assert engagement_tasks._step_whatsapp(db_session, user, engagement_tasks.EMAIL_NUDGE_DAY7) is False
+    assert not engagement_tasks._was_sent(db_session, user.id, f"wa_{engagement_tasks.EMAIL_NUDGE_DAY7}")
 
 
 def test_growth_marketing_has_no_whatsapp_fallback(db_session, forbid_whatsapp):

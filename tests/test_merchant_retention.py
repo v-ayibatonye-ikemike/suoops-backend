@@ -586,10 +586,12 @@ def test_existing_engagement_job_suppresses_control_group(db_session, pilot, mon
     from app.workers.tasks import engagement_tasks
 
     uid = db_session.query(RetentionEnrollment).filter_by(arm="control").first().user_id
+    user = db_session.get(User, uid)
+    user.created_at, user.phone_verified = NOW - dt.timedelta(hours=30), False  # verify-phone step is due
     sender = Mock()
-    monkeypatch.setattr(engagement_tasks, "_send_smtp_email", sender)
+    monkeypatch.setattr(engagement_tasks, "deliver_email", sender)
     stats = {"skipped": 0}
-    engagement_tasks._process_user(db_session, db_session.get(User, uid), NOW, stats)
+    engagement_tasks._process_user(db_session, user, NOW, stats, sent={}, activated=True)
     assert stats["skipped"] == 1
     sender.assert_not_called()
 

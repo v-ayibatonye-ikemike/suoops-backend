@@ -31,6 +31,8 @@ class BaseAppSettings(BaseSettings):
     ZEPTOMAIL_API_URL: str = "https://api.zeptomail.com/v1.1/email"
     FROM_EMAIL: str | None = None
     SUPPORT_EMAIL: str = "support@suoops.com"
+    # Optional inbox for a short "new business signed up" alert. Unset = no alert.
+    ADMIN_SIGNUP_ALERT_EMAIL: str | None = None
 
     # SMTP Configuration (Generic - works with Brevo, SES, etc.)
     SMTP_HOST: str | None = None
@@ -79,6 +81,9 @@ class BaseAppSettings(BaseSettings):
     WHATSAPP_TEMPLATE_INVOICE_PACK_PROMO: str | None = None  # Wallet empty — top up prompt
     WHATSAPP_TEMPLATE_PRO_UPGRADE: str | None = None  # Invoice milestone nudge (all features free at 3%)
     WHATSAPP_TEMPLATE_WIN_BACK: str | None = None  # Inactive user re-engagement
+    # New-user nudge sent outside the 24h chat window (params: first name). Leave unset until
+    # Meta approves it; lifecycle WhatsApp then only goes out while the chat window is open.
+    WHATSAPP_TEMPLATE_LIFECYCLE_NUDGE: str | None = None
     RETENTION_OUTREACH_ENABLED: bool = False
     WHATSAPP_TEMPLATE_LOW_STOCK_ALERT: str | None = None  # Low inventory alert
     WHATSAPP_TEMPLATE_OVERDUE_REPORT: str | None = None  # Owner overdue summary
