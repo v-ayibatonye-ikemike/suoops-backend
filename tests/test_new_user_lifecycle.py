@@ -259,6 +259,8 @@ def test_funnel_counts_recent_cohort(client, db_session):
     _invoice(db_session, verified)
     _invoice(db_session, store, status="paid", paid_at=now)
     _invoice(db_session, store, invoice_type="expense", status="paid", paid_at=now)
+    # A manual payment still awaiting review is not a first payment (matches activation-state).
+    _invoice(db_session, verified, status="paid", paid_at=now, payment_review_status="pending")
     old = _user(db_session, created_at=now - dt.timedelta(days=90), utm_source=tag)
     _invoice(db_session, old, status="paid", paid_at=now)
     flagged = _user(db_session, flagged_for_review=True, utm_source=tag)
@@ -357,3 +359,17 @@ def test_admin_signup_alert_never_raises(db_session, monkeypatch):
     monkeypatch.setattr("app.utils.smtp.send_email_with_fallback", down)
     user = _user(db_session)
     assert admin_alert_tasks.notify_admin_new_signup(user.id)["sent"] is False
+
+
+def test_referral_code_link_points_at_live_signup_page(client, db_session):
+    from app.core.config import settings
+
+    user = _user(db_session)
+    app.dependency_overrides[routes_auth.get_current_user_id] = lambda: user.id
+    try:
+        body = client.get("/referrals/code").json()
+    finally:
+        app.dependency_overrides.pop(routes_auth.get_current_user_id, None)
+
+    assert body["referral_link"] == f"{settings.FRONTEND_URL.rstrip('/')}/register?ref={body['code']}"
+    assert "suoops.ng" not in body["referral_link"]

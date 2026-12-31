@@ -456,6 +456,26 @@ def retention_channel(db: Session, user: User, profile: MerchantLifecycle, facts
     return None
 
 
+def pilot_protected_ids(db: Session, now: dt.datetime):
+    """User-id subquery matching ``pilot_protected(..., respect_global_outreach=False)``.
+
+    Lets sweeps exclude protected businesses in SQL instead of selecting then skipping them.
+    """
+    revoked = db.query(MerchantLifecycle.user_id).filter(
+        or_(
+            MerchantLifecycle.email_opted_out.is_(True),
+            and_(MerchantLifecycle.consent_at.isnot(None), MerchantLifecycle.whatsapp_opted_in.is_(False)),
+        )
+    )
+    contacted = db.query(RetentionContact.user_id).filter(RetentionContact.created_at > now - dt.timedelta(days=7))
+    enrolled = (
+        db.query(RetentionEnrollment.user_id)
+        .join(RetentionExperiment, RetentionExperiment.id == RetentionEnrollment.experiment_id)
+        .filter(or_(RetentionExperiment.started_at.is_(None), RetentionExperiment.ends_at > now))
+    )
+    return revoked.union(contacted, enrolled)
+
+
 def pilot_protected(
     db: Session, user_id: int, now: dt.datetime | None = None, *, respect_global_outreach: bool = True,
 ) -> bool:

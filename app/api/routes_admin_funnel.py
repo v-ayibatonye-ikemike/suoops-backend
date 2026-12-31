@@ -70,7 +70,7 @@ def get_funnel(
     has_paid = exists().where(
         revenue,
         Invoice.status == "paid",
-        or_(Invoice.payment_review_status.is_(None), Invoice.payment_review_status != "rejected"),
+        or_(Invoice.payment_review_status.is_(None), Invoice.payment_review_status == "approved"),
     )
     is_team_member = exists().where(TeamMember.user_id == User.id)
     conditions = {

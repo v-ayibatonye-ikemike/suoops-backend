@@ -558,3 +558,94 @@ def test_winback_sends_once_and_skips_opted_out(db_session, monkeypatch):
         et._run_winback(db_session, _now(), _new_stats() | {"winback_sent": 0})
 
     assert [to for to, _, _ in sent] == [dormant.email]
+
+
+def _make_staff(db, owner, **kw):
+    from app.models.team_models import Team, TeamMember
+
+    team = db.query(Team).filter_by(admin_user_id=owner.id).one_or_none()
+    if team is None:
+        team = Team(name=f"Team {owner.id}", admin_user_id=owner.id)
+        db.add(team)
+        db.flush()
+    staff = _make_user(db, **kw)
+    db.add(TeamMember(user_id=staff.id, team_id=team.id))
+    db.commit()
+    return staff
+
+
+def test_team_members_get_no_lifecycle_or_winback_emails(db_session, monkeypatch):
+    from app.services.lifecycle_messages import can_email
+
+    monkeypatch.setattr(settings, "RETENTION_OUTREACH_ENABLED", False)
+    sent = _emails(monkeypatch)
+    owner = _make_user(db_session, phone_verified=True, created_at=_now() - 60 * 24 * H)
+    new_staff = _make_staff(db_session, owner, phone_verified=False, created_at=_now() - 30 * H)
+    old_staff = _make_staff(db_session, owner, phone_verified=True, created_at=_now() - 45 * 24 * H)
+
+    _sweep(monkeypatch)
+    et._run_winback(db_session, _now(), _new_stats() | {"winback_sent": 0})
+
+    recipients = {to for to, _, _ in sent}
+    assert new_staff.email not in recipients and old_staff.email not in recipients
+    assert owner.email in recipients  # the owner is still reachable
+    assert not can_email(db_session, new_staff)
+
+
+@pytest.mark.parametrize("blocker", ["opted_out", "suppressed", "staff", "enrolled", "flagged"])
+def test_winback_blocked_businesses_cannot_starve_the_queue(db_session, monkeypatch, blocker):
+    from app.models.retention_models import (
+        MerchantLifecycle,
+        RetentionEnrollment,
+        RetentionExperiment,
+    )
+
+    monkeypatch.setattr(settings, "RETENTION_OUTREACH_ENABLED", False)
+    monkeypatch.setattr(et, "MAX_SENDS_PER_RUN", 2)
+    sent = _emails(monkeypatch)
+    old = _now() - 45 * 24 * H
+    owner = _make_user(db_session, phone_verified=True, created_at=old)
+    et._record_sent(db_session, owner.id, f"{et.WINBACK_PREFIX}earlier")  # owner already won back
+    db_session.commit()
+    experiment = None
+    if blocker == "enrolled":
+        from app.models.admin_models import AdminUser
+
+        admin = AdminUser(name="A", email=f"a{next(_counter)}@suoops.com", hashed_password="x")
+        db_session.add(admin)
+        db_session.flush()
+        experiment = RetentionExperiment(
+            id=900 + next(_counter),
+            created_at=_now(),
+            created_by=admin.id,
+            enabled=True,
+            started_at=_now(),
+            ends_at=_now() + 24 * H,
+        )
+        db_session.add(experiment)
+        db_session.flush()
+    blocked = []
+    for _ in range(3):  # lower ids than the eligible business, more than the per-run cap
+        if blocker == "staff":
+            user = _make_staff(db_session, owner, phone_verified=True, created_at=old)
+        else:
+            user = _make_user(db_session, phone_verified=True, created_at=old, flagged_for_review=blocker == "flagged")
+        if blocker == "opted_out":
+            db_session.add(MerchantLifecycle(user_id=user.id, email_opted_out=True, state_since=models.utcnow()))
+        elif blocker == "suppressed":
+            db_session.add(models.EmailSuppression(email=user.email, reason="bounce"))
+        elif blocker == "enrolled":
+            db_session.add(
+                RetentionEnrollment(
+                    user_id=user.id, experiment_id=experiment.id, arm="control", initial_state="dormant", baseline={}
+                )
+            )
+        blocked.append(user)
+    eligible = _make_user(db_session, phone_verified=True, created_at=old)
+    db_session.commit()
+
+    et._run_winback(db_session, _now(), _new_stats() | {"winback_sent": 0})
+
+    recipients = [to for to, _, _ in sent]
+    assert eligible.email in recipients
+    assert not {u.email for u in blocked} & set(recipients)

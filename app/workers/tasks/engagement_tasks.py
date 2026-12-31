@@ -26,6 +26,7 @@ from app.core.config import settings
 from app.db.session import session_scope
 from app.services.lifecycle_messages import (
     LAGOS,
+    audience_filters,
     can_email,
     deliver_email,
     deliver_whatsapp,
@@ -33,7 +34,7 @@ from app.services.lifecycle_messages import (
     in_send_window,
     referral_link,
 )
-from app.services.merchant_retention import pilot_protected
+from app.services.merchant_retention import pilot_protected, pilot_protected_ids
 from app.utils.smtp import send_smtp_email as _send_smtp_email
 from app.workers.celery_app import celery_app
 
@@ -313,7 +314,7 @@ def _run_new_user_steps(db, now: datetime, stats: dict[str, int]) -> None:
         .filter(
             User.created_at >= now - NEW_USER_WINDOW,
             User.created_at <= now - NEW_USER_STEPS[0].start,
-            User.flagged_for_review.is_(False),
+            *audience_filters(db),
         )
         .order_by(User.id)
         .all()
@@ -515,7 +516,8 @@ def _run_celebrations(db, now: datetime, stats: dict[str, int]) -> None:
     }
     for kind, query in candidates.items():
         done = db.query(UserEmailLog.user_id).filter(UserEmailLog.email_type == kind)
-        user_ids = sorted({uid for (uid,) in query.all()} - {uid for (uid,) in done.all()})
+        eligible = db.query(User.id).filter(User.id.in_(query), User.id.notin_(done), *audience_filters(db))
+        user_ids = sorted(uid for (uid,) in eligible.all())
         for user_id in user_ids:
             if _total_sent(stats) >= MAX_SENDS_PER_RUN:
                 return
@@ -550,12 +552,13 @@ def _run_store_share(db, now: datetime, stats: dict[str, int]) -> None:
             User.storefront_slug.isnot(None),
             or_(User.store_status.is_(None), User.store_status == "active"),
             User.phone_verified.is_(True),
-            User.flagged_for_review.is_(False),
             User.created_at <= now - STORE_SHARE_AFTER,
             User.created_at >= now - STORE_SHARE_MAX_AGE,
             func.coalesce(User.storefront_views, 0) < STORE_SHARE_MAX_VIEWS,
             User.id.notin_(has_order),
             User.id.notin_(done),
+            User.id.notin_(pilot_protected_ids(db, now)),
+            *audience_filters(db),
         )
         .order_by(User.id)
         .all()
@@ -598,6 +601,8 @@ def winback_due(
 def _run_winback(db, now: datetime, stats: dict[str, int]) -> None:
     from app.models.models import Invoice, StorefrontRequest, User, UserEmailLog
 
+    if settings.RETENTION_OUTREACH_ENABLED:
+        return  # the retention pilot owns dormant-merchant outreach while it runs
     quiet_since = now - WINBACK_DORMANT
     recent_invoice = db.query(Invoice.issuer_id).filter(
         Invoice.invoice_type == "revenue",
@@ -613,12 +618,13 @@ def _run_winback(db, now: datetime, stats: dict[str, int]) -> None:
         db.query(User)
         .filter(
             User.created_at <= quiet_since,
-            User.email.isnot(None),
             User.phone_verified.is_(True),
-            User.flagged_for_review.is_(False),
             User.id.notin_(recent_invoice),
             User.id.notin_(recent_order),
             User.id.notin_(recent_winback),
+            # Filter blocked businesses here, not after a LIMIT, so they can't starve the queue.
+            User.id.notin_(pilot_protected_ids(db, now)),
+            *audience_filters(db),
         )
         .order_by(User.id)
         .limit(MAX_SENDS_PER_RUN)
@@ -656,7 +662,7 @@ def _run_monetization(db, now: datetime, stats: dict[str, int]) -> None:
     )
     if not counts:
         return
-    users = db.query(User).filter(User.id.in_(list(counts)), User.email.isnot(None)).order_by(User.id).all()
+    users = db.query(User).filter(User.id.in_(list(counts)), *audience_filters(db)).order_by(User.id).all()
     for user in users:
         try:
             if user.plan.value != "free" or not can_email(db, user) or pilot_protected(db, user.id, now):

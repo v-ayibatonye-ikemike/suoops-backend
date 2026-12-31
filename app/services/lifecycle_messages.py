@@ -20,13 +20,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from zoneinfo import ZoneInfo
 
 from app.core.config import settings
-from app.models.models import User, UserEmailLog
+from app.models.models import EmailSuppression, User, UserEmailLog
 from app.models.retention_models import MerchantLifecycle
+from app.models.team_models import TeamMember
 
 logger = logging.getLogger(__name__)
 
@@ -373,11 +375,28 @@ def email_opted_out(db: Session, user_id: int) -> bool:
     return bool(profile and profile.email_opted_out)
 
 
+def is_team_member(db: Session, user_id: int) -> bool:
+    """Staff logins belong to someone else's business; onboarding and nudges are for owners."""
+    return db.query(TeamMember.id).filter(TeamMember.user_id == user_id).first() is not None
+
+
 def can_email(db: Session, user: User) -> bool:
-    """Lifecycle emails only go to reachable, active businesses that haven't opted out."""
+    """Lifecycle emails only go to reachable, active business owners that haven't opted out."""
     if not user.email or user.flagged_for_review or user.store_status == "suspended":
         return False
-    return not email_opted_out(db, user.id)
+    return not email_opted_out(db, user.id) and not is_team_member(db, user.id)
+
+
+def audience_filters(db: Session) -> tuple:
+    """SQL twin of ``can_email`` so sweeps never select (and starve on) businesses they'd skip."""
+    return (
+        User.email.isnot(None),
+        User.flagged_for_review.is_(False),
+        or_(User.store_status.is_(None), User.store_status != "suspended"),
+        User.id.notin_(db.query(TeamMember.user_id)),
+        User.id.notin_(db.query(MerchantLifecycle.user_id).filter(MerchantLifecycle.email_opted_out.is_(True))),
+        func.lower(User.email).notin_(db.query(EmailSuppression.email)),
+    )
 
 
 def whatsapp_allowed(db: Session, user: User) -> bool:
