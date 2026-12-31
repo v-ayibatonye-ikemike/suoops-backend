@@ -1,7 +1,8 @@
 """Admin alerts: a short email to the team whenever a new business signs up.
 
 Queued from ``AuthService.complete_signup()`` after the account is committed, so it
-can never block or fail a signup. Sent only when ``ADMIN_SIGNUP_ALERT_EMAIL`` is set.
+can never block or fail a signup. Sent to ``ADMIN_SIGNUP_ALERT_EMAIL``
+(defaults to support@suoops.com; set it empty to disable).
 The message carries growth context only — never OTPs, bank details, phone numbers,
 or anything a support person shouldn't see in an inbox.
 """

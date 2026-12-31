@@ -32,7 +32,7 @@ class BaseAppSettings(BaseSettings):
     FROM_EMAIL: str | None = None
     SUPPORT_EMAIL: str = "support@suoops.com"
     # Optional inbox for a short "new business signed up" alert. Unset = no alert.
-    ADMIN_SIGNUP_ALERT_EMAIL: str | None = None
+    ADMIN_SIGNUP_ALERT_EMAIL: str | None = "support@suoops.com"
 
     # SMTP Configuration (Generic - works with Brevo, SES, etc.)
     SMTP_HOST: str | None = None
