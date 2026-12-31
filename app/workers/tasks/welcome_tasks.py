@@ -1,22 +1,13 @@
 """
 Instant Welcome Message Task.
 
-Fires immediately when a new user completes signup.
-Sends a short, warm welcome by email.
-
-This is distinct from the Day 0/1/3 activation sequence which runs
-on the daily Beat schedule. The instant welcome arrives within seconds
-of signup — no waiting until the next morning.
+Fires immediately when a new user completes signup. This is the ONLY welcome:
+the hourly lifecycle sweep (engagement_tasks) starts with later steps.
 """
 
 from __future__ import annotations
 
 import logging
-from email.mime.multipart import MIMEMultipart
-from email.mime.text import MIMEText
-from pathlib import Path
-
-from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from app.db.session import session_scope
 from app.workers.celery_app import celery_app
@@ -24,13 +15,6 @@ from app.workers.celery_app import celery_app
 logger = logging.getLogger(__name__)
 
 WELCOME_BROADCAST_LOG_TYPE = "welcome_broadcast_v1"
-
-# Jinja2 template setup
-_template_dir = Path(__file__).parent.parent.parent.parent / "templates" / "email"
-_jinja_env = Environment(
-    loader=FileSystemLoader(str(_template_dir)),
-    autoescape=select_autoescape(["html", "xml"]),
-)
 
 
 @celery_app.task(
@@ -42,91 +26,51 @@ _jinja_env = Environment(
     time_limit=90,
 )
 def send_instant_welcome(user_id: int, *, broadcast: bool = False) -> dict:
-    """Send an instant welcome message right after signup.
+    """Send THE welcome right after signup (the lifecycle sweep never sends another one).
 
-    Called asynchronously from ``AuthService.complete_signup()``
-    so the API response is not blocked.
-
-    Args:
-        user_id: The newly created user's ID.
+    Called asynchronously from ``AuthService.complete_signup()`` so the API response
+    is not blocked. Centred on the store link, with three tips for the business type.
+    Email always (unless opted out); WhatsApp only where policy allows (verified number
+    and an open chat window or the approved welcome template).
 
     Returns:
         dict with keys: email_sent, whatsapp_sent
     """
-    from app.models.models import User, UserEmailLog
+    from datetime import datetime, timezone
+
+    from app.core.config import settings
+    from app.models.models import User
+    from app.services import lifecycle_content
+    from app.services.lifecycle_messages import deliver_email, deliver_whatsapp, first_name, was_sent
 
     result = {"email_sent": False, "whatsapp_sent": False}
+    log_type = WELCOME_BROADCAST_LOG_TYPE if broadcast else "instant_welcome"
 
     with session_scope() as db:
         user = db.query(User).filter(User.id == user_id).one_or_none()
         if not user:
             logger.warning("Instant welcome: user %s not found", user_id)
             return result
-
-        name = user.name.split()[0] if user.name else "there"
-
-        log_type = WELCOME_BROADCAST_LOG_TYPE if broadcast else "instant_welcome"
-
-        # ── De-dup: don't re-send if task retries after success ──────
-        already = (
-            db.query(UserEmailLog.id)
-            .filter(
-                UserEmailLog.user_id == user_id,
-                UserEmailLog.email_type == log_type,
-            )
-            .first()
-        )
-        if already:
+        if was_sent(db, user_id, log_type):
             logger.info("Instant welcome already sent to user %s", user_id)
             return result
 
-        # ── 1. Email ─────────────────────────────────────────────────
-        if user.email:
-            try:
-                template = _jinja_env.get_template("instant_welcome.html")
-                html = template.render(
-                    name=name,
-                    dashboard_url="https://suoops.com/dashboard",
-                    whatsapp_number="+234 810 686 5807",
-                    whatsapp_url="https://wa.me/2348106865807?text=Hi",
-                )
-                plain = (
-                    f"Hi {name},\n\n"
-                    "I created SuoOps so you can send professional invoices, issue receipts "
-                    "and keep your business records together, even when you sell on WhatsApp.\n\n"
-                    "The simplest way to start:\n"
-                    "1. Complete your business profile and bank details:\n"
-                    "https://suoops.com/dashboard/settings#profile\n"
-                    "https://suoops.com/dashboard/settings#bank-details\n\n"
-                    "2. Create an invoice on WhatsApp:\n"
-                    "https://wa.me/2348106865807?text=Hi\n\n"
-                    "3. Already paid? Use Quick Sale to record the payment and issue a receipt.\n"
-                    "4. Review your invoices, expenses and reports:\n"
-                    "https://suoops.com/dashboard/invoices\n"
-                    "https://suoops.com/dashboard/expenses\n"
-                    "https://suoops.com/dashboard/analytics\n"
-                    "https://suoops.com/dashboard/tax\n\n"
-                    "Open your dashboard:\n"
-                    "https://suoops.com/dashboard\n\n"
-                    "Send 'Hi' to +234 810 686 5807 to create invoices and run everyday tasks by chat.\n\n"
-                    "Every feature is included. No plans or monthly fees — you only pay when you transact.\n\n"
-                    "Welcome aboard. I am glad you are here.\n\n"
-                    "Ayibatonye\n"
-                    "Founder & CEO, SuoOps"
-                )
-                result["email_sent"] = _send_email(
-                    user.email,
-                    "Welcome to SuoOps — Your Business, in One Place",
-                    html,
-                    plain,
-                )
-            except Exception as e:
-                logger.warning("Instant welcome email failed for user %s: %s", user_id, e)
-
-        # ── Record so Daily activation skips duplicate welcome ───────
-        if result["email_sent"] or result["whatsapp_sent"]:
-            db.add(UserEmailLog(user_id=user_id, email_type=log_type))
-            db.flush()
+        now = datetime.now(timezone.utc)
+        try:
+            result["email_sent"] = deliver_email(db, user, log_type, lifecycle_content.welcome(user), now)
+        except Exception as e:  # noqa: BLE001 - never retry into a duplicate welcome
+            logger.warning("Instant welcome email failed for user %s: %s", user_id, e)
+        try:
+            result["whatsapp_sent"] = deliver_whatsapp(
+                db,
+                user,
+                f"wa_{log_type}",
+                lifecycle_content.welcome_whatsapp(user),
+                template=settings.WHATSAPP_TEMPLATE_ACTIVATION_WELCOME,
+                template_param=first_name(user),
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("Instant welcome WhatsApp failed for user %s: %s", user_id, e)
 
         logger.info(
             "Instant welcome for user %s: email=%s, wa=%s",
@@ -149,17 +93,23 @@ def send_instant_welcome(user_id: int, *, broadcast: bool = False) -> dict:
 def broadcast_welcome() -> dict:
     """Queue the current welcome message once for every reachable account.
 
-    Each per-user task uses a versioned broadcast dedup key and suppresses the
-    signup-only onboarding demo and one-hour activation follow-up.
+    Accounts that already received a welcome (at signup or in an earlier
+    broadcast) are skipped, so nobody gets welcomed twice.
     """
-    from app.models.models import User
+    from app.models.models import User, UserEmailLog
 
     queued = 0
     with session_scope() as db:
+        welcomed = db.query(UserEmailLog.user_id).filter(
+            UserEmailLog.email_type.in_(("instant_welcome", WELCOME_BROADCAST_LOG_TYPE))
+        )
         user_ids = [
             user_id
             for (user_id,) in (
-                db.query(User.id).filter((User.email.isnot(None)) | (User.phone.isnot(None))).order_by(User.id).all()
+                db.query(User.id)
+                .filter((User.email.isnot(None)) | (User.phone.isnot(None)), User.id.notin_(welcomed))
+                .order_by(User.id)
+                .all()
             )
         ]
 
@@ -172,30 +122,6 @@ def broadcast_welcome() -> dict:
 
     logger.info("Welcome broadcast queued for %d accounts", queued)
     return {"success": True, "queued": queued}
-
-
-def _send_email(to_email: str, subject: str, html_body: str, plain_body: str) -> bool:
-    """Send an email via Brevo SMTP. Returns True on success."""
-    from app.utils.smtp import email_is_configured, get_smtp_config, send_email_message
-
-    smtp_host, smtp_port, smtp_user, smtp_password, from_email = get_smtp_config()
-
-    if not email_is_configured():
-        logger.warning("SMTP not configured, skipping email to %s", to_email)
-        return False
-
-    msg = MIMEMultipart("alternative")
-    msg["From"] = from_email
-    msg["To"] = to_email
-    msg["Subject"] = subject
-    msg.attach(MIMEText(plain_body, "plain"))
-    msg.attach(MIMEText(html_body, "html"))
-
-    try:
-        return send_email_message(msg)
-    except Exception as e:
-        logger.warning("Instant welcome SMTP failed to %s: %s", to_email, e)
-        return False
 
 
 # ─────────────────────────────────────────────────────────────────────

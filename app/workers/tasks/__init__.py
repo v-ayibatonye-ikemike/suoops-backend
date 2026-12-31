@@ -14,6 +14,7 @@ Sub-modules:
 
 from __future__ import annotations
 
+from .admin_alert_tasks import notify_admin_new_signup
 from .announcement_tasks import (
     send_admin_announcement,
     send_feature_announcement,
@@ -141,6 +142,7 @@ __all__ = [
     "broadcast_welcome",
     "send_instant_welcome",
     "send_activation_followup",
+    "notify_admin_new_signup",
     # Maintenance
     "downgrade_expired_subscriptions",
     "cleanup_stale_webhooks",

@@ -81,9 +81,11 @@ def _create_celery() -> Celery:
                 "task": "summary.send_daily_summaries",
                 "schedule": crontab(minute=0, hour=18),  # 18:00 UTC = 19:00 WAT
             },
+            # Hourly lifecycle sweep (key kept for RedBeat). Steps go by hours since signup;
+            # the task itself only sends 08:00-20:00 WAT. Wallet emails and win-back run at 10:00 WAT.
             "daily-engagement-emails": {
                 "task": "engagement.send_lifecycle_emails",
-                "schedule": crontab(minute=0, hour=9),  # 09:00 UTC = 10:00 WAT
+                "schedule": crontab(minute=5),
             },
             # Keep the persisted RedBeat key so updates preserve last_run_at.
             "daily-merchant-retention": {

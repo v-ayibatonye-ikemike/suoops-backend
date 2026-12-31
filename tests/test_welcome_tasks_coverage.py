@@ -76,85 +76,115 @@ def test_instant_welcome_already_sent(db_session):
     assert result == {"email_sent": False, "whatsapp_sent": False}
 
 
+def _capture_emails(monkeypatch):
+    sent = []
+    monkeypatch.setattr(
+        "app.utils.smtp.send_email_with_fallback",
+        lambda to, subject, html, plain, **kw: sent.append((to, subject, html, plain, kw)) or True,
+    )
+    return sent
+
+
 def test_instant_welcome_email_only(monkeypatch, db_session):
     user = _make_user(db_session, 1, phone=None)
-    sent_emails = []
-    monkeypatch.setattr(
-        welcome_tasks,
-        "_send_email",
-        lambda *args, **kwargs: sent_emails.append(args) or True,
-    )
+    sent_emails = _capture_emails(monkeypatch)
 
     result = welcome_tasks.send_instant_welcome(user.id)
-    assert result["email_sent"] is True
-    assert result["whatsapp_sent"] is False
-    _, subject, html, plain = sent_emails[0]
-    assert subject == "Welcome to SuoOps — Your Business, in One Place"
-    for expected in (
-        "I created SuoOps",
-        "professional invoices",
-        "Quick Sale",
-        "issue a receipt",
-        "expenses",
-        "No plans or monthly fees",
-        "https://suoops.com/dashboard/settings#profile",
-        "https://suoops.com/dashboard/expenses",
-        "https://suoops.com/dashboard/analytics",
-        "https://suoops.com/dashboard/tax",
-        "https://wa.me/2348106865807?text=Hi",
-        "Founder & CEO, SuoOps",
-    ):
+    assert result == {"email_sent": True, "whatsapp_sent": False}
+    _, subject, html, plain, kw = sent_emails[0]
+    assert kw["from_name"] == "SuoOps"
+    assert kw["unsubscribe_url"]
+    assert "Welcome to SuoOps" in subject
+    for expected in ("Set up your store link", "Tell us your business type", "₦100 credit is on us", "Manage emails"):
         assert expected in plain
-    for promotion in ("storefront", "courier delivery", "online-payments", "AI assistant"):
-        assert promotion.lower() not in (plain + html).lower()
-    assert "Founder &amp; CEO, SuoOps" in html
-    assert "https://wa.me/2348106865807?text=Hi" in html
-    assert "+234 818 376 3636" not in html
-    # Log recorded so the daily activation sequence skips a duplicate welcome.
+    for stale in ("free invoices", "expire", "97%", "Priority support"):
+        assert stale.lower() not in (plain + html).lower()
     logged = db_session.query(models.UserEmailLog).filter_by(user_id=user.id, email_type="instant_welcome").first()
     assert logged is not None
 
 
-def test_instant_welcome_phone_still_uses_email_only(monkeypatch, db_session):
-    user = _make_user(db_session, 1, phone="+2348012345678")
-    monkeypatch.setattr(welcome_tasks, "_send_email", lambda *a, **k: True)
-    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_ACTIVATION_WELCOME", "welcome_tpl")
+def test_instant_welcome_escapes_user_data(monkeypatch, db_session):
+    user = _make_user(db_session, 1, name="<script>x</script> Ada")
+    sent_emails = _capture_emails(monkeypatch)
 
+    welcome_tasks.send_instant_welcome(user.id)
+
+    assert "<script>" not in sent_emails[0][2]
+
+
+def test_instant_welcome_unverified_phone_uses_email_only(monkeypatch, db_session):
+    user = _make_user(db_session, 1, phone="+2348012345678")
+    _capture_emails(monkeypatch)
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_ACTIVATION_WELCOME", "welcome_tpl")
     client = _FakeClient()
     monkeypatch.setattr("app.core.whatsapp.get_whatsapp_client", lambda: client)
-    # Avoid the real 3s + 2s sleeps in the onboarding branch.
-    monkeypatch.setattr("time.sleep", lambda *a, **k: None)
-    monkeypatch.setattr("app.bot.onboarding_flow.start_onboarding", lambda phone, uid: None)
-    monkeypatch.setattr("app.bot.onboarding_flow.send_onboarding_prompt", lambda c, p, n: None)
-    # Don't hit the Celery broker for the scheduled follow-up.
-    monkeypatch.setattr(welcome_tasks.send_activation_followup, "apply_async", lambda *a, **k: None)
 
     result = welcome_tasks.send_instant_welcome(user.id)
-    assert result["email_sent"] is True
-    assert result["whatsapp_sent"] is False
-    assert client.templates == []
-    assert client.texts == []
+    assert result == {"email_sent": True, "whatsapp_sent": False}
+    assert client.templates == [] and client.texts == []
+
+
+def test_instant_welcome_verified_phone_uses_approved_template(monkeypatch, db_session):
+    user = _make_user(db_session, 1, phone="+2348012345678")
+    user.phone_verified = True
+    db_session.commit()
+    _capture_emails(monkeypatch)
+    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_ACTIVATION_WELCOME", "welcome_tpl")
+    client = _FakeClient()
+    monkeypatch.setattr("app.core.whatsapp.get_whatsapp_client", lambda: client)
+    monkeypatch.setattr("app.utils.whatsapp_budget.can_send_whatsapp", lambda *a, **k: True)
+    monkeypatch.setattr("app.utils.whatsapp_budget.record_whatsapp_send", lambda *a, **k: 1)
+
+    result = welcome_tasks.send_instant_welcome(user.id)
+    assert result == {"email_sent": True, "whatsapp_sent": True}
+    assert client.templates == [("+2348012345678", "welcome_tpl")]
 
 
 def test_instant_welcome_whatsapp_exception(monkeypatch, db_session):
     user = _make_user(db_session, 1, phone="+2348012345678")
-    monkeypatch.setattr(welcome_tasks, "_send_email", lambda *a, **k: True)
+    user.phone_verified = True
+    db_session.commit()
+    _capture_emails(monkeypatch)
     monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_ACTIVATION_WELCOME", "welcome_tpl")
-
     client = _FakeClient()
     client.raise_on_template = True
     monkeypatch.setattr("app.core.whatsapp.get_whatsapp_client", lambda: client)
-    monkeypatch.setattr(welcome_tasks.send_activation_followup, "apply_async", lambda *a, **k: None)
+    monkeypatch.setattr("app.utils.whatsapp_budget.can_send_whatsapp", lambda *a, **k: True)
 
     result = welcome_tasks.send_instant_welcome(user.id)
-    assert result["email_sent"] is True
-    assert result["whatsapp_sent"] is False  # template raised -> caught
+    assert result == {"email_sent": True, "whatsapp_sent": False}
+    assert not db_session.query(models.UserEmailLog).filter_by(email_type="wa_instant_welcome").count()
 
 
-def test_broadcast_welcome_queues_all_reachable_accounts(monkeypatch, db_session):
+def test_instant_welcome_never_sends_twice(monkeypatch, db_session):
+    user = _make_user(db_session, 1)
+    sent_emails = _capture_emails(monkeypatch)
+
+    welcome_tasks.send_instant_welcome(user.id)
+    welcome_tasks.send_instant_welcome(user.id)
+
+    assert len(sent_emails) == 1
+
+
+def test_instant_welcome_respects_opt_out(monkeypatch, db_session):
+    from app.models.retention_models import MerchantLifecycle
+
+    user = _make_user(db_session, 1)
+    db_session.add(MerchantLifecycle(user_id=user.id, email_opted_out=True, state_since=models.utcnow()))
+    db_session.commit()
+    sent_emails = _capture_emails(monkeypatch)
+
+    assert welcome_tasks.send_instant_welcome(user.id)["email_sent"] is False
+    assert sent_emails == []
+
+
+def test_broadcast_welcome_queues_accounts_not_yet_welcomed(monkeypatch, db_session):
     first = _make_user(db_session, 1)
     second = _make_user(db_session, 2, email=None, phone="+2348012345678")
     _make_user(db_session, 3, email=None, phone=None)
+    welcomed = _make_user(db_session, 4)
+    db_session.add(models.UserEmailLog(user_id=welcomed.id, email_type="instant_welcome"))
+    db_session.commit()
     queued = []
     monkeypatch.setattr(
         welcome_tasks.send_instant_welcome,
@@ -171,85 +201,18 @@ def test_broadcast_welcome_queues_all_reachable_accounts(monkeypatch, db_session
     ]
 
 
-def test_broadcast_welcome_skips_signup_onboarding(monkeypatch, db_session):
-    user = _make_user(db_session, 1, phone="+2348012345678")
-    monkeypatch.setattr(welcome_tasks, "_send_email", lambda *a, **k: True)
-    monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_ACTIVATION_WELCOME", "welcome_tpl")
-    client = _FakeClient()
-    monkeypatch.setattr("app.core.whatsapp.get_whatsapp_client", lambda: client)
-    followups = []
-    monkeypatch.setattr(
-        welcome_tasks.send_activation_followup,
-        "apply_async",
-        lambda *a, **k: followups.append((a, k)),
-    )
+def test_broadcast_welcome_logs_broadcast_type(monkeypatch, db_session):
+    user = _make_user(db_session, 1)
+    _capture_emails(monkeypatch)
 
     result = welcome_tasks.send_instant_welcome(user.id, broadcast=True)
 
     assert result == {"email_sent": True, "whatsapp_sent": False}
-    assert client.templates == []
-    assert client.texts == []
-    assert followups == []
     assert (
         db_session.query(models.UserEmailLog)
         .filter_by(user_id=user.id, email_type=welcome_tasks.WELCOME_BROADCAST_LOG_TYPE)
         .first()
     ) is not None
-
-
-# ─────────────────────────── _send_email ───────────────────────────
-class _FakeSMTP:
-    sent: list = []
-
-    def __init__(self, *a, **k):
-        pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def starttls(self):
-        pass
-
-    def login(self, u, p):
-        pass
-
-    def send_message(self, msg):
-        _FakeSMTP.sent.append(msg)
-
-
-def test_send_email_not_configured(monkeypatch):
-    monkeypatch.setattr(settings, "SMTP_USER", None, raising=False)
-    monkeypatch.setattr(settings, "SMTP_PASSWORD", None, raising=False)
-    monkeypatch.setattr(settings, "BREVO_SMTP_LOGIN", None, raising=False)
-    monkeypatch.setattr(settings, "BREVO_API_KEY", None, raising=False)
-    ok = welcome_tasks._send_email("a@b.com", "Subj", "<p>hi</p>", "hi")
-    assert ok is False
-
-
-def test_send_email_success(monkeypatch):
-    _FakeSMTP.sent = []
-    monkeypatch.setattr(settings, "SMTP_USER", "user", raising=False)
-    monkeypatch.setattr(settings, "SMTP_PASSWORD", "pass", raising=False)
-    monkeypatch.setattr("smtplib.SMTP", _FakeSMTP)
-    ok = welcome_tasks._send_email("a@b.com", "Subj", "<p>hi</p>", "hi")
-    assert ok is True
-    assert len(_FakeSMTP.sent) == 1
-
-
-def test_send_email_smtp_raises(monkeypatch):
-    monkeypatch.setattr(settings, "SMTP_USER", "user", raising=False)
-    monkeypatch.setattr(settings, "SMTP_PASSWORD", "pass", raising=False)
-
-    class _Boom(_FakeSMTP):
-        def __enter__(self):
-            raise RuntimeError("down")
-
-    monkeypatch.setattr("smtplib.SMTP", _Boom)
-    ok = welcome_tasks._send_email("a@b.com", "Subj", "<p>hi</p>", "hi")
-    assert ok is False
 
 
 # ═══════════════════ send_activation_followup ═══════════════════

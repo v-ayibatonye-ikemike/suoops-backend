@@ -1,6 +1,7 @@
 """User profile and settings management endpoints."""
 
 import logging
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -72,6 +73,22 @@ class ActivationStateOut(BaseModel):
             "Percentage of six core milestones completed: business profile, bank details, first product, "
             "online payments, first revenue invoice, and first paid revenue invoice. Storefront milestones "
             "are recommendations and never block 100%."
+        ),
+    )
+    onboarding_completed_at: str | None = Field(
+        None, description="ISO timestamp when the user finished dashboard onboarding, or null."
+    )
+    first_invoice_at: str | None = Field(
+        None, description="ISO timestamp of the business's first revenue invoice (any channel), or null."
+    )
+    first_store_order_at: str | None = Field(
+        None, description="ISO timestamp of the first storefront order or storefront-checkout invoice, or null."
+    )
+    first_paid_at: str | None = Field(
+        None,
+        description=(
+            "ISO timestamp when the first revenue invoice was paid (paid_at, else the status change time), "
+            "ignoring payments still under review or rejected; null if none."
         ),
     )
 
@@ -164,6 +181,7 @@ def _check_is_influencer(db: Session, user_id: int) -> bool:
 @router.get("/me/activation-state", response_model=ActivationStateOut)
 def get_activation_state(
     current_user_id: Annotated[int, Depends(get_current_user_id)],
+    data_owner_id: DataOwnerDep,
     db: Annotated[Session, Depends(get_db)],
 ) -> ActivationStateOut:
     """Return current activation state derived entirely from existing records."""
@@ -239,7 +257,73 @@ def get_activation_state(
         invoice_count=invoice_count,
         paid_invoice_count=paid_invoice_count,
         progress_percent=progress_percent,
+        onboarding_completed_at=_iso(user.onboarding_completed_at),
+        **_milestone_times(db, data_owner_id),
     )
+
+
+def _milestone_times(db: Session, owner_id: int) -> dict[str, str | None]:
+    """First invoice / store order / payment times for the business (three cheap MIN queries)."""
+    from sqlalchemy import or_
+
+    from app.models.models import Invoice
+
+    revenue = (Invoice.issuer_id == owner_id, Invoice.invoice_type == "revenue")
+    first_invoice, first_store_invoice = db.query(
+        func.min(Invoice.created_at),
+        func.min(case((Invoice.channel == "storefront", Invoice.created_at))),
+    ).filter(*revenue).one()
+    first_request = (
+        db.query(func.min(models.StorefrontRequest.created_at))
+        .filter(models.StorefrontRequest.user_id == owner_id, models.StorefrontRequest.source == "store")
+        .scalar()
+    )
+    first_paid = (
+        db.query(func.min(func.coalesce(Invoice.paid_at, Invoice.status_updated_at)))
+        .filter(
+            *revenue,
+            Invoice.status == "paid",
+            or_(Invoice.payment_review_status.is_(None), Invoice.payment_review_status == "approved"),
+        )
+        .scalar()
+    )
+    store = [_aware(at) for at in (first_store_invoice, first_request) if at is not None]
+    return {
+        "first_invoice_at": _iso(first_invoice),
+        "first_store_order_at": _iso(min(store)) if store else None,
+        "first_paid_at": _iso(first_paid),
+    }
+
+
+def _aware(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):  # SQLite returns MIN() over datetimes as text
+        value = datetime.fromisoformat(value)
+    return _aware(value).isoformat()
+
+
+class OnboardingCompleteOut(BaseModel):
+    onboarding_completed_at: str
+
+
+@router.post("/me/onboarding/complete", response_model=OnboardingCompleteOut)
+def complete_onboarding(
+    current_user_id: Annotated[int, Depends(get_current_user_id)],
+    db: Annotated[Session, Depends(get_db)],
+) -> OnboardingCompleteOut:
+    """Record that onboarding is finished. Idempotent: the first completion time is kept."""
+    user = db.query(models.User).filter(models.User.id == current_user_id).with_for_update().one_or_none()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.onboarding_completed_at is None:
+        user.onboarding_completed_at = datetime.now(timezone.utc)
+        db.commit()
+    return OnboardingCompleteOut(onboarding_completed_at=_iso(user.onboarding_completed_at))
 
 
 @router.get("/me", response_model=schemas.UserOut)

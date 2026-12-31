@@ -91,3 +91,11 @@ def test_quote_decision_links_work_without_a_session(path):
     client, calls = make_client()
     assert client.post(path, headers={"Origin": "https://suoops.com"}).status_code == 200
     assert calls == [path.lstrip("/")]
+
+
+def test_one_click_email_unsubscribe_works_without_a_session():
+    # Mail providers POST List-Unsubscribe-Post without cookies; the signed token authorises it.
+    client, calls = make_client()
+    assert client.post("/ai/retention/unsubscribe?token=signed").status_code == 200
+    assert client.post("/ai/retention/other").status_code == 403
+    assert calls == ["ai/retention/unsubscribe"]

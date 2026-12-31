@@ -389,21 +389,23 @@ class InvoiceStatusMixin:
 
             on_invoice_paid(self.db, invoice)
 
-            # ── First-paid referral nudge: when this paid invoice is the
-            #    user's first, queue a one-tap WhatsApp referral card. The
-            #    Celery task itself confirms "first paid" + dedups, so we
-            #    can dispatch optimistically without a count query here.
-            try:
-                from app.workers.tasks.welcome_tasks import (
-                    send_first_paid_referral_nudge,
-                )
+            self._celebrate_first_paid(invoice)
 
-                send_first_paid_referral_nudge.delay(invoice.issuer_id)
-            except Exception:
-                logger.exception(
-                    "Failed to enqueue first-paid referral nudge for issuer %s",
-                    invoice.issuer_id,
-                )
+    @staticmethod
+    def _celebrate_first_paid(invoice: models.Invoice) -> None:
+        """Queue the first-payment celebration (with the referral ask) after commit.
+
+        The task confirms it really is the first trusted paid revenue invoice and dedupes,
+        so we can dispatch optimistically. It must never break a payment flow.
+        """
+        if invoice.invoice_type != "revenue" or invoice.payment_review_status not in (None, "approved"):
+            return
+        try:
+            from app.workers.tasks.engagement_tasks import CELEBRATE_FIRST_PAID, queue_celebration
+
+            queue_celebration(invoice.issuer_id, CELEBRATE_FIRST_PAID)
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to enqueue first-paid celebration for issuer %s", invoice.issuer_id)
 
     def review_payment(
         self,
@@ -440,6 +442,7 @@ class InvoiceStatusMixin:
             from app.services.referral_rewards import on_invoice_paid
 
             on_invoice_paid(self.db, invoice)
+            self._celebrate_first_paid(invoice)
         if self.cache:
             self.cache.invalidate_invoice(invoice_id)
             self.cache.invalidate_user_invoices(invoice.issuer_id)

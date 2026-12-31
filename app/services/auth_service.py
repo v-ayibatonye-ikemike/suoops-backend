@@ -160,6 +160,9 @@ class AuthService:
             # T&C were accepted at signup start (start_signup enforces it).
             "terms_accepted_at": datetime.now(timezone.utc),
         }
+        from app.services.lifecycle_messages import clean_utms
+
+        user_data.update(clean_utms(stored_data))
 
         # ── Anti-fraud: persist signals captured at signup start ──
         signup_ip = stored_data.get("_signup_ip")
@@ -233,6 +236,13 @@ class AuthService:
             logger.info("Queued instant welcome for user %s", user.id)
         except Exception as e:
             logger.warning(f"Failed to queue instant welcome: {e}")
+
+        try:
+            from app.workers.tasks.admin_alert_tasks import notify_admin_new_signup
+
+            notify_admin_new_signup.delay(user.id)
+        except Exception as e:  # noqa: BLE001 — the admin ping must never block signup
+            logger.warning("Failed to queue admin signup alert for user %s: %s", user.id, e)
 
         return self._issue_tokens(user)
 

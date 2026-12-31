@@ -456,12 +456,18 @@ def retention_channel(db: Session, user: User, profile: MerchantLifecycle, facts
     return None
 
 
-def pilot_protected(db: Session, user_id: int, now: dt.datetime | None = None) -> bool:
-    """Suppress legacy campaigns while ongoing retention manages outreach, plus historical opt-outs."""
+def pilot_protected(
+    db: Session, user_id: int, now: dt.datetime | None = None, *, respect_global_outreach: bool = True,
+) -> bool:
+    """Suppress legacy campaigns while ongoing retention manages outreach, plus historical opt-outs.
+
+    ``respect_global_outreach=False`` is for new-business onboarding, which retention outreach
+    doesn't cover: only this business's own opt-outs, recent retention contact or enrollment count.
+    """
     profile = db.get(MerchantLifecycle, user_id)
     if profile and (profile.email_opted_out or (profile.consent_at and not profile.whatsapp_opted_in)):
         return True
-    if settings.RETENTION_OUTREACH_ENABLED:
+    if respect_global_outreach and settings.RETENTION_OUTREACH_ENABLED:
         return True
     current = now or dt.datetime.now(UTC)
     if db.query(RetentionContact.id).filter(

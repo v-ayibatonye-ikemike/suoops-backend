@@ -59,6 +59,9 @@ EXEMPT_PATHS = {
     "/admin/",  # Admin endpoints use JWT Bearer auth, not session cookies
     "/users/admin/",  # Admin user management uses JWT Bearer auth
     "/telemetry/",  # Frontend telemetry without auth
+    # One-click email unsubscribe (RFC 8058): mail providers POST without cookies; the signed,
+    # expiring token in the URL authorises it and it can only turn emails off.
+    "/ai/retention/unsubscribe",
 }
 
 

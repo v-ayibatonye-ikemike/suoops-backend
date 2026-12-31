@@ -34,6 +34,10 @@ def test_activation_state_for_new_user(client, db_session):
         "invoice_count": 0,
         "paid_invoice_count": 0,
         "progress_percent": 0,
+        "onboarding_completed_at": None,
+        "first_invoice_at": None,
+        "first_store_order_at": None,
+        "first_paid_at": None,
     }
 
 
@@ -115,17 +119,20 @@ def test_activation_state_progresses_and_excludes_expenses(client, db_session, p
     response = _get_activation_state(client, user.id)
 
     assert response.status_code == 200
-    assert response.json() == {
-        "business_profile_ready": True,
-        "bank_details_ready": True,
-        "storefront_enabled": True,
-        "storefront_profile_ready": True,
-        "product_count": 2,
-        "online_payments_enabled": True,
-        "invoice_count": 2,
-        "paid_invoice_count": 1,
-        "progress_percent": 100,
-    }
+    assert (
+        response.json().items()
+        >= {
+            "business_profile_ready": True,
+            "bank_details_ready": True,
+            "storefront_enabled": True,
+            "storefront_profile_ready": True,
+            "product_count": 2,
+            "online_payments_enabled": True,
+            "invoice_count": 2,
+            "paid_invoice_count": 1,
+            "progress_percent": 100,
+        }.items()
+    )
 
 
 @pytest.mark.parametrize("provider", ["paystack", "flutterwave"])
@@ -140,3 +147,53 @@ def test_activation_state_does_not_count_an_unconfirmed_bank_mapping(client, db_
 
     assert response.status_code == 200
     assert response.json()["online_payments_enabled"] is False
+
+
+def test_activation_state_reports_first_milestone_times(client, db_session):
+    import datetime as dt
+
+    t0 = dt.datetime(2026, 1, 5, 9, 0, tzinfo=dt.timezone.utc)
+    user = models.User(name="Ada Owner", email="times@example.com")
+    customer = models.Customer(name="Customer")
+    db_session.add_all([user, customer])
+    db_session.flush()
+
+    def invoice(ref, offset_h, **kw):
+        defaults = dict(status="pending", invoice_type="revenue")
+        defaults.update(kw)
+        return models.Invoice(
+            invoice_id=ref,
+            issuer_id=user.id,
+            customer_id=customer.id,
+            amount=Decimal("1000"),
+            created_at=t0 + dt.timedelta(hours=offset_h),
+            **defaults,
+        )
+
+    db_session.add_all(
+        [
+            invoice("INV-EXP", -48, invoice_type="expense", status="paid", paid_at=t0 - dt.timedelta(hours=48)),
+            invoice("INV-1", 0),
+            invoice("INV-2", 1, status="paid", paid_at=t0 + dt.timedelta(hours=5)),
+            invoice(
+                "INV-REVIEW", 2, status="paid", paid_at=t0 + dt.timedelta(hours=3), payment_review_status="pending"
+            ),
+            invoice("INV-STORE", 10, channel="storefront"),
+            models.StorefrontRequest(
+                user_id=user.id,
+                customer_name="Buyer",
+                customer_phone="+2348000000000",
+                amount=Decimal("1000"),
+                lines=[],
+                status="pending",
+                created_at=t0 + dt.timedelta(hours=8),
+            ),
+        ]
+    )
+    db_session.commit()
+
+    body = _get_activation_state(client, user.id).json()
+
+    assert dt.datetime.fromisoformat(body["first_invoice_at"]) == t0
+    assert dt.datetime.fromisoformat(body["first_paid_at"]) == t0 + dt.timedelta(hours=5)
+    assert dt.datetime.fromisoformat(body["first_store_order_at"]) == t0 + dt.timedelta(hours=8)
