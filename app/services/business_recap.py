@@ -62,10 +62,10 @@ _templates = Environment(
 @dataclass(frozen=True)
 class Window:
     period: Period
-    today: dt.date  # Lagos day the recap is about (daily) or is sent on (weekly)
-    start: dt.datetime  # activity window [start, end) in UTC
+    today: dt.date  # Lagos day the recap is sent on
+    start: dt.datetime  # rolling activity window [start, end) in UTC, ending at send time
     end: dt.datetime
-    prev_start: dt.datetime  # comparison window [prev_start, start)
+    prev_start: dt.datetime  # equal-length comparison window [prev_start, start)
     today_start: dt.datetime  # overdue means due before this
     ahead_from: dt.date  # schedule window [ahead_from, ahead_to)
     ahead_to: dt.date
@@ -82,40 +82,28 @@ class Window:
     def ahead_word(self) -> str:
         return "tomorrow" if self.period == "day" else "this week"
 
-    @property
-    def prev_word(self) -> str:
-        return "yesterday" if self.period == "day" else "last week"
-
 
 def _lagos_midnight(day: dt.date) -> dt.datetime:
     return dt.datetime.combine(day, dt.time.min, LAGOS).astimezone(UTC)
 
 
 def window(period: Period, now: dt.datetime) -> Window:
+    """Rolling windows ending now (24 hours or 7 days), so nothing falls between two recaps and the
+    comparison always covers the same length of time. Overdue and "ahead" use Lagos calendar days."""
     today = now.astimezone(LAGOS).date()
-    today_start = _lagos_midnight(today)
-    if period == "day":
-        return Window(
-            "day",
-            today,
-            today_start,
-            today_start + dt.timedelta(days=1),
-            today_start - dt.timedelta(days=1),
-            today_start,
-            today + dt.timedelta(days=1),
-            today + dt.timedelta(days=2),
-        )
-    start = today_start - dt.timedelta(days=7)
-    return Window(
-        "week",
-        today,
-        start,
-        today_start,
-        start - dt.timedelta(days=7),
-        today_start,
-        today,
-        today + dt.timedelta(days=7),
+    span = dt.timedelta(days=1 if period == "day" else 7)
+    ahead_from, ahead_to = (
+        (today + dt.timedelta(days=1), today + dt.timedelta(days=2))
+        if period == "day"
+        else (today, today + dt.timedelta(days=7))
     )
+    return Window(period, today, now - span, now, now - 2 * span, _lagos_midnight(today), ahead_from, ahead_to)
+
+
+# Copy for the rolling windows, kept in one place so email, plain text and WhatsApp agree.
+LABEL = {"day": "Last 24 hours", "week": "Last 7 days"}
+SPAN = {"day": "since yesterday", "week": "this past week"}
+PREV = {"day": "the day before", "week": "the week before"}
 
 
 def _aware(value: dt.datetime) -> dt.datetime:
@@ -692,11 +680,10 @@ def _short_date(day: dt.date) -> str:
 
 
 def build_recap(db: Session, user: User, facts: Facts, win: Window, currency: str | None = None) -> Recap:
-    local = win.today if win.period == "day" else win.today - dt.timedelta(days=7)
     label = (
         f"{win.today.strftime('%A')}, {win.today.day} {win.today.strftime('%B')}"
         if win.period == "day"
-        else f"{_short_date(local)} – {_short_date(win.today - dt.timedelta(days=1))}"
+        else f"{_short_date(win.start.astimezone(LAGOS).date())} – {_short_date(win.today)}"
     )
     return Recap(
         period=win.period,
@@ -721,7 +708,7 @@ def build_recap(db: Session, user: User, facts: Facts, win: Window, currency: st
 def comparison(recap: Recap) -> str | None:
     if not recap.cash_in:
         return None
-    word = "yesterday" if recap.period == "day" else "last week"
+    word = PREV[recap.period]
     delta = recap.cash_in - recap.cash_prev
     if delta > 0:
         return f"↑ {money(delta, recap.currency)} vs {word}"
@@ -741,7 +728,7 @@ def _orders_phrase(recap: Recap) -> str | None:
 
 def subject(recap: Recap) -> str:
     """Lead with the most valuable fact; no emoji, no boilerplate."""
-    when = "today" if recap.period == "day" else "this week"
+    when = SPAN[recap.period]
     lead_items = recap.needs_you
     parts: list[str] = []
     if recap.cash_in > 0:
@@ -765,7 +752,7 @@ def subject(recap: Recap) -> str:
         elif recap.spent:
             parts.append(f"You spent {money(recap.spent, recap.currency)} {when}")
     text = " · ".join(parts) or ("Your day at a glance" if recap.period == "day" else "Your week at a glance")
-    if recap.period == "week" and not text.startswith("Your week"):
+    if recap.period == "week" and not text.startswith("Your week") and when not in text:
         text = f"Your week: {text}"
     return text if len(text) <= 90 else text[:89].rstrip() + "…"
 
@@ -781,8 +768,7 @@ def preheader(recap: Recap) -> str:
         bits.append(f"Kept {money(recap.kept, recap.currency)} after {money(recap.spent, recap.currency)} spent")
     elif recap.quiet and recap.store_url:
         bits.append("Share your store link to get orders")
-    span = "today" if recap.period == "day" else "this week"
-    return " · ".join(bits) or f"Here’s how {span} went at {recap.business_name}"
+    return " · ".join(bits) or f"Here’s your {LABEL[recap.period].lower()} at {recap.business_name}"
 
 
 def share_text(recap: Recap) -> str:
@@ -798,16 +784,11 @@ def _short(url: str) -> str:
 
 
 def plain_text(recap: Recap, *, settings_url: str, unsubscribe_url: str | None) -> str:
-    when = "Today" if recap.period == "day" else "Last 7 days"
     lines = [f"{greeting(recap)},", ""]
-    lines.append(
-        f"Here’s how today went at {recap.business_name}."
-        if recap.period == "day"
-        else f"Here’s your week at {recap.business_name} ({recap.date_label})."
-    )
-    lines += ["", when.upper()]
+    lines.append(f"Here’s your {LABEL[recap.period].lower()} at {recap.business_name}.")
+    lines += ["", LABEL[recap.period].upper()]
     if not recap.cash_in and not recap.spent:
-        lines.append(f"No money in or out {'today' if recap.period == 'day' else 'this week'}")
+        lines.append(f"No money in or out {SPAN[recap.period]}")
     else:
         cash = f"Cash in: {money(recap.cash_in, recap.currency)}"
         change = comparison(recap)
@@ -816,7 +797,7 @@ def plain_text(recap: Recap, *, settings_url: str, unsubscribe_url: str | None) 
         lines.append(f"Kept:    {money(recap.kept, recap.currency)}")
     orders = _orders_phrase(recap)
     if orders:
-        lines.append(orders[0].upper() + orders[1:])
+        lines.append(f"{orders[0].upper()}{orders[1:]} {SPAN[recap.period]}")
     if recap.needs_you:
         lines += ["", "NEEDS YOU"]
         for number, item in enumerate(recap.needs_you, 1):
@@ -827,8 +808,7 @@ def plain_text(recap: Recap, *, settings_url: str, unsubscribe_url: str | None) 
     if recap.quiet:
         lines.append("")
         if recap.store_url:
-            when_word = "today" if recap.period == "day" else "this week"
-            lines.append(f"No sales yet {when_word}? Share your store link: {recap.store_url}")
+            lines.append(f"No sales {SPAN[recap.period]}? Share your store link: {recap.store_url}")
         else:
             lines.append(f"Turn on your store link so customers can order any time: {app_url('/dashboard/storefront')}")
     lines += [
@@ -858,6 +838,8 @@ def render_html(recap: Recap, *, settings_url: str, unsubscribe_url: str | None)
         kept=money(recap.kept, recap.currency),
         kept_negative=recap.kept < 0,
         no_money=not recap.cash_in and not recap.spent,
+        label=LABEL[recap.period],
+        span=SPAN[recap.period],
         needs_you=recap.needs_you,
         more_count=recap.more_count,
         store_url=recap.store_url,
@@ -872,14 +854,9 @@ def render_html(recap: Recap, *, settings_url: str, unsubscribe_url: str | None)
 
 def whatsapp_text(recap: Recap) -> str:
     """Plain WhatsApp version (inside the 24-hour window) with the same content as the email."""
-    when = "Today" if recap.period == "day" else "Last 7 days"
-    lines = [
-        f"*{greeting(recap)}* — here’s {'today' if recap.period == 'day' else 'your week'} at {recap.business_name}",
-        "",
-    ]
-    lines.append(f"*{when}*")
+    lines = [f"*{greeting(recap)}* — here’s {recap.business_name}", "", f"*{LABEL[recap.period]}*"]
     if not recap.cash_in and not recap.spent:
-        lines.append(f"No money in or out {'today' if recap.period == 'day' else 'this week'}")
+        lines.append(f"No money in or out {SPAN[recap.period]}")
     else:
         cash = f"Cash in: {money(recap.cash_in, recap.currency)}"
         change = comparison(recap)
@@ -888,7 +865,7 @@ def whatsapp_text(recap: Recap) -> str:
         lines.append(f"Kept: {money(recap.kept, recap.currency)}")
     orders = _orders_phrase(recap)
     if orders:
-        lines.append(orders[0].upper() + orders[1:])
+        lines.append(f"{orders[0].upper()}{orders[1:]} {SPAN[recap.period]}")
     if recap.needs_you:
         lines += ["", "*Needs you*"]
         for number, item in enumerate(recap.needs_you, 1):
@@ -897,7 +874,7 @@ def whatsapp_text(recap: Recap) -> str:
         if recap.more_count:
             lines.append(f"+{recap.more_count} more: {_short(app_url('/dashboard'))}")
     if recap.quiet and recap.store_url:
-        lines += ["", f"No sales yet? Share your store link: {recap.store_url}"]
+        lines += ["", f"No sales {SPAN[recap.period]}? Share your store link: {recap.store_url}"]
     lines += ["", _short(app_url("/dashboard"))]
     return "\n".join(lines)
 

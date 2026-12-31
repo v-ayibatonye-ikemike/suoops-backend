@@ -106,14 +106,20 @@ def test_quiet_day_is_skipped_but_any_real_signal_sends(db_session):
     assert sent[booked.id].needs_you[0].detail == "At 10:30 AM"
 
 
-def test_today_is_the_lagos_day(db_session):
+def test_rolling_24h_window_catches_last_evening_and_compares_equal_lengths(db_session):
     user = _user(db_session)
-    # 23:30 UTC yesterday is 00:30 WAT today; 22:30 UTC two days ago is still yesterday in Lagos.
-    _invoice(db_session, user, amount=5000, status="paid", paid_at=dt.datetime(2026, 3, 3, 23, 30, tzinfo=UTC))
-    _invoice(db_session, user, amount=7000, status="paid", paid_at=dt.datetime(2026, 3, 2, 23, 30, tzinfo=UTC))
+    # 20:00 WAT yesterday: after the last 19:00 recap, so it must be in tonight's.
+    _invoice(db_session, user, amount=5000, status="paid", paid_at=dt.datetime(2026, 3, 3, 19, 0, tzinfo=UTC))
+    # The 24 hours before that (yesterday 11:00 WAT) is the comparison.
+    _invoice(db_session, user, amount=7000, status="paid", paid_at=dt.datetime(2026, 3, 3, 10, 0, tzinfo=UTC))
+    # Older than 48 hours: in neither window.
+    _invoice(db_session, user, amount=9000, status="paid", paid_at=dt.datetime(2026, 3, 2, 17, 0, tzinfo=UTC))
+    win = br.window("day", NOW)
+    assert win.end - win.start == win.start - win.prev_start == dt.timedelta(hours=24)
     recap = _recaps(db_session)[user.id]
     assert (recap.cash_in, recap.cash_prev) == (5000, 7000)
-    assert br.comparison(recap) == "↓ ₦2,000 vs yesterday"
+    assert br.comparison(recap) == "↓ ₦2,000 vs the day before"
+    assert "Last 24 hours" in br.render_html(recap, settings_url="s", unsubscribe_url="u")
 
 
 def test_owners_only_opt_out_respected_and_stale_items_not_repeated_daily(db_session):
@@ -151,7 +157,7 @@ def test_weekly_recap_skips_daily_readers_and_dormant_accounts(db_session):
     sent = _recaps(db_session, "week", monday)
     assert set(sent) == {busy.id, recent.id}
     assert not {daily_reader.id, dormant.id, nothing.id} & set(sent)
-    assert br.subject(sent[busy.id]) == "Your week: ₦20,000 came in this week"
+    assert br.subject(sent[busy.id]) == "₦20,000 came in this past week"
     assert br.greeting(sent[busy.id]) == "Good morning, Chioma"
 
 
@@ -220,7 +226,7 @@ def test_needs_you_built_from_real_records(db_session):
 @pytest.mark.parametrize(
     ("kw", "expected"),
     [
-        ({"cash_in": 45000.0, "items": [_item(30), _item(60)]}, "₦45,000 came in today · 2 things need you"),
+        ({"cash_in": 45000.0, "items": [_item(30), _item(60)]}, "₦45,000 came in since yesterday · 2 things need you"),
         (
             {
                 "cash_in": 45000.0,
@@ -229,15 +235,15 @@ def test_needs_you_built_from_real_records(db_session):
                     br.Item(60, "overdue_more", "", "", "", "", "b"),
                 ],
             },
-            "₦45,000 came in today · 2 invoices need you",
+            "₦45,000 came in since yesterday · 2 invoices need you",
         ),
-        ({"cash_in": 45000.0, "items": [_item(30)]}, "₦45,000 came in today · s30"),
+        ({"cash_in": 45000.0, "items": [_item(30)]}, "₦45,000 came in since yesterday · s30"),
         (
             {"items": [br.Item(30, "overdue", "", "", "", "", "Chioma owes you ₦20,000 (3 days overdue)")]},
             "Chioma owes you ₦20,000 (3 days overdue)",
         ),
-        ({"new_orders": 2}, "2 new orders today"),
-        ({"spent": 3000.0}, "You spent ₦3,000 today"),
+        ({"new_orders": 2}, "2 new orders since yesterday"),
+        ({"spent": 3000.0}, "You spent ₦3,000 since yesterday"),
     ],
 )
 def test_subject_leads_with_the_most_valuable_fact(kw, expected):
@@ -287,7 +293,7 @@ def test_email_is_from_suoops_with_one_click_unsubscribe(db_session, monkeypatch
     message = smtp.return_value.__enter__.return_value.send_message.call_args.args[0]
     parsed = email.message_from_string(message.as_string())
     assert email.utils.parseaddr(parsed["From"])[0] == "SuoOps"
-    assert "came in today" in str(email.header.make_header(email.header.decode_header(parsed["Subject"])))
+    assert "came in since yesterday" in str(email.header.make_header(email.header.decode_header(parsed["Subject"])))
     assert "/public/email/daily-recap/unsubscribe?token=" in parsed["List-Unsubscribe"]
     assert parsed["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
     db_session.refresh(user)
