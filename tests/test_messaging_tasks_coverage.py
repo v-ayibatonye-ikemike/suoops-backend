@@ -11,7 +11,6 @@ from __future__ import annotations
 import itertools
 import smtplib
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
@@ -255,13 +254,6 @@ def test_name_greeting():
     assert mt._name_greeting(c3) == ""
 
 
-def test_daily_summary_preserves_usd_cents(monkeypatch):
-    monkeypatch.setattr("app.utils.currency_fmt._get_rate", lambda: Decimal("1500"))
-    message = mt._format_daily_summary(15375, 0, 15375, 0, currency="USD")
-    assert "$10.25" in message
-    assert "₦" not in message
-
-
 def test_manual_reminder_without_due_date_does_not_claim_overdue(db_session, wa, monkeypatch):
     monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_PAYMENT_REMINDER", "overdue_template")
     user = _make_user(db_session)
@@ -275,20 +267,6 @@ def test_manual_reminder_without_due_date_does_not_claim_overdue(db_session, wa,
     assert "$10.25" in message
     assert "overdue" not in message.lower()
     assert "No due date" in message
-
-
-def test_format_daily_summary_populated():
-    msg = mt._format_daily_summary(10000, 3000, 5000, 2)
-    assert "Cash In" in msg
-    assert "Expenses" in msg
-    assert "Net" in msg
-    assert "Outstanding" in msg
-    assert "Overdue" in msg
-
-
-def test_format_daily_summary_empty():
-    msg = mt._format_daily_summary(0, 0, 0, 0)
-    assert "All clear today" in msg
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -344,45 +322,6 @@ def test_send_mark_paid_email_not_configured(no_smtp, db_session):
     cust = _make_customer(db_session)
     inv = _make_invoice(db_session, user, cust, amount=8000)
     ok = mt._send_mark_paid_email("to@example.com", None, 2, 16000.0, 0, [inv], date.today())
-    assert ok is False
-
-
-def test_send_daily_summary_email_success(smtp_ok):
-    ok = mt._send_daily_summary_email(
-        to_email="to@example.com",
-        name="Ada Obi",
-        revenue=10000,
-        expenses=2000,
-        net=8000,
-        outstanding=5000,
-        overdue_count=1,
-    )
-    assert ok is True
-
-
-def test_send_daily_summary_email_empty_body(smtp_ok):
-    ok = mt._send_daily_summary_email(
-        to_email="to@example.com",
-        name=None,
-        revenue=0,
-        expenses=0,
-        net=0,
-        outstanding=0,
-        overdue_count=0,
-    )
-    assert ok is True
-
-
-def test_send_daily_summary_email_not_configured(no_smtp):
-    ok = mt._send_daily_summary_email(
-        to_email="to@example.com",
-        name="Ada",
-        revenue=100,
-        expenses=0,
-        net=100,
-        outstanding=0,
-        overdue_count=0,
-    )
     assert ok is False
 
 
@@ -786,14 +725,19 @@ def test_daily_summaries_email_fallback(db_session, wa, smtp_ok, monkeypatch):
     assert result["email_sent"] == 1
 
 
-def test_daily_summaries_pro_override(db_session, wa, monkeypatch):
+def test_daily_summaries_reach_free_owners_with_overdue_invoices(db_session, wa, monkeypatch):
     monkeypatch.setattr(settings, "WHATSAPP_TEMPLATE_DAILY_SUMMARY", "daily_tpl", raising=False)
     monkeypatch.setattr("app.bot.conversation_window.is_window_open", lambda phone: False, raising=True)
-    user = _make_user(db_session, plan=SubscriptionPlan.FREE, pro_override=True)
+    user = _make_user(db_session, plan=SubscriptionPlan.FREE)
     cust = _make_customer(db_session)
-    _make_invoice(db_session, user, cust, amount=8000, status="pending")
+    _make_invoice(
+        db_session, user, cust, amount=8000, status="pending",
+        due_date=datetime.now(timezone.utc) - timedelta(days=3),
+    )
     result = mt.send_daily_summaries()
     assert result["sent"] == 1
+    params = wa.send_template.call_args.kwargs["components"][0]["parameters"]
+    assert [p["text"] for p in params] == ["₦0", "₦0", "₦0", "₦8,000", "1"]
 
 
 def test_daily_summaries_plain_text_and_cash_image(db_session, wa, monkeypatch):

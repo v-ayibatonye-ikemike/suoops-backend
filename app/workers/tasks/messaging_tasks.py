@@ -1378,224 +1378,130 @@ def ocr_parse_image(self: Task, image_bytes_b64: str, context: str | None = None
     return result
 
 
-# ── Daily Business Summary ───────────────────────────────────────────
+# ── Daily recap + Monday catch-up ────────────────────────────────────
 
 
-@celery_app.task(
-    name="summary.send_daily_summaries",
-    autoretry_for=(Exception,),
-    retry_backoff=30,
-    retry_kwargs={"max_retries": 2},
-)
+@celery_app.task(name="summary.send_daily_summaries")
 def send_daily_summaries() -> dict[str, Any]:
-    """Send daily business summary to all active users via WhatsApp.
+    """Send the evening recap (19:00 WAT) to business owners who had something today.
 
-    Runs every evening (18:00 UTC / 19:00 WAT).  Skips users with zero
-    activity for the day so it never feels like spam.
+    Owners only (team members never get a copy) who haven't turned the recap off. Days with
+    no money in or out, no new orders, nothing due tomorrow and no open items are skipped.
+    Email is primary; owners without email (or whose email fails before submission) get the
+    WhatsApp template, or plain text inside the 24-hour window. Each owner is stamped and
+    committed as soon as they're handled so a retry or re-run never sends twice.
     """
-    from sqlalchemy import func as sqlfunc
+    return _send_recaps("day")
 
-    from app.api.dependencies import get_data_owner_id
-    from app.models.models import Invoice, SubscriptionPlan, User
-    from app.services.analytics_service import calculate_cash_position
-    from app.utils.currency_fmt import fmt_money, get_user_currency
 
-    sent = 0
-    failed = 0
-    email_sent = 0
+@celery_app.task(name="summary.send_weekly_recaps")
+def send_weekly_recaps() -> dict[str, Any]:
+    """Monday 08:00 WAT catch-up for owners who got no evening recap in the last 7 days.
 
-    try:
-        with session_scope() as db:
-            # Debug: count PRO / pro_override users first
-            pro_count = (
-                db.query(sqlfunc.count(User.id))
-                .filter(
-                    (User.plan == SubscriptionPlan.PRO) | (User.pro_override.is_(True)),
-                )
-                .scalar()
-            )
-            with_phone = (
-                db.query(sqlfunc.count(User.id))
-                .filter(
-                    User.phone != None,  # noqa: E711
-                    (User.plan == SubscriptionPlan.PRO) | (User.pro_override.is_(True)),
-                )
-                .scalar()
-            )
-            logger.info(
-                "Daily summary debug: pro/override_users=%d with_phone=%d",
-                pro_count,
-                with_phone,
-            )
+    Sent when the week had activity, or open items for an owner who signed in recently.
+    Dormant accounts are skipped entirely.
+    """
+    return _send_recaps("week")
 
-            # Get PRO / pro_override users who have a phone OR email
-            # (email-only users still deserve their daily summary)
-            active_users = (
-                db.query(User)
-                .filter(
-                    (User.plan == SubscriptionPlan.PRO) | (User.pro_override.is_(True)),
-                    (User.phone != None) | (User.email != None),  # noqa: E711
-                )
-                .outerjoin(Invoice, Invoice.issuer_id == User.id)
-                .group_by(User.id)
-                .all()
-            )
-            logger.info("Daily summary: %d users after join", len(active_users))
 
-            from app.bot.conversation_window import is_window_open
+def _send_recaps(period: str) -> dict[str, Any]:
+    from app.services import business_recap
+
+    stats = {"sent": 0, "email_sent": 0, "failed": 0, "skipped_window": 0}
+    now = datetime.now(timezone.utc)
+    stamp = "recap_last_daily_at" if period == "day" else "recap_last_weekly_at"
+    clients: dict[str, Any] = {}
+
+    def get_client():
+        if "wa" not in clients:
             from app.core.whatsapp import get_whatsapp_client
 
-            client = get_whatsapp_client()
-            summary_template = getattr(settings, "WHATSAPP_TEMPLATE_DAILY_SUMMARY", None)
-            template_lang = getattr(settings, "WHATSAPP_TEMPLATE_LANGUAGE", "en")
+            clients["wa"] = get_whatsapp_client()
+        return clients["wa"]
 
-            if not summary_template:
+    with session_scope() as db:
+        for user, facts, recap in business_recap.recaps(db, period, now):  # type: ignore[arg-type]
+            try:
+                outcome = _deliver_recap(user, facts, recap, now, get_client)
+            except Exception as exc:  # noqa: BLE001 - one owner must never stop the batch
+                logger.warning("Recap (%s) failed for user %s: %s", period, user.id, exc)
+                db.rollback()
+                stats["failed"] += 1
+                continue
+            if outcome in ("email", "whatsapp", "unknown"):
+                setattr(user, stamp, now)
+                db.commit()
+                stats["email_sent" if outcome in ("email", "unknown") else "sent"] += 1
+                if outcome == "whatsapp" and period == "day":
+                    try:
+                        from app.bot.conversation_window import is_window_open
+
+                        _send_daily_cash_image(db, get_client(), user, is_window_open)
+                    except Exception as img_err:  # noqa: BLE001
+                        logger.warning("Daily cash image failed for user %s: %s", user.id, img_err)
+            elif outcome == "window":
+                stats["skipped_window"] += 1
+            else:
+                stats["failed"] += 1
                 logger.warning(
-                    "WHATSAPP_TEMPLATE_DAILY_SUMMARY not configured — "
-                    "daily summaries will only reach users who messaged the bot today. "
-                    "Set up a WhatsApp message template in Meta Business Manager "
-                    "and add it to your env vars for full coverage."
+                    "Recap (%s) not delivered for user %s (email=%s phone=%s)",
+                    period,
+                    user.id,
+                    "yes" if user.email else "no",
+                    "yes" if user.phone else "no",
                 )
 
-            skipped_window = 0
+    logger.info("Recaps (%s): %s", period, stats)
+    return {"success": True, **stats}
 
-            for user in active_users:
-                try:
-                    has_phone = _is_valid_phone(user.phone)
 
-                    cash = calculate_cash_position(db, get_data_owner_id(user.id, db))
-                    currency = get_user_currency(db, user.id)
-                    rev = cash["cash_collected_today"]
-                    exp = cash["expenses_today"]
-                    net = cash["net_today"]
-                    out = cash["total_outstanding"]
-                    overdue_count = cash["overdue_count"]
+def _deliver_recap(user, facts, recap, now, get_client) -> str:
+    """Email first, then WhatsApp. Returns email | unknown | whatsapp | window | failed."""
+    from app.services import business_recap
+    from app.utils.smtp import EmailOutcomeUnknown
 
-                    logger.info(
-                        "Daily summary user %s: rev=%.0f exp=%.0f outstanding=%.0f overdue=%d",
-                        user.id,
-                        rev,
-                        exp,
-                        out,
-                        overdue_count,
-                    )
+    if user.email:
+        try:
+            if business_recap.send_email(user, recap, now):
+                return "email"
+        except EmailOutcomeUnknown:
+            # The provider may have accepted it: never risk a second copy on WhatsApp.
+            return "unknown"
 
-                    # PRO users always get a daily summary, even on quiet days
+    if not _is_valid_phone(user.phone):
+        return "failed"
+    client = get_client()
 
-                    message = _format_daily_summary(rev, exp, out, overdue_count, currency=currency)
+    if recap.period == "day":
+        template = getattr(settings, "WHATSAPP_TEMPLATE_DAILY_SUMMARY", None)
+        if template:
+            currency = recap.currency
+            usd = currency == "USD"
+            from app.utils.currency_fmt import fmt_money
 
-                    # Email is the primary channel (free). WhatsApp is only used
-                    # for users with no email on file — this keeps the daily
-                    # summary off paid WhatsApp templates for (almost) everyone.
-                    if user.email:
-                        email_ok = _send_daily_summary_email(
-                            to_email=user.email,
-                            name=user.name or user.business_name,
-                            revenue=rev,
-                            expenses=exp,
-                            net=net,
-                            outstanding=out,
-                            overdue_count=overdue_count,
-                            currency=currency,
-                        )
-                        if email_ok:
-                            email_sent += 1
-                            continue
-                        # Email failed — fall through to the WhatsApp fallback.
+            # Parameter order is fixed by the approved Meta template.
+            values = [
+                fmt_money(recap.cash_in, currency, decimals=usd),
+                fmt_money(recap.spent, currency, decimals=usd),
+                fmt_money(recap.kept, currency, decimals=usd),
+                fmt_money(facts.outstanding, currency, decimals=usd),
+                str(facts.overdue),
+            ]
+            sent = client.send_template(
+                user.phone,
+                template,
+                getattr(settings, "WHATSAPP_TEMPLATE_LANGUAGE", "en"),
+                components=[{"type": "body", "parameters": [{"type": "text", "text": v} for v in values]}],
+            )
+            if sent:
+                return "whatsapp"
+            logger.warning("Recap template failed for user %s, trying plain text", user.id)
 
-                    # ── WhatsApp fallback (no email, or email delivery failed) ──
-                    wa_success = False
+    from app.bot.conversation_window import is_window_open
 
-                    if has_phone:
-                        # Template first (works outside 24h window)
-                        if summary_template:
-                            wa_success = client.send_template(
-                                user.phone,
-                                summary_template,
-                                template_lang,
-                                components=[
-                                    {
-                                        "type": "body",
-                                        "parameters": [
-                                            {
-                                                "type": "text",
-                                                "text": fmt_money(rev, currency, decimals=currency == "USD"),
-                                            },
-                                            {
-                                                "type": "text",
-                                                "text": fmt_money(exp, currency, decimals=currency == "USD"),
-                                            },
-                                            {
-                                                "type": "text",
-                                                "text": fmt_money(net, currency, decimals=currency == "USD"),
-                                            },
-                                            {
-                                                "type": "text",
-                                                "text": fmt_money(out, currency, decimals=currency == "USD"),
-                                            },
-                                            {"type": "text", "text": str(overdue_count)},
-                                        ],
-                                    }
-                                ],
-                            )
-                            if not wa_success:
-                                logger.warning(
-                                    "Template delivery failed for user %s, trying plain text",
-                                    user.id,
-                                )
-
-                        # Plain text only works within the 24-hour window
-                        if not wa_success:
-                            if is_window_open(user.phone):
-                                wa_success = client.send_text(user.phone, message)
-                            else:
-                                skipped_window += 1
-                                logger.debug(
-                                    "Daily summary outside 24h window for user %s",
-                                    user.id,
-                                )
-
-                    if wa_success:
-                        sent += 1
-                        # Follow up with the visual cash snapshot. Images, like
-                        # plain text, are only deliverable inside the 24h window.
-                        try:
-                            _send_daily_cash_image(db, client, user, is_window_open)
-                        except Exception as img_err:  # noqa: BLE001
-                            logger.warning("Daily cash image failed for user %s: %s", user.id, img_err)
-                        continue
-
-                    # Neither channel succeeded
-                    failed += 1
-                    logger.warning(
-                        "Daily summary delivery failed for user %s " "(phone=%s… email=%s)",
-                        user.id,
-                        user.phone[:6] if user.phone else "none",
-                        "yes" if user.email else "no",
-                    )
-
-                except Exception as e:
-                    logger.warning("Failed daily summary for user %s: %s", user.id, e)
-                    failed += 1
-
-        logger.info(
-            "Daily summaries: wa_sent=%d email_sent=%d failed=%d skipped_24h_window=%d",
-            sent,
-            email_sent,
-            failed,
-            skipped_window,
-        )
-        return {
-            "success": True,
-            "sent": sent,
-            "email_sent": email_sent,
-            "failed": failed,
-            "skipped_window": skipped_window,
-        }
-
-    except Exception as exc:
-        logger.error("Daily summary task failed: %s", exc)
-        raise
+    if not is_window_open(user.phone):
+        return "window"
+    return "whatsapp" if client.send_text(user.phone, business_recap.whatsapp_text(recap)) else "failed"
 
 
 def _send_daily_cash_image(db, client, user, window_check) -> None:
@@ -1633,141 +1539,3 @@ def _send_daily_cash_image(db, client, user, window_check) -> None:
     media_id = client.upload_media(png, "image/png", "cash-snapshot.png")
     if media_id:
         client.send_image(user.phone, media_id, caption="💰 Your cash snapshot")
-
-
-def _format_daily_summary(
-    revenue: Any,
-    expenses: Any,
-    outstanding: Any,
-    overdue_count: int,
-    *,
-    currency: str = "NGN",
-) -> str:
-    """Format the daily WhatsApp summary message."""
-    from app.utils.currency_fmt import fmt_money
-
-    rev = float(revenue)
-    exp = float(expenses)
-    net = rev - exp
-    out = float(outstanding)
-
-    msg = f"📊 *Today's Business Summary ({currency}, WAT)*\n\n"
-
-    if rev == 0 and exp == 0 and out == 0 and overdue_count == 0:
-        msg += "✨ All clear today — no new transactions or outstanding invoices.\n"
-        msg += "💡 Create an invoice to start tracking your cash flow!\n"
-    else:
-        if rev > 0:
-            msg += f"💰 Cash In: {fmt_money(rev, currency, decimals=currency == 'USD')}\n"
-        if exp > 0:
-            msg += f"💸 Expenses: {fmt_money(exp, currency, decimals=currency == 'USD')}\n"
-        if rev > 0 or exp > 0:
-            emoji = "📈" if net >= 0 else "📉"
-            msg += f"{emoji} Net: {fmt_money(net, currency, decimals=currency == 'USD')}\n"
-
-        msg += "\n"
-
-        if out > 0:
-            msg += f"⏳ Outstanding (all dates): {fmt_money(out, currency, decimals=currency == 'USD')}\n"
-        if overdue_count > 0:
-            s = "s" if overdue_count != 1 else ""
-            msg += (
-                f"⚠️ Overdue: {overdue_count} invoice{s}\n" "💡 Send reminders from your dashboard to collect faster!\n"
-            )
-
-    msg += "\nUnpaid storefront checkouts are excluded.\n🔗 suoops.com/dashboard"
-    return msg
-
-
-def _send_daily_summary_email(
-    to_email: str,
-    name: str | None,
-    revenue: float,
-    expenses: float,
-    net: float,
-    outstanding: float,
-    overdue_count: int,
-    currency: str = "NGN",
-) -> bool:
-    """Send the daily business summary via email when WhatsApp is unavailable."""
-    import os
-    from email.mime.multipart import MIMEMultipart
-    from email.mime.text import MIMEText
-
-    from jinja2 import Template
-
-    from app.utils.currency_fmt import fmt_money
-
-    display_name = (name or "").split()[0] if name else "there"
-
-    # Build HTML body
-    lines: list[str] = []
-    if revenue > 0:
-        lines.append(f"💰 Cash In: <b>{fmt_money(revenue, currency, decimals=currency == 'USD')}</b>")
-    if expenses > 0:
-        lines.append(f"💸 Expenses: <b>{fmt_money(expenses, currency, decimals=currency == 'USD')}</b>")
-    if revenue > 0 or expenses > 0:
-        emoji = "📈" if net >= 0 else "📉"
-        lines.append(f"{emoji} Net: <b>{fmt_money(net, currency, decimals=currency == 'USD')}</b>")
-    if outstanding > 0:
-        lines.append(
-            f"⏳ Outstanding (all dates): <b>{fmt_money(outstanding, currency, decimals=currency == 'USD')}</b>"
-        )
-    if overdue_count > 0:
-        s = "s" if overdue_count != 1 else ""
-        lines.append(f"⚠️ Overdue: <b>{overdue_count}</b> invoice{s}")
-
-    if not lines:
-        body_html = "✨ All clear today — no new transactions or outstanding invoices."
-    else:
-        body_html = "<br>".join(lines)
-
-    headline = f"Your Daily Business Summary ({currency}, WAT)"
-
-    tpl_path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "templates", "email", "engagement_tip.html")
-    try:
-        with open(tpl_path) as f:
-            tpl = Template(f.read())
-        html_body = tpl.render(
-            headline=headline,
-            name=display_name,
-            body_text=body_html,
-            tip_text="Check your dashboard for the full picture.",
-            cta_url="https://suoops.com/dashboard",
-            cta_label="View Dashboard →",
-        )
-    except Exception:
-        html_body = f"<p>Hi {display_name},</p><p>{headline}</p><p>{body_html}</p>"
-
-    plain_lines = [line.replace("<b>", "").replace("</b>", "").replace("<br>", "\n") for line in lines]
-    plain_body = (
-        f"Hi {display_name},\n\n{headline}\n\n"
-        + "\n".join(plain_lines)
-        + "\n\nView dashboard: https://suoops.com/dashboard"
-    )
-
-    subject = "📊 Your Daily Business Summary — SuoOps"
-
-    from app.utils.smtp import email_is_configured, get_smtp_config, send_email_message
-
-    smtp_host, smtp_port, smtp_user, smtp_password, from_email = get_smtp_config()
-
-    if not email_is_configured():
-        logger.warning("SMTP not configured, cannot send daily summary email to %s", to_email)
-        return False
-
-    msg = MIMEMultipart("alternative")
-    msg["From"] = from_email
-    msg["To"] = to_email
-    msg["Subject"] = subject
-    msg.attach(MIMEText(plain_body, "plain"))
-    msg.attach(MIMEText(html_body, "html"))
-
-    try:
-        if not send_email_message(msg):
-            return False
-        logger.info("Daily summary email sent to %s", to_email)
-        return True
-    except Exception as e:
-        logger.warning("Daily summary email failed for %s: %s", to_email, e)
-        return False

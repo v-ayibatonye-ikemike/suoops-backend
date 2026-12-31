@@ -24,6 +24,8 @@ from app.api.routes_analytics import router as analytics_router
 from app.api.routes_appointments import public_router as appointments_public_router
 from app.api.routes_appointments import router as appointments_router
 from app.api.routes_auth import router as auth_router
+from app.api.routes_email_preferences import public_router as email_preferences_public_router
+from app.api.routes_email_preferences import router as email_preferences_router
 from app.api.routes_expense import router as expense_router
 from app.api.routes_expense_verification import router as expense_verification_router
 from app.api.routes_group_orders import public_router as group_orders_public_router
@@ -274,6 +276,8 @@ def create_app() -> FastAPI:
     app.include_router(subscription_router, prefix="/subscriptions", tags=["subscriptions"])
     app.include_router(tax_router, tags=["tax"])
     # User routers split for maintainability
+    app.include_router(email_preferences_router)
+    app.include_router(email_preferences_public_router)
     app.include_router(user_router, prefix="/users", tags=["users"])
     app.include_router(user_logo_router, prefix="/users", tags=["users"])
     app.include_router(user_phone_router, prefix="/users", tags=["users"])
