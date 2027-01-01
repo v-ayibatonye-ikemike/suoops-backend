@@ -34,6 +34,15 @@ class BaseAppSettings(BaseSettings):
     # Optional inbox for a short "new business signed up" alert. Unset = no alert.
     ADMIN_SIGNUP_ALERT_EMAIL: str | None = "support@suoops.com"
 
+    # Server-side signup conversions (services.ad_conversions). Each platform is off
+    # until its access token is set. Pixel IDs are public and match the frontend.
+    META_PIXEL_ID: str | None = "4733685683570239"
+    META_CAPI_ACCESS_TOKEN: SecretStr = SecretStr("")
+    META_CAPI_TEST_EVENT_CODE: str | None = None
+    TIKTOK_PIXEL_ID: str | None = "DCR3K7BC77U8PGS3FNVG"
+    TIKTOK_EVENTS_ACCESS_TOKEN: SecretStr = SecretStr("")
+    TIKTOK_EVENTS_TEST_EVENT_CODE: str | None = None
+
     # SMTP Configuration (Generic - works with Brevo, SES, etc.)
     SMTP_HOST: str | None = None
     SMTP_PORT: int = 587
