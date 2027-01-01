@@ -244,6 +244,14 @@ class AuthService:
         except Exception as e:  # noqa: BLE001 — the admin ping must never block signup
             logger.warning("Failed to queue admin signup alert for user %s: %s", user.id, e)
 
+        try:
+            from app.services.ad_conversions import build_signup_context
+            from app.workers.tasks.ad_conversion_tasks import report_signup_conversion
+
+            report_signup_conversion.delay(user.id, build_signup_context(stored_data))
+        except Exception as e:  # noqa: BLE001 — ad reporting must never block signup
+            logger.warning("Failed to queue signup conversion for user %s: %s", user.id, e)
+
         return self._issue_tokens(user)
 
     # ----------------------------- Login -----------------------------

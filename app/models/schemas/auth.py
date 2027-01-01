@@ -56,6 +56,13 @@ class SignupStart(BaseModel):
     utm_campaign: str | None = Field(None, max_length=500)
     utm_content: str | None = Field(None, max_length=500)
     utm_term: str | None = Field(None, max_length=500)
+    # Ad-platform click/browser IDs and the browser pixel's event ID, used only for
+    # server-side signup conversions. Malformed values are dropped, never rejected.
+    fbp: str | None = Field(None, max_length=500)
+    fbc: str | None = Field(None, max_length=500)
+    ttp: str | None = Field(None, max_length=500)
+    ttclid: str | None = Field(None, max_length=500)
+    signup_event_id: str | None = Field(None, max_length=100)
 
     @field_validator("email")
     @classmethod
