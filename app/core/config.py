@@ -36,7 +36,7 @@ class BaseAppSettings(BaseSettings):
 
     # Server-side signup conversions (services.ad_conversions). Each platform is off
     # until its access token is set. Pixel IDs are public and match the frontend.
-    META_PIXEL_ID: str | None = "4733685683570239"
+    META_PIXEL_ID: str | None = "1220657440517463"
     META_CAPI_ACCESS_TOKEN: SecretStr = SecretStr("")
     META_CAPI_TEST_EVENT_CODE: str | None = None
     TIKTOK_PIXEL_ID: str | None = "DCR3K7BC77U8PGS3FNVG"
